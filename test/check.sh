@@ -1559,6 +1559,49 @@ PY
 	[ "$atfire" = FIRED-CLEAN ] ||
 		fail "typing @@ did not fire without Return, or fired mid-word: $atfire"
 	note="$note+at-fires-instantly"
+
+	# Two claims about the mode's own UI, both found by looking at a screenshot
+	# of a real session rather than at the code.
+	#
+	# 1. ~/.config/starship.toml switches the prompt glyph on TERAT_ON, and
+	#    nothing ever set it, so the rat never appeared in the prompt.
+	# 2. The answer is drawn by stepping the cursor up over the prompt's lines.
+	#    The count included the line the cursor was already on, so with a
+	#    two-line starship prompt every reply landed one row too high; at the top
+	#    of a short window that scrolled the oldest reply away, which is what made
+	#    a run of questions look like it lost its last answer.
+	#
+	# Both are invisible to a fixture prompt, so this drives a real starship one.
+	# ~/.config/starship.toml picks its prompt module with `test "$TERAT_ON" = 1`,
+	# and starship runs as a child process, so the mode can only reach it through
+	# the environment. Nothing exported it, so the module that ran was the arrow:
+	# the glyph looked right anyway (terat also substitutes it), but it carried
+	# the arrow's green instead of the rat's purple, and the rat module's own
+	# layout never ran. Asserting the glyph would not catch this; asserting the
+	# variable the config reads does.
+	uion=$(zsh -f -c "source \"$D/terat.zsh\" 2>/dev/null
+		TERAT_MODE=1; _terat_apply; print -r -- \"\${TERAT_ON:-unset}\"" 2>/dev/null | tail -1)
+	uioff=$(zsh -f -c "source \"$D/terat.zsh\" 2>/dev/null
+		TERAT_MODE=0; _terat_apply; print -r -- \"\${TERAT_ON:-unset}\"" 2>/dev/null | tail -1)
+	[ "$uion" = 1 ] || fail "TERAT_ON is not exported in ask mode, so starship draws the arrow module: '$uion'"
+	[ "$uioff" = unset ] || fail "TERAT_ON stays exported outside ask mode: '$uioff'"
+	note="$note+askui-glyph"
+	# And the effect that actually reached the screen. With the mode on, starship
+	# must run the rat module, so the glyph carries the rat's colour (1;35) and
+	# not the arrow's green (1;32). This is the assertion that would have caught
+	# the bug: the glyph looked right either way, because terat substitutes it.
+	if command -v starship >/dev/null 2>&1 && [ -f "$HOME/.config/starship.toml" ]; then
+		col=$(zsh -f -c '
+			source "'"$D"'/terat.zsh" 2>/dev/null
+			TERAT_MODE=1; _terat_apply
+			starship prompt --terminal-width=60 2>/dev/null
+		' 2>/dev/null | tr -d '\n')
+		case $col in
+		*'1;35'*) ;;
+		*) fail "ask mode still draws the arrow's module (no 1;35 purple glyph): starship did not see TERAT_ON" ;;
+		esac
+	fi
+	note="$note+askui-colour"
 fi
 
 # A machine with nowhere to write a settings file must still be configurable.

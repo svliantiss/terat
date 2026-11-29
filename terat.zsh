@@ -217,6 +217,15 @@ typeset -g _terat_expand=$([[ -o histexpand ]] && print 1)
 _terat_apply() {
 	_terat_glyph
 	_terat_plugins
+	# starship runs as a child process, so it can only see the mode through the
+	# environment. Without this the prompt in ~/.config/starship.toml never
+	# switched to the rat glyph, whatever the shell was doing: the config asked
+	# `test "$TERAT_ON" = 1` about a variable nothing ever set.
+	if (( TERAT_MODE )); then
+		export TERAT_ON=1
+	else
+		unset TERAT_ON
+	fi
 }
 
 _terat_key() {
