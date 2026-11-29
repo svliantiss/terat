@@ -2,7 +2,8 @@
 
 > **Terminal At** (`ter` + `@`) · **Terminal Rat** (`te` + `rat`)
 
-Instant, zero-dependency shell shortcuts triggered by double-tapping `@@`.
+Zero-fluff, native `@@` shell shortcuts. One gesture, every machine: macOS,
+Linux, SSH, Docker, plain `sh`.
 
 ```text
    (\_/)
@@ -53,6 +54,101 @@ mode:
 Pi: Missing semicolon on line 42 of main.c.
 ~/src/api 🟅 and how do I fix it?        ← next question, same mode
 ```
+
+## The `@@` shortcut, in your shell's own editor
+
+`@@` is a binding in the line editor you already have. Nothing is installed
+beside it, no daemon is started, and the key is not stolen from the terminal.
+
+zsh, where the rest of ask mode lives:
+
+```zsh
+terat() { BUFFER='terat '; }
+zle -N terat
+bindkey '@@' terat
+```
+
+bash, whose readline can expand a key sequence into text:
+
+```bash
+bind "$(printf '"@@": "terat \n"')"
+```
+
+Measured, both of them: the pair fires on the second `@` and needs no Return.
+
+**Three things this costs, said plainly, because the alternative is finding out
+at the prompt.**
+
+*A single `@` is delayed.* Both editors wait to see whether a second `@` is
+coming, so a plain `@` lands about 0.4 s late. In zsh it measured 0.40-0.43 s; in
+bash, 0.4 s while the binding exists and 0.01 s without it. Typing an address
+costs that once, at the `@`.
+
+*A `@@` in the middle of a word still fires.* `echo a@@b` becomes `echo a` in
+both shells. readline macros and `bindkey` sequences match bytes, not words, and
+neither knows what a word is. `me@example.com` is safe — one `@` never matches —
+but `terat.zsh` binds the single `@` instead of the pair and checks that the pair
+begins a word, which is why ask mode's version does not have this hole.
+
+*Binding extra triggers makes addresses dangerous.* `bindkey '@a'` makes
+`me@apple.com` fire and mangle the address. The measured result: `fired=true,
+intact=false`. Keep additional chords away from letters that follow an `@`.
+
+### Why not bind `terat acp`?
+
+Because `acp` is a JSON-RPC bridge for a client, not a chat command. It says so
+and exits:
+
+```
+terat: acp speaks JSON-RPC on stdin, so it is for a client, not a prompt
+terat: to ask about acp: terat "what is acp"
+```
+
+Bind `terat` (or `terat claude`), not `terat acp`.
+
+### How ACP-compatible is it, actually
+
+Not "fully ACP". It is a **deliberately small ACP agent**, and the number that
+matters is the one the conformance kit prints today:
+
+```
+1 failed, 68 passed, 81 skipped
+```
+
+The failure is `ACP-SESSION-004`, the advisory MCP test. The 81 skips are not
+passes — 55 of them are the kit declining to test a capability terat never
+advertised. Read the pass count as "correct where it claims to work", not "does
+what OpenCode does". OpenCode's `acp` serves session store, fork, resume, MCP,
+permissions, compaction, usage and child sessions; terat serves six methods:
+
+| Implemented | |
+| --- | --- |
+| `initialize` | protocol v1, honest capabilities |
+| `session/new` | requires `cwd`; offers model + agent selectors |
+| `session/prompt` | streams text chunks to one stop reason |
+| `session/cancel` | stops the turn, returns `cancelled` |
+| `session/set_config_option` | model and agent, validated |
+| `session/set_mode` | `ask` |
+
+Everything else is refused with `-32601` rather than faked: no session store
+(`load`, `resume`, `list`, `delete`, `close`), no `fs/*`, no `terminal/*`, no MCP.
+
+Two limits worth knowing before pointing a client at it:
+
+*A prompt must contain text.* `promptCapabilities` is `{}` — nothing advertised —
+and an image-only prompt is rejected, not ignored:
+
+```
+{"jsonrpc":"2.0","id":3,"error":{"code":-32602,"message":"no text content in prompt"}}
+```
+
+*It is a bridge, not an agent.* Each turn runs your configured CLI agent (pi,
+claude, codex, …) as a subprocess and streams its answer back. terat does not
+implement an agent loop of its own, which is why it is a shell script and why the
+capability list is short. If you want the full ACP surface, point the client at
+`opencode acp`, `claude-agent-acp` or `codex-acp` instead; they are the agents.
+terat's ACP exists so a machine that cannot run Node can still be driven by an
+ACP client.
 
 ## How does terat work?
 
@@ -200,6 +296,61 @@ TERAT_CMD='some-agent -p' terat 'why is the build failing?'
 Adding one of the named kind takes three edits — see
 [CONTRIBUTING.md](CONTRIBUTING.md#adding-an-agent).
 
+## Playbooks: one command, a whole flow
+
+There is no `terat run` and no step format. A flow is a shell script, because the
+shell already has conditionals, loops, exit codes and `set -e`. Each step is one
+`terat` call whose answer is a string:
+
+```sh
+#!/bin/sh
+set -e                                   # a failed step stops the flow
+audit=$(terat 'list the endpoints in src/ and their auth')   # rc 0 or 1
+worst=$(terat "which of these is riskiest? $audit")
+printf '%s\n' "$worst" > risk.md
+```
+
+Measured in a container-shaped environment, which is what makes this work there:
+
+| | |
+| --- | --- |
+| exit status | `0` answered, `1` agent failed, `1` agent printed nothing |
+| so `set -e` stops the flow | yes — the step after a failure does not run |
+| `dash` (Alpine's `/bin/sh`) | works |
+| no writable `HOME` | works; the thread is skipped, the answer still prints |
+| path with only `/usr/bin:/bin` | works; `curl`/`jq`/`node` are not needed |
+| env-only config | `TERAT_URL`, `TERAT_KEY`, `TERAT_MODEL` — no settings file |
+
+A multi-line playbook is just a multi-line prompt, newlines intact:
+
+```sh
+terat "$(cat release-checks.md)"
+```
+
+One rule when you fan out: **give each parallel step its own thread.** Steps that
+share a thread append to one file, and interleaved answers land in it in
+completion order:
+
+```sh
+for svc in api web db; do
+  TERAT_THREAD=/tmp/flow.$svc terat "audit $svc" > "$svc.md" &
+done
+wait
+```
+
+Without the per-step thread the file holds all three records woven together.
+Sequential steps *should* share one — that is what makes step two know what step
+one said.
+
+Skills and playbooks as files work with no extra machinery, because a file on
+disk is already how you keep them:
+
+```sh
+terat "#skills/release" "$(cat skills/release.md)"
+```
+
+`#folder` attaches the directory, `@file` attaches one file.
+
 ## Any program can ask, too (ACP)
 
 `terat acp` speaks the [Agent Client Protocol](https://agentclientprotocol.com)
@@ -213,11 +364,15 @@ This is a second front door, not a layer under the first: `terat 'q'` and
 `terat acp` both end up running the same agent CLI. Nothing in your shell flow
 goes through the protocol.
 
-It passes the official conformance suite at **66 passed, 1 failed, 83 skipped**.
-The one failure is `ACP-SESSION-004`: an agent *should* connect to MCP servers the
-client names, and terat has no MCP. What it implements, what it refuses and why,
-and the one honest limit (turns are serial) are measured in
-[`docs/acp-compatibility.md`](docs/acp-compatibility.md).
+It is checked against the official conformance suite, which says **68 passed,
+1 failed, 81 skipped**. Those skips are the part to read carefully: 55 of them
+are the kit declining to test a capability terat does not advertise, so the
+suite proves terat is *correct where it claims to work*, not that it is as
+complete as `opencode acp` or `claude-agent-acp`. The one failure is
+`ACP-SESSION-004`: an agent *should* connect to MCP servers the client names,
+and terat has no MCP. Six methods, a text-only prompt, one turn at a time — see
+[`docs/acp-compatibility.md`](docs/acp-compatibility.md) for what is refused
+and why.
 
 ## Install
 

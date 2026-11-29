@@ -203,7 +203,7 @@ config switch entirely. It is for testing a command.
 
 | Question | Answer |
 | --- | --- |
-| Passes the official TCK? | **66 pass, 1 fail** (advisory MCP), 83 skipped by capability |
+| Passes the official TCK? | **68 pass, 1 fail** (advisory MCP), 81 skipped by capability |
 | Implements the core protocol? | **yes** — initialize, session/new, prompt, cancel, config, modes |
 | Honest about what it refuses? | **yes** — refused methods return `-32601`, not silence |
 | Spec-correct error codes? | **yes**, all seven in use, measured |
