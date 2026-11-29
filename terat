@@ -284,6 +284,12 @@ function bare(txt, k,   v) {
 	gsub(/\\"/, "\"", v)
 	gsub(/\\n/, "\n", v)
 	gsub(/\\t/, "\t", v)
+	# `\/` is a legal spelling of `/` in JSON and nothing else. Foundation writes
+	# every path and method that way by default, so a client using JSONSerialization
+	# without .withoutEscapingSlashes sent "session\/new" and got -32601 method not
+	# found for a method terat implements -- the handshake passed and every call
+	# after it failed, which looks like a broken agent rather than a spelling.
+	gsub(/\\\//, "/", v)
 	gsub(/\\\\/, "\\", v)
 	return v
 }
@@ -821,11 +827,33 @@ if [ "$#" -eq 0 ] && [ -t 0 ] && [ -t 1 ]; then
 	bare_shell=1
 fi
 
+# A GUI app does not inherit a login shell's PATH. It gets launchd's, which is
+# /usr/bin:/bin:/usr/sbin:/sbin, and the agents are installed in ~/.local/bin --
+# so `terat acp` spawned from an editor handshook perfectly, created a session,
+# and then failed the first turn with "pi is not installed" on a machine where pi
+# was installed. The message was about the search path, not about the machine,
+# and it arrived after a successful handshake, which reads like a broken agent.
+#
+# Look where the package managers put things before believing the agent is absent.
+# Only after PATH, so an explicit PATH still decides; and only for the lookup, so
+# nothing else about the environment is rewritten.
+for _p in "$HOME/.local/bin" /opt/homebrew/bin /usr/local/bin; do
+	case ":$PATH:" in
+	*":$_p:"*) ;;
+	*) [ -d "$_p" ] && PATH=$PATH:$_p ;;
+	esac
+done
+export PATH
+unset _p
+
 if [ -z "${TERAT_CMD:-}" ] && [ -z "$bare_shell" ]; then
 	bin=$(agent_cmd "$agent" | awk '{print $1}')
 	if ! command -v "$bin" >/dev/null 2>&1; then
 		printf 'terat: %s is not installed, and it is what answers the question\n' "$bin" >&2
 		printf 'terat: install it, point TERAT_CMD at another harness, or ask a different agent: %s\n' "$agents" >&2
+		# Say where it looked, because the usual cause is a PATH that is not the
+		# one the user's shell has.
+		printf 'terat: looked on PATH=%s\n' "$PATH" >&2
 		exit 127
 	fi
 fi

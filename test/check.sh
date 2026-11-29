@@ -1402,6 +1402,50 @@ case $out in
 esac
 note="$note+acp-nohome-readonly"
 
+# JSON lets `/` be written `\/`, and Foundation writes it that way by default.
+# A client using JSONSerialization without .withoutEscapingSlashes therefore
+# sent "session\/new" and got -32601 for a method terat implements: the
+# handshake passed and every call after it failed, which reads like a broken
+# agent rather than a spelling. Measured against a real macOS client.
+escframe=$(printf '%s\n' \
+	'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}' \
+	'{"jsonrpc":"2.0","id":2,"method":"session\/new","params":{"cwd":"\/tmp","mcpServers":[]}}' \
+	| sh "$D/terat" acp 2>&1 | tail -1)
+case $escframe in
+*'"sessionId"'*) ;;
+*) fail "an escaped \\/ in a method name was not unescaped: $escframe" ;;
+esac
+note="$note+acp-escaped-slash"
+
+# A GUI app gets launchd's PATH, not the login shell's, so an agent installed
+# in ~/.local/bin looked absent. The failure landed on the *turn*, not on
+# session/new -- a session needs a cwd, not an agent -- so a claim that only
+# asserts the session would pass with the bug present. This one asks a real
+# question through a stub agent placed only in ~/.local/bin, which is the
+# shape of the bug: found on the login PATH, invisible to launchd.
+guihome=/tmp/gui-home
+rm -rf "$guihome" && mkdir -p "$guihome/.local/bin"
+cat >"$guihome/.local/bin/pi" <<'SH'
+#!/bin/sh
+cat >/dev/null
+printf 'pong\n'
+SH
+chmod +x "$guihome/.local/bin/pi"
+gui=$(printf '%s\n' \
+	'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}' \
+	'{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp","mcpServers":[]}}' \
+	'{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"sess_1","prompt":[{"type":"text","text":"pong"}]}}' \
+	| env -i PATH=/usr/bin:/bin HOME="$guihome" sh "$D/terat" acp 2>&1)
+# Match the *agent* chunk, not any occurrence of "pong": the question itself is
+# echoed back in user_message_chunk, so a bare match passes even when the turn
+# failed to reach an agent at all. That is how this claim first passed with the
+# fix removed.
+case $gui in
+*'"sessionUpdate":"agent_message_chunk"'*'"text":"pong"'*) ;;
+*) fail "a turn under a GUI PATH could not find the agent in ~/.local/bin: $(printf '%s' "$gui" | tail -1)" ;;
+esac
+note="$note+acp-gui-path"
+
 # `@@` is the way into the mode, and it has to be typed rather than bound: no key
 # sequence works in every terminal (Ctrl+Shift+I cannot exist where the terminal
 # never reports Ctrl+Shift, and Ctrl+I is the TAB byte). Two at signs, because a
