@@ -1,12 +1,22 @@
-# terat
+# te(r)at
 
-Short for **Terminal Rat**.
+> **Terminal At** (`ter` + `@`) · **Terminal Rat** (`te` + `rat`)
+
+Instant, zero-dependency shell shortcuts triggered by double-tapping `@@`.
+
+```text
+   (\_/)
+  ( •_•)   te(r)at — Terminal At / Terminal Rat
+  / > @    Type @@ -> it fires immediately (no Enter, no daemon)
+```
 
 **The agent client protocol compatible native terminal experience.**
 
 Your prompt stays exactly as it is — same starship, same path, same colours — and
-one character changes: `❯` becomes `🟅`. Type a question instead of a command, read
-the answer, type another. Your terminal is the thread.
+one character changes: `❯` becomes `🟅`. Type `@@`, and the prompt has already
+changed: the mode opens on the second at sign, with no Return to remember. Then
+type a question instead of a command, read the answer, type another. Your
+terminal is the thread.
 
 This is real output, not a mock-up:
 
@@ -34,11 +44,12 @@ terat 'why did that build fail?'      # one question, answer on stdout
 terat @screenshot.png 'what is this?' # one question with a file attached
 ```
 
-Then type `@@` at any prompt, and stay in the mode:
+Then type `@@` at any prompt. It fires on the second at sign, and you are in the
+mode:
 
 ```
-~/src/api ❯ @@why did that build fail?   ← opens the mode and asks
-~/src/api 🟅 why did that build fail?    ← asked
+~/src/api ❯ @@                        ← fires on the second @: mode is on
+~/src/api 🟅 why did that build fail?  ← typed, then Return asks it
 Pi: Missing semicolon on line 42 of main.c.
 ~/src/api 🟅 and how do I fix it?        ← next question, same mode
 ```
@@ -296,9 +307,9 @@ The prefix is the whole interface:
 
 | Type | What happens |
 | --- | --- |
-| `@@` + Return | prompt becomes `🟅`, nothing is sent |
-| `@@what is this?` | asks now, and stays in the mode |
-| `@@shot.png what is this?` | attaches the file and asks |
+| `@@` | fires on the second `@`: prompt becomes `🟅`, nothing is asked |
+| `@@why is this slow` | fires into the mode as you type; Return asks it |
+| `@shot.png what is this?` | inside the mode: attaches the file and asks |
 | `@shot.png` on its own | still a file, not the mode: one `@` is a reference |
 | `!ls` | runs the command, stays in the mode |
 | `#src` | attaches that folder's files |

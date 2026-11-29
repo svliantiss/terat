@@ -1435,6 +1435,49 @@ ZSH
 	*) fail "a single @ stopped being a file reference: $atout" ;;
 	esac
 	note="$note+at-at-entry"
+
+	# `@@` has to fire on the second at sign, with no Return: the README says
+	# "type @@ and it fires immediately", and a claim that only tested it with
+	# a Return after it would pass while the promise stayed false. Two at signs
+	# and nothing else, then look for the glyph on the screen.
+	cat >"$D/atfire.py" <<'PY'
+import os, pty, fcntl, termios, struct, time, select, sys
+pid, fd = pty.fork()
+if pid == 0:
+    os.environ.update({"TERM": "xterm-256color"})
+    os.execv("/bin/zsh", ["zsh", "-f", "-i"])
+fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 60, 0, 0))
+buf = b""
+def drain(t):
+    global buf
+    end = time.time() + t
+    while time.time() < end:
+        r, _, _ = select.select([fd], [], [], 0.05)
+        if r:
+            try: buf += os.read(fd, 65536)
+            except OSError: return
+drain(1.0)
+os.write(fd, b"PROMPT='<<P>> '; source " + sys.argv[1].encode() + b" 2>/dev/null\n")
+drain(0.8)
+glyph = "\U0001F7C5".encode("utf-8")
+# A `@` that does not begin a word must not fire. Checked first, while the
+# shell is still a plain shell: once the mode is on, the prompt itself is
+# the glyph and every keystroke would look like a misfire.
+mark = len(buf)
+os.write(fd, b"echo a@@b\n")
+drain(1.5)
+misfire = glyph in buf[mark:]
+# Two at signs and nothing else: this is the claim. No newline is sent.
+mark = len(buf)
+os.write(fd, b"@@")
+drain(1.5)
+fired = glyph in buf[mark:]
+print(("FIRED" if fired else "NOFIRE") + ("-MISFIRE" if misfire else "-CLEAN"))
+PY
+	atfire=$(cd /tmp && python3 "$D/atfire.py" "$D/terat.zsh" 2>&1 | tail -1)
+	[ "$atfire" = FIRED-CLEAN ] ||
+		fail "typing @@ did not fire without Return, or fired mid-word: $atfire"
+	note="$note+at-fires-instantly"
 fi
 
 # A machine with nowhere to write a settings file must still be configurable.
@@ -1636,7 +1679,10 @@ def drain(t):
 time.sleep(1.0)
 send("source " + sys.argv[1] + " 2>/dev/null\n", 0.2)
 send("_terat_ask_bin=/tmp/qstub.sh\n", 0.2)
-send("@@\n", 0.4)
+# Ctrl-X i enters the mode without the line changing, which is what the queue
+# claims are about. Typing `@@` would fire the mode open immediately and the
+# Return after it would then be an empty line -- leaving the mode again.
+os.write(fd, b"\x18i"); time.sleep(0.4)
 send("ONE\n", 0.4)
 send("TWO\n", 0.3)
 send("THREE\n", 0.3)
@@ -1810,6 +1856,16 @@ HOME=/tmp/ihm TERAT_SRC_DIR="$D" sh "$D/install.sh" >/dev/null 2>&1
 [ -s /tmp/ihm/.local/bin/terat-trace.awk ] ||
 	fail "install.sh did not install terat-trace.awk, so tracing cannot send"
 note="$note+tracer-installed"
+
+# The installer draws the rat. Two claims, because either one alone is satisfied
+# by the wrong behaviour: the art has to be in the script at all, and it has to
+# be behind a terminal test, so a piped install stays greppable and a CI log does
+# not get a rodent in the middle of it.
+grep -qF '(\_/)' "$D/install.sh" ||
+	fail "the installer lost its rat"
+grep -qF '[ -t 1 ] || return 0' "$D/install.sh" ||
+	fail "the installer draws the rat even when piped, so scripts break"
+note="$note+installer-rat"
 
 # A download that is not terat must be refused, not installed and not left
 # looking installed. A 404 body is the realistic case: curl -f hides most, a

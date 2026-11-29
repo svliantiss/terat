@@ -235,6 +235,39 @@ _terat_trace() {
 }
 zle -N _terat_key
 
+# `@@` fires on the second at sign, without Return.
+#
+# The README says "type @@ and it fires immediately", so it has to: waiting for
+# Return would make the gesture three keys, and the third is the one everybody
+# forgets. This widget runs on every `@`, takes it into the line, and enters the
+# mode as soon as the line ends in two of them -- whether they were typed, pasted
+# together, or arrived as one bracketed paste.
+#
+# Only a *trailing* `@@` fires. A question that begins with `@@` and continues
+# (`@@why is this slow`) is entered by the same two characters and then asked
+# when Return arrives, because there is nothing to fire on while it is still
+# being typed -- firing on the second `@` of a longer word would cut the word.
+_terat_at() {
+	emulate -L zsh
+	LBUFFER+='@'
+	# Only an at sign pair that begins a word counts: `@@` at the start of the
+	# line, or after a space. Without this, typing an address or a leftover
+	# `a@@b` fires mid-word and the rest of the word is eaten -- measured by
+	# typing `echo a@@b`, which entered the mode instead of echoing.
+	if [[ $LBUFFER == '@@' || $LBUFFER == *[[:space:]]'@@' ]]; then
+		# Fires on the pair and asks nothing, so the line starts empty. It cannot
+		# leave an `@` behind for a following path: `@@` fires before `shot.png`
+		# has been typed, so a leftover `@` would be glued to the *next* word and
+		# `@@why is this slow` would be asked as `@why is this slow`. A file is
+		# named with a single `@` once inside the mode instead, which is the same
+		# reference syntax the mode already uses.
+		BUFFER='@@'
+		_terat_accept
+	fi
+}
+zle -N _terat_at
+bindkey '@' _terat_at
+
 _terat_newline() {
 	(( TERAT_MODE )) && LBUFFER+=$'\n' || zle .accept-line
 }

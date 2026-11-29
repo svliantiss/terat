@@ -11,6 +11,22 @@ bindir=${TERAT_BIN:-$HOME/.local/bin}
 zshrc=${ZDOTDIR:-$HOME}/.zshrc
 
 say() { printf '%s\n' "$*"; }
+
+# The rat, drawn once on a normal install. It is the whole product in three
+# lines: a shell, an at sign, and something that scurries. Printed only when
+# stdout is a terminal, so a scripted install stays greppable and a CI log
+# does not get art in the middle of it.
+rat() {
+	[ -t 1 ] || return 0
+	cat <<'ART'
+
+   (\_/)
+  ( •_•)   te(r)at — Terminal At / Terminal Rat
+  / > @    Type @@ -> it fires immediately (no Enter, no daemon)
+
+ART
+}
+
 die() { printf 'terat: %s\n' "$*" >&2; exit 1; }
 
 get() {
@@ -127,6 +143,7 @@ fi
 
 add_keybind
 
+rat
 "$bindir/terat" --version
 
 # terat is a wrapper. The agent it drives already holds its own credentials, so
