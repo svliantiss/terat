@@ -743,6 +743,9 @@ the code is wrong** — see [the rule](CONTRIBUTING.md#the-rule).
 - [`docs/automation.md`](docs/automation.md) — driving terat from a program: the
   serial-turn limit that sets your architecture, why there is no streaming, how a
   failed step reports itself, and the environment a shell-less process needs
+- [`docs/editors.md`](docs/editors.md) — pointing Zed (or any ACP client) at
+  terat: the `agent_servers` entry, the two launch failure modes, how `@file`
+  mentions attach, and which client callbacks terat never makes
 - [`docs/tracing.md`](docs/tracing.md) — OTLP, why a cost panel can read `$0.00`,
   and joining a trace to the router's ledger
 - [`docs/next-steps.md`](docs/next-steps.md) — what is still missing

@@ -1446,6 +1446,27 @@ case $gui in
 esac
 note="$note+acp-gui-path"
 
+# An editor sends a file mention as a resource_link block, not as text:
+# Zed's @src/lib.rs, and every client that follows the spec. terat kept only
+# text blocks, so the mention vanished with no error -- the prompt still had
+# text, and the agent answered as though the file had never been named.
+# terat attaches by argument (@file), so the link has to become one, and the
+# test has to prove the file CONTENT arrived: naming it is not attaching it.
+atdir=/tmp/atlink
+rm -rf "$atdir" && mkdir -p "$atdir"
+printf 'MAGIC_MARKER_12345\n' >"$atdir/app.rs"
+printf '#!/bin/sh\ncat\n' >"$atdir/echo.sh" && chmod +x "$atdir/echo.sh"
+linked=$(printf '%s\n' \
+	'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}' \
+	'{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp/atlink"}}' \
+	'{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"sess_1","prompt":[{"type":"text","text":"what is this"},{"type":"resource_link","uri":"file:///tmp/atlink/app.rs","name":"app.rs"}]}}' \
+	| TERAT_CMD="$atdir/echo.sh" HOME=/tmp/atlink-home sh "$D/terat" acp 2>&1)
+case $linked in
+*MAGIC_MARKER_12345*) ;;
+*) fail "a resource_link file mention did not reach the agent: $(printf %s "$linked" | tail -1)" ;;
+esac
+note="$note+acp-resource-link"
+
 # `@@` is the way into the mode, and it has to be typed rather than bound: no key
 # sequence works in every terminal (Ctrl+Shift+I cannot exist where the terminal
 # never reports Ctrl+Shift, and Ctrl+I is the TAB byte). Two at signs, because a

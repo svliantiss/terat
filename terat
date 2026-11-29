@@ -278,20 +278,24 @@ function scalar(txt, k,   pat, raw) {
 
 # A field as bare text: quotes stripped, escapes resolved. For a path or a value,
 # where the JSON wrapper is noise.
-function bare(txt, k,   v) {
-	v = scalar(txt, k)
-	if (substr(v, 1, 1) == "\"") v = substr(v, 2, length(v) - 2)
+# One unescape for every string read out of a request. `\/` is a legal spelling of
+# `/` in JSON and nothing else; Foundation writes paths and methods that way unless
+# the caller passes .withoutEscapingSlashes, so a client sent "session\/new" and got
+# -32601 method not found for a method terat implements. The handshake passed and
+# every call after it failed, which looks like a broken agent rather than a spelling.
+function unesc(v) {
 	gsub(/\\"/, "\"", v)
 	gsub(/\\n/, "\n", v)
 	gsub(/\\t/, "\t", v)
-	# `\/` is a legal spelling of `/` in JSON and nothing else. Foundation writes
-	# every path and method that way by default, so a client using JSONSerialization
-	# without .withoutEscapingSlashes sent "session\/new" and got -32601 method not
-	# found for a method terat implements -- the handshake passed and every call
-	# after it failed, which looks like a broken agent rather than a spelling.
 	gsub(/\\\//, "/", v)
 	gsub(/\\\\/, "\\", v)
 	return v
+}
+
+function bare(txt, k,   v) {
+	v = scalar(txt, k)
+	if (substr(v, 1, 1) == "\"") v = substr(v, 2, length(v) - 2)
+	return unesc(v)
 }
 
 BEGIN {
@@ -332,6 +336,29 @@ mode == "id" {
 	next
 }
 
+# A client sends a file mention as resource_link rather than as text -- Zed's
+# @src/lib.rs, and every editor that follows the spec. Reading only text blocks
+# dropped the mention silently: the prompt still had text, so no error was raised
+# and the agent answered as though the file had never been named. terat's own
+# gesture attaches by *argument* (@file on the command line), not by a line in the
+# question, so these have to come back as paths the prompt branch can hand over,
+# not as words inside the question.
+mode == "paths" {
+	rest = $0
+	while (match(rest, "\"resource_link\"")) {
+		rest = substr(rest, RSTART + RLENGTH)
+		u = bare(rest, "uri")
+		n = bare(rest, "name")
+		p = u
+		# file:///a/b/c.rs -> /a/b/c.rs; any other scheme is not a local file.
+		sub(/^file:\/\//, "", p)
+		sub(/^file:/, "", p)
+		if (substr(p, 1, 1) != "/") p = ""
+		if (p == "" && n == "") continue
+		printf "%s\n", (p != "" ? p : n)
+	}
+}
+
 mode == "text" {
 	# The prompt is an array of content blocks; joining the text ones is the whole
 	# of what this bridge accepts. A question split across blocks is one question.
@@ -347,11 +374,7 @@ mode == "text" {
 			else if (c == "\"") open = 0
 			else v = v c
 		}
-		gsub(/\\"/, "\"", v)
-		gsub(/\\n/, "\n", v)
-		gsub(/\\t/, "\t", v)
-		gsub(/\\\\/, "\\", v)
-		printf "%s\n", v
+		printf "%s\n", unesc(v)
 	}
 }
 __TERAT_ACP_AWK__
@@ -370,6 +393,9 @@ __TERAT_ACP_AWK__
 	}
 	acp_get() {
 		printf '%s' "$2" | awk -v mode=get -v k="$1" -f "$acp_awk"
+	}
+	acp_paths() {
+		printf '%s' "$1" | awk -v mode=paths -f "$acp_awk"
 	}
 	acp_get_id() {
 		printf '%s' "$1" | awk -v mode=id -f "$acp_awk"
@@ -547,6 +573,20 @@ __TERAT_ACP_AWK__
 				acp_error "$acp_id" -32602 'no text content in prompt'
 				continue
 			fi
+			# Referenced files arrive as arguments, because that is the only way terat
+			# attaches: `terat '@file' question`. Passing them inside the question text
+			# would make them words, and the agent would read a filename it cannot open.
+			set --
+			acp_np=$(acp_paths "$acp_line")
+			if [ -n "$acp_np" ]; then
+				OLDIFS=$IFS
+				IFS='
+'
+				for acp_one in $acp_np; do
+					[ -n "$acp_one" ] && set -- "$@" "@$acp_one"
+				done
+				IFS=$OLDIFS
+			fi
 			acp_mdl=$(acp_var model "$acp_sid")
 			[ -n "$acp_mdl" ] || acp_mdl=$(cfg_get model)
 			acp_agn=$(acp_var agent "$acp_sid")
@@ -564,13 +604,13 @@ __TERAT_ACP_AWK__
 			(
 				cd "$acp_where" 2>/dev/null || cd .
 				if [ -n "$acp_agn" ] && [ -n "$acp_mdl" ]; then
-					printf '%s\n' "$acp_q" | TERAT_THREAD=$acp_thr TERAT_ACP_AGENT=$acp_agn TERAT_ACP_MODEL=$acp_mdl "$acp_self"
+					printf '%s\n' "$acp_q" | TERAT_THREAD=$acp_thr TERAT_ACP_AGENT=$acp_agn TERAT_ACP_MODEL=$acp_mdl "$acp_self" -- "$@"
 				elif [ -n "$acp_agn" ]; then
-					printf '%s\n' "$acp_q" | TERAT_THREAD=$acp_thr TERAT_ACP_AGENT=$acp_agn "$acp_self"
+					printf '%s\n' "$acp_q" | TERAT_THREAD=$acp_thr TERAT_ACP_AGENT=$acp_agn "$acp_self" -- "$@"
 				elif [ -n "$acp_mdl" ]; then
-					printf '%s\n' "$acp_q" | TERAT_THREAD=$acp_thr TERAT_ACP_MODEL=$acp_mdl "$acp_self"
+					printf '%s\n' "$acp_q" | TERAT_THREAD=$acp_thr TERAT_ACP_MODEL=$acp_mdl "$acp_self" -- "$@"
 				else
-					printf '%s\n' "$acp_q" | TERAT_THREAD=$acp_thr "$acp_self"
+					printf '%s\n' "$acp_q" | TERAT_THREAD=$acp_thr "$acp_self" -- "$@"
 				fi
 			) >"$acp_outf" 2>"$acp_errf" &
 			acp_child=$!
