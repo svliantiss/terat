@@ -1277,7 +1277,12 @@ if tty_out; then
 else
 	printf '%s\n' "$ans"
 fi
-printf 'user: %s\nassistant: %s\n' "$q" "$ans" >>"$thread"
+# The thread is a convenience, not the answer: with no writable HOME it lands in the
+# cwd, and with a read-only cwd there is nowhere to put it. The mkdir above already
+# treats that as non-fatal; this append did not -- so on the documented "no HOME at
+# all" setup the answer arrived and then one line of the product's own output was
+# replaced by "No such file or directory" from the shell.
+printf 'user: %s\nassistant: %s\n' "$q" "$ans" 2>/dev/null >>"$thread"
 
 trace_ask
 tmp_files

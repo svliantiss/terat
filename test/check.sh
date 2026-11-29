@@ -1381,6 +1381,27 @@ case $acp_out in
 esac
 note="$note+acp-session-context"
 
+# The README promises it works with no HOME at all, and inside a container the
+# cwd is often read-only too. The thread is written after the answer, so an
+# unwritable thread path did not fail the question -- it printed the answer and
+# then replaced a line of the product's own output with "No such file or
+# directory" from the shell. Silencing stderr has to come *before* the >> that
+# opens the path, or the message is already out.
+nodir=/tmp/terat-nohome-ro.$$
+mkdir -p "$nodir" && chmod 555 "$nodir"
+out=$(cd "$nodir" && env -u HOME TERAT_CMD='printf "ANSWERED\n"' \
+	XDG_CONFIG_HOME=/tmp/terat-nohome-cfg.$$ sh "$D/terat" 'why did that fail' 2>&1)
+chmod 755 "$nodir" 2>/dev/null
+rm -rf "$nodir" /tmp/terat-nohome-cfg.$$
+case $out in
+*ANSWERED*) ;;
+*) fail "no HOME and a read-only cwd produced no answer: $out" ;;
+esac
+case $out in
+*'No such file'*) fail "the thread write leaked a shell error instead of an answer: $out" ;;
+esac
+note="$note+acp-nohome-readonly"
+
 # A machine with nowhere to write a settings file must still be configurable.
 # This is what makes `docker run -e` work on a fresh image with no writable home.
 cat >/tmp/acpcfgpeek.sh <<'SH'
