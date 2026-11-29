@@ -13,7 +13,7 @@ What is left is one shape limit worth knowing, and polish.
 
 | Claim | Evidence |
 | --- | --- |
-| ACP conformance | **66 passed, 1 failed** (`ACP-SESSION-004`, the advisory MCP test), 83 skipped by capability |
+| ACP conformance | **68 passed, 1 failed** (`ACP-SESSION-004`, the advisory MCP test), 81 skipped by capability |
 | Same result inside a container | **66/1 in `python:3.14-slim`, `/bin/sh` = dash** |
 | Full turn in bare Alpine/busybox | `end_turn` with `IN_CONTAINER_OK` |
 | No interpreter | `sh` + `awk`. Verified under busybox and dash |

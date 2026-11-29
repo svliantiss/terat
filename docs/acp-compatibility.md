@@ -19,13 +19,20 @@ says so, because a compatibility doc that only lists wins is marketing.
 $ uvx --from git+https://github.com/agentclientprotocol/acp-tck@v0.5.0 \
     acp-tck -- sh terat acp
 
-1 failed, 66 passed, 83 skipped
+1 failed, 68 passed, 81 skipped
 ```
 
-The single failure is `ACP-SESSION-004`, the **advisory** MCP test. The 83 skips
+The single failure is `ACP-SESSION-004`, the **advisory** MCP test. The 81 skips
 are almost entirely capability-gated: the kit only runs a test when the agent
 advertises the capability. That is the honest way to be compatible — an agent
 that claims less is tested on less, and never on a promise it did not make.
+
+Passing went from 66 to 68 when a turn stopped opening a fresh thread: two
+tests that the kit runs across a `session/prompt` pair only reach their
+assertions once the second prompt is asked with the first one's history. Worth
+saying plainly, because the kit passed for months while the feature was absent —
+it checks that a second prompt is *answered*, not that it is answered *in
+context*, so `test/check.sh` is where that is asserted.
 
 ### What is implemented
 
