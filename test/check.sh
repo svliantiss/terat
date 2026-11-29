@@ -1467,6 +1467,22 @@ case $linked in
 esac
 note="$note+acp-resource-link"
 
+# The spec name is session/set_config_option (the SDK serialises
+# SetSessionConfigOptionRequest to it). acp-cli -- a real client, used for
+# headless flows -- sends session/set_session_config_option instead, and got
+# -32601 for a method that works. Both spellings now serve the same branch;
+# this claim pins the non-spec one, because that is the one that broke.
+cfgalt=$(printf '%s\n' \
+	'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}' \
+	'{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp"}}' \
+	'{"jsonrpc":"2.0","id":3,"method":"session/set_session_config_option","params":{"sessionId":"sess_1","configId":"_agent","value":"dsh"}}' \
+	| sh "$D/terat" acp 2>&1 | tail -1)
+case $cfgalt in
+*'"currentValue":"dsh"'*) ;;
+*) fail "the acp-cli spelling session/set_session_config_option was refused: $cfgalt" ;;
+esac
+note="$note+acp-config-option-spelling"
+
 # `@@` is the way into the mode, and it has to be typed rather than bound: no key
 # sequence works in every terminal (Ctrl+Shift+I cannot exist where the terminal
 # never reports Ctrl+Shift, and Ctrl+I is the TAB byte). Two at signs, because a

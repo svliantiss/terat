@@ -515,7 +515,13 @@ __TERAT_ACP_AWK__
 				acp_aopts="$acp_aopts${acp_aopts:+,}{\"value\":\"$_aa\",\"name\":\"$_aa\"}"
 			done
 			acp_reply "$acp_id" "{\"sessionId\":\"$acp_sid\",\"configOptions\":[{\"type\":\"select\",\"id\":\"model\",\"category\":\"model\",\"name\":\"Model\",\"currentValue\":\"$(acp_esc "$acp_m")\",\"options\":[$acp_opts]},{\"type\":\"select\",\"id\":\"_agent\",\"category\":\"_agent\",\"name\":\"Agent\",\"currentValue\":\"$(acp_esc "$acp_agent_now")\",\"options\":[$acp_aopts]}],\"modes\":{\"currentModeId\":\"ask\",\"availableModes\":[{\"id\":\"ask\",\"name\":\"Ask\",\"description\":\"One question, one answer.\"}]}}" ;;
-		session/set_config_option)
+		# The spec name is session/set_config_option, and the Rust SDK's
+		# SetSessionConfigOptionRequest serialises to it. Some clients call the
+		# serialiser method name instead and send session/set_session_config_option --
+		# acp-cli, a real client in use, does -- and got -32601 for a method that
+		# works. Both spellings mean the same request, so both are served; the reply
+		# is identical because the rest of the branch never looks at the name again.
+		session/set_config_option | session/set_session_config_option)
 			acp_sid=$(acp_get sessionId "$acp_line")
 			acp_cfg=$(acp_get configId "$acp_line")
 			acp_val=$(acp_get value "$acp_line")
