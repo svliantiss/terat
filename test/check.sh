@@ -1353,6 +1353,34 @@ case $acp_out in
 esac
 note="$note+acp-cancel-scope"
 
+# A session is a conversation, so its second prompt has to be asked with the
+# first one's history. The shell gets that for free: the thread is keyed on
+# $PPID, and the shell outlives both calls. Each turn here is a subshell forked
+# from the bridge, so $PPID was a different number every turn, the thread file
+# was new each time, and turn two was asked as though turn one had never
+# happened -- which is the entire reason to send a second prompt. Two sessions
+# in one process must also stay separate.
+cat >/tmp/acpctx.sh <<'SH'
+#!/bin/sh
+n=$(grep -c '^user:' 2>/dev/null || true)
+printf 'ctx=%s\n' "$n"
+SH
+chmod +x /tmp/acpctx.sh
+acp_out=$(printf '%s\n' \
+	'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}' \
+	'{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp"}}' \
+	'{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"sess_1","prompt":[{"type":"text","text":"one-a"}]}}' \
+	'{"jsonrpc":"2.0","id":4,"method":"session/prompt","params":{"sessionId":"sess_1","prompt":[{"type":"text","text":"one-b"}]}}' \
+	'{"jsonrpc":"2.0","id":5,"method":"session/new","params":{"cwd":"/tmp"}}' \
+	'{"jsonrpc":"2.0","id":6,"method":"session/prompt","params":{"sessionId":"sess_2","prompt":[{"type":"text","text":"two-a"}]}}' |
+	TERAT_CMD=/tmp/acpctx.sh XDG_CONFIG_HOME="$D/home" sh "$D/terat" acp 2>&1)
+# id 4 must carry id 3's history, and id 6 must not carry sess_1's.
+case $acp_out in
+*'ctx=0'*'ctx=1'*'ctx=0'*) ;;
+*) fail "a session did not keep its own history: $(printf '%s' "$acp_out" | grep -o 'ctx=[0-9]' | tr '\n' ' ')" ;;
+esac
+note="$note+acp-session-context"
+
 # A machine with nowhere to write a settings file must still be configurable.
 # This is what makes `docker run -e` work on a fresh image with no writable home.
 cat >/tmp/acpcfgpeek.sh <<'SH'

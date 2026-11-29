@@ -436,6 +436,15 @@ __TERAT_ACP_AWK__
 			acp_sid=sess_$acp_n
 			acp_sessions="$acp_sessions $acp_sid"
 			eval "acp_dir_$acp_sid=\$acp_where"
+			# A session owns a thread, the way a shell does.
+			#
+			# The thread is keyed on $PPID, which is exactly what makes two questions in one
+			# shell a conversation: the shell outlives both calls, so both land on one file.
+			# Each turn here is a subshell forked from this bridge, and its parent is gone
+			# when the turn ends -- so $PPID differed every turn, the thread file was new
+			# each time, and the second question of a session was asked with no history, as
+			# though the first had never happened. Sending a second prompt is the whole point.
+			eval "acp_thread_$acp_sid=\$acp_tmp/thread.$acp_sid"
 			acp_m=$(cfg_get model)
 			acp_opts=''
 			acp_vals=''
@@ -541,16 +550,21 @@ __TERAT_ACP_AWK__
 			acp_outf=$acp_tmp/ans.$$
 			acp_errf=$acp_tmp/err.$$
 			acp_pidf=$acp_tmp/pid.$$
+			acp_thr=$(acp_var thread "$acp_sid")
+			# Handed down as TERAT_THREAD, because the turn is a child process and cannot see
+			# this bridge's variables: without it the child recomputes the default thread from
+			# its own $PPID and answers as though the session were brand new.
+			[ -n "$acp_thr" ] || acp_thr=$acp_tmp/thread.$acp_sid
 			(
 				cd "$acp_where" 2>/dev/null || cd .
 				if [ -n "$acp_agn" ] && [ -n "$acp_mdl" ]; then
-					printf '%s\n' "$acp_q" | TERAT_ACP_AGENT=$acp_agn TERAT_ACP_MODEL=$acp_mdl "$acp_self"
+					printf '%s\n' "$acp_q" | TERAT_THREAD=$acp_thr TERAT_ACP_AGENT=$acp_agn TERAT_ACP_MODEL=$acp_mdl "$acp_self"
 				elif [ -n "$acp_agn" ]; then
-					printf '%s\n' "$acp_q" | TERAT_ACP_AGENT=$acp_agn "$acp_self"
+					printf '%s\n' "$acp_q" | TERAT_THREAD=$acp_thr TERAT_ACP_AGENT=$acp_agn "$acp_self"
 				elif [ -n "$acp_mdl" ]; then
-					printf '%s\n' "$acp_q" | TERAT_ACP_MODEL=$acp_mdl "$acp_self"
+					printf '%s\n' "$acp_q" | TERAT_THREAD=$acp_thr TERAT_ACP_MODEL=$acp_mdl "$acp_self"
 				else
-					printf '%s\n' "$acp_q" | "$acp_self"
+					printf '%s\n' "$acp_q" | TERAT_THREAD=$acp_thr "$acp_self"
 				fi
 			) >"$acp_outf" 2>"$acp_errf" &
 			acp_child=$!
