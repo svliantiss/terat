@@ -351,6 +351,12 @@ terat "#skills/release" "$(cat skills/release.md)"
 
 `#folder` attaches the directory, `@file` attaches one file.
 
+If a *program* is driving the flow rather than you at a shell, the protocol has
+two properties that decide the design: turns are serial, so concurrency is one
+process per step, and answers arrive in a single chunk at the end, so a progress
+bar cannot be driven from it. [`docs/automation.md`](docs/automation.md) has the
+measured numbers and the recipes.
+
 ## Any program can ask, too (ACP)
 
 `terat acp` speaks the [Agent Client Protocol](https://agentclientprotocol.com)
@@ -734,6 +740,9 @@ the code is wrong** — see [the rule](CONTRIBUTING.md#the-rule).
   against each real binary
 - [`docs/acp-compatibility.md`](docs/acp-compatibility.md) — ACP conformance and
   infra fit, measured
+- [`docs/automation.md`](docs/automation.md) — driving terat from a program: the
+  serial-turn limit that sets your architecture, why there is no streaming, how a
+  failed step reports itself, and the environment a shell-less process needs
 - [`docs/tracing.md`](docs/tracing.md) — OTLP, why a cost panel can read `$0.00`,
   and joining a trace to the router's ledger
 - [`docs/next-steps.md`](docs/next-steps.md) — what is still missing
