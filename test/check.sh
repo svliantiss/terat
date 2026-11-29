@@ -1641,7 +1641,50 @@ grep -qF 'export PATH="$HOME/bin:$PATH"' /tmp/ihm_noagent.log ||
 	fail "install.sh did not name the real install dir in its PATH hint; log was [$(grep -A1 'not on PATH' /tmp/ihm_noagent.log | tr '\n' '|')]"
 grep -qF 'export PATH="$HOME/.local/bin:$PATH"' /tmp/ihm_noagent.log &&
 	fail "install.sh printed the default bindir instead of the one it used"
-note="$note+install+keybind+message"
+# The gate: one url/key/model, translated into each agent's own native form. This
+# is the reason a multi-agent experiment is bearable, and it is only true if the
+# translation actually reaches the agent. Each stand-in prints what its real
+# counterpart would read, and the two forms that differ most are checked: claude
+# takes environment variables, dsh takes a generated config file.
+cat >/tmp/gateprobe.sh <<'SH'
+#!/bin/sh
+cat >/dev/null
+printf 'ABU=%s AK=%s GBU=%s GK=%s TK=%s DSHP=%s\n' \
+	"${ANTHROPIC_BASE_URL:-}" "${ANTHROPIC_API_KEY:-}" \
+	"${GROK_BASE_URL:-}" "${GROK_API_KEY:-}" "${TERAT_KEY:-}" \
+	"${DSH_HOME:+set}"
+printf '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"gate"}]}}\n'
+SH
+chmod +x /tmp/gateprobe.sh
+for _gc in /tmp/gateprobe.sh; do
+	cp "$_gc" /tmp/gatebin_claude; cp "$_gc" /tmp/gatebin_grok
+	cp "$_gc" /tmp/gatebin_pi; cp "$_gc" /tmp/gatebin_codex
+	cp "$_gc" /tmp/gatebin_opencode; cp "$_gc" /tmp/gatebin_dsh
+done
+chmod +x /tmp/gatebin_claude /tmp/gatebin_grok /tmp/gatebin_pi \
+	/tmp/gatebin_codex /tmp/gatebin_opencode /tmp/gatebin_dsh
+mkdir -p /tmp/gatebin && for _ga in claude grok pi codex opencode dsh; do
+	cp "/tmp/gatebin_$_ga" "/tmp/gatebin/$_ga"
+done
+chmod +x /tmp/gatebin/*
+# One config, two very different agents.
+gout=$(cd /tmp && PATH="/tmp/gatebin:$PATH" XDG_CONFIG_HOME="$D/gatehome" \
+	TERAT_CONFIG="$D/gatehome/terat/settings" sh -c '
+	mkdir -p "${TERAT_CONFIG%/*}"
+	printf "url=https://router.example/v1\nkey=sk-gate\nmodel=m/x\n" >"$TERAT_CONFIG"
+	PATH="/tmp/gatebin:$PATH" TERAT_CONFIG="$TERAT_CONFIG" sh '"$D"'/terat claude q </dev/null 2>&1
+' 2>&1)
+case $gout in
+*'ABU=https://router.example'*'AK=sk-gate'*) ;;
+*) fail "claude did not receive the endpoint as ANTHROPIC_BASE_URL/API_KEY: $gout" ;;
+esac
+gout=$(cd /tmp && PATH="/tmp/gatebin:$PATH" TERAT_CONFIG="$D/gatehome/terat/settings" \
+	sh "$D/terat" dsh q </dev/null 2>&1)
+case $gout in
+*'TK=sk-gate'*'DSHP=set'*) ;;
+*) fail "dsh did not receive the key as TERAT_KEY in a generated DSH_HOME: $gout" ;;
+esac
+note="$note+install+keybind+message+gate"
 
 # Uninstall has to be a real inverse, and safe to run twice. The grep inside it
 # exits 1 when it removes the only matching line, which is success, not failure.

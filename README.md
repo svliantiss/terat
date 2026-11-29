@@ -245,10 +245,11 @@ no key to set: each agent holds its own
 agent is found it says so, and `terat` with no arguments still gives you a shell
 to install one in.
 
-Setting an endpoint is the exception, not the rule: it exists for pointing an
-agent somewhere else, and for machines where the agent is not logged in. See
-[Endpoint, key, model](#endpoint-key-model). If you never run `terat set`, that
-section does not apply to you.
+Setting an endpoint is optional but useful: one `url`/`key`/`model` is translated
+into each agent's native form, so six harnesses stay pointed the same way without
+you editing six configs. See [Endpoint, key, model](#endpoint-key-model). If you
+never run `terat set`, each agent keeps using its own credentials and nothing is
+written.
 
 Prefer to see it first, and to keep the checkout:
 
@@ -429,20 +430,39 @@ width of your terminal before printing.
 
 ## Endpoint, key, model
 
-**You can skip this.** By default terat sets no endpoint and no key: the agent it
-wraps uses its own, which is why a fresh install works with nothing configured.
-Everything below is an override for pointing an agent somewhere else.
+Each harness wants its credentials in a different shape, and keeping six of them
+straight is the annoying part of a multi-agent experiment. terat takes one set
+and translates it for whichever agent answers.
+
+```sh
+terat set url https://router.example/v1
+terat set key sk-...
+terat set model some/model
+
+terat claude 'review this diff'    # ANTHROPIC_BASE_URL + ANTHROPIC_API_KEY
+terat grok   'review this diff'    # GROK_BASE_URL + GROK_API_KEY
+terat pi     'review this diff'    # a generated models.json in a temp dir
+terat codex  'review this diff'    # -c model_providers.terat.* flags
+terat opencode 'review this diff'  # a generated opencode.json
+terat dsh    'review this diff'    # a generated cordis patch
+```
+
+One `url`/`key`/`model`, six native spellings, no per-agent editing. The
+generated configs live in a temporary directory that is removed after the run,
+so your real `~/.pi`, `~/.codex`, `~/.config/opencode` and `~/.dsh` are never
+touched — you can point all six at a test router without disturbing the agents
+you use day to day.
+
+You do not have to set any of it. With nothing set, each agent uses its own
+credentials and terat writes nothing, which is why a fresh install just works.
 
 ```sh
 terat --version             # the release, for a bug report
-terat set url https://router.example/v1
 terat models                # what it serves, one per line, vision or text
-terat set key sk-...
-terat set model some/model
 terat config                # url, model, and key=(set)
 ```
 
-`terat config` prints that nothing is set until you set something:
+`terat config` says so plainly until you set something:
 
 ```
 terat: no settings yet; ~/.config/terat/settings does not exist
