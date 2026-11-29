@@ -167,10 +167,22 @@ if (( ! ${+_terat_wrapped} )); then
 			print -rn -- "$p"
 		}
 		_terat_prompt_text() { _terat_render prompt --terminal-width=${COLUMNS:-80} }
+		# How many lines the drawn prompt occupies, which is how far up the
+		# cursor has to step to reach its first line. Starship begins its output
+		# with a newline, so a starship prompt is two lines tall; stepping up
+		# once lands on its blank half and leaves the gap this exists to avoid.
+		_terat_prompt_lines() {
+			local ptxt=$(_terat_prompt_text)
+			print -r -- $(( 1 + ${#${ptxt//[^$'\n']/}} ))
+		}
 		_terat_glyph() { : }
 	else
 		typeset -g _terat_plain=$PROMPT
 		_terat_prompt_text() { print -rnP -- "$PROMPT" }
+		_terat_prompt_lines() {
+			local ptxt=$(_terat_prompt_text)
+			print -r -- $(( 1 + ${#${ptxt//[^$'\n']/}} ))
+		}
 		_terat_glyph() {
 			PROMPT=$_terat_plain
 			(( TERAT_MODE )) || return 0
@@ -238,8 +250,12 @@ bindkey '^Xt' _terat_trace            # Ctrl+X t: trace this session
 
 _terat_line() {
 	zle -I
-	local ptxt=$(_terat_prompt_text)
-	print -n "\033[1A\r\033[K"
+	local ptxt=$(_terat_prompt_text) up=$(_terat_prompt_lines) esc=''
+	# Step up the prompt's own height, not one line: a two-line prompt (starship)
+	# left the question one row below where the answer then expected it, which is
+	# the blank row between a question and its answer.
+	while (( up-- )); do esc+=$'\033[1A'; done
+	print -n "${esc}\r\033[K"
 	print -rnP -- "${ptxt#$'\n'}"
 	print -r -- "$1"
 }
@@ -407,11 +423,7 @@ _terat_answer() {
 	# The prompt zle has just drawn may be taller than one line: starship begins
 	# its output with a newline, so it takes two. Stepping up once would land on
 	# its blank half and leave a gap between the question and the answer.
-	local _p=$(_terat_prompt_text) _up=1 _esc=''
-	while [[ $_p == $'\n'* ]]; do
-		_up=$(( _up + 1 ))
-		_p=${_p#$'\n'}
-	done
+	local _up=$(_terat_prompt_lines) _esc=''
 	while (( _up-- )); do _esc+=$'\033[1A'; done
 	printf '%s\r\033[K%s\n' "$_esc" "$out"
 	_terat_pump
