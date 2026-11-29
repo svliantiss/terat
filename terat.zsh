@@ -258,20 +258,29 @@ _terat_accept() {
 		return
 	fi
 
-	if (( ! TERAT_MODE )) && [[ $q == '@'* ]]; then
+	# `@@` is the way in. A key binding cannot be it: ctrl+shift+i needs a
+	# terminal that will send it, and most will not -- macOS Terminal cannot
+	# report Ctrl+Shift at all, because Ctrl+I is the TAB byte and the modifier is
+	# gone before zsh sees it. A gesture typed into the line works everywhere the
+	# line editor runs, which is the promise.
+	#
+	# Two at signs, because one is already taken: `@path` attaches a file, so a
+	# single `@` has to stay a file reference. `@@` enters, `@@ question` enters
+	# and asks, and `@@ ` on its own asks nothing.
+	if (( ! TERAT_MODE )) && [[ $q == '@@'* ]]; then
 		unsetopt localoptions
 		TERAT_MODE=1
 		_terat_apply
 		BUFFER=
-		if [[ -z ${${q#@}//[[:space:]]/} ]]; then # just `@`: only switch
+		if [[ -z ${${q#@@}//[[:space:]]/} ]]; then # `@@` alone: only switch
 			zle reset-prompt
 			return
 		fi
-		_terat_words "$q"
+		_terat_words "${q#@@}"
 		if _terat_named "$_terat_out[1]"; then # keep the @word, it is a path
-			_terat_ask "$q"
+			_terat_ask "${q#@}"
 		else
-			_terat_ask "${${q#@}# }"
+			_terat_ask "${${q#@@}# }"
 		fi
 		return
 	fi

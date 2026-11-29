@@ -1402,6 +1402,41 @@ case $out in
 esac
 note="$note+acp-nohome-readonly"
 
+# `@@` is the way into the mode, and it has to be typed rather than bound: no key
+# sequence works in every terminal (Ctrl+Shift+I cannot exist where the terminal
+# never reports Ctrl+Shift, and Ctrl+I is the TAB byte). Two at signs, because a
+# single `@` already means "this file" and must keep meaning that.
+if command -v zsh >/dev/null 2>&1; then
+	cat >"$D/atdrive.zsh" <<'ZSH'
+source "$1"
+_terat_apply() { : }
+_terat_ask() { print -r -- "ASKED[$1]" }
+zle() { : }
+for buf in '@@' '@@ hello world' '@screenshot.png what is this'; do
+	TERAT_MODE=0
+	BUFFER=$buf
+	_terat_accept
+	print -r -- "MODE=$TERAT_MODE BUFFER=$buf"
+done
+ZSH
+	atout=$(TERAT_CMD='printf x' zsh "$D/atdrive.zsh" "$D/terat.zsh" 2>&1)
+	# `@@` alone enters without asking; `@@ q` enters and asks the question
+	# without its marker; a single `@` stays a file reference and falls through.
+	case $atout in
+	*'MODE=1 BUFFER=@@'*) ;;
+	*) fail "a bare @@ did not enter the mode: $atout" ;;
+	esac
+	case $atout in
+	*'ASKED[hello world]'*) ;;
+	*) fail "@@ did not ask the question after the marker: $atout" ;;
+	esac
+	case $atout in
+	*'ASKED[hello world]'*'MODE=0 BUFFER=@screenshot.png'*|*'MODE=0 BUFFER=@screenshot.png'*) ;;
+	*) fail "a single @ stopped being a file reference: $atout" ;;
+	esac
+	note="$note+at-at-entry"
+fi
+
 # A machine with nowhere to write a settings file must still be configurable.
 # This is what makes `docker run -e` work on a fresh image with no writable home.
 cat >/tmp/acpcfgpeek.sh <<'SH'
@@ -1601,7 +1636,7 @@ def drain(t):
 time.sleep(1.0)
 send("source " + sys.argv[1] + " 2>/dev/null\n", 0.2)
 send("_terat_ask_bin=/tmp/qstub.sh\n", 0.2)
-send("@\n", 0.4)
+send("@@\n", 0.4)
 send("ONE\n", 0.4)
 send("TWO\n", 0.3)
 send("THREE\n", 0.3)

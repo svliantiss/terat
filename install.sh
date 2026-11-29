@@ -68,7 +68,8 @@ for arg in "${1:-}" "${0:-}"; do
 	if [ "$arg" = "--uninstall" ]; then
 		drop_rc
 		drop_keybind
-		rm -f "$bindir/terat" "$bindir/terat.zsh" "$bindir/terat.lua"
+		rm -f "$bindir/terat" "$bindir/terat.zsh" "$bindir/terat.lua" \
+			"$bindir/terat-trace.awk"
 		say "removed terat from $bindir"
 		exit 0
 	fi
@@ -80,6 +81,13 @@ trap 'rm -rf "$tmp"' EXIT INT TERM
 get "$base" terat >"$tmp/terat" || exit 1
 get "$base" terat.zsh >"$tmp/terat.zsh" || exit 1
 get "$base" terat.lua >"$tmp/terat.lua" || exit 1
+# Tracing is on by default, and the tracer is a separate file the engine looks for
+# beside itself. Shipping only the three files above meant every install with an
+# endpoint configured said "tracing is on but terat-trace.awk is not beside
+# ...terat" after the answer -- a warning about a file the installer forgot,
+# printed into the middle of the product's own output. Optional: a machine that
+# never sets TERAT_OTLP has no use for it, so a failed download is not fatal.
+get "$base" terat-trace.awk >"$tmp/terat-trace.awk" 2>/dev/null || :
 
 # A 404 page or a captive-portal apology must not become an executable.
 head -n 1 "$tmp/terat" | grep -q '^#!/bin/sh' ||
@@ -95,6 +103,12 @@ chmod 755 "$tmp/terat" "$tmp/terat.zsh"
 mv "$tmp/terat" "$bindir/terat"
 mv "$tmp/terat.zsh" "$bindir/terat.zsh"
 mv "$tmp/terat.lua" "$bindir/terat.lua"
+# Checked before it is installed, not after: a 404 page here would replace a
+# working tracer with an apology and only fail at send time.
+if [ -s "$tmp/terat-trace.awk" ] && grep -qF 'TERAT_TRACE_Q' "$tmp/terat-trace.awk"; then
+	chmod 644 "$tmp/terat-trace.awk"
+	mv "$tmp/terat-trace.awk" "$bindir/terat-trace.awk"
+fi
 
 # Verify the thing that was just moved, not the thing that was downloaded.
 "$bindir/terat" --version >/dev/null 2>&1 ||

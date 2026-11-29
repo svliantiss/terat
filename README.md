@@ -34,10 +34,10 @@ terat 'why did that build fail?'      # one question, answer on stdout
 terat @screenshot.png 'what is this?' # one question with a file attached
 ```
 
-Then either press the shortcut, or type `@` at any prompt, and stay in the mode:
+Then type `@@` at any prompt, and stay in the mode:
 
 ```
-~/src/api ❯ @why did that build fail?   ← opens the mode and asks
+~/src/api ❯ @@why did that build fail?   ← opens the mode and asks
 ~/src/api 🟅 why did that build fail?    ← asked
 Pi: Missing semicolon on line 42 of main.c.
 ~/src/api 🟅 and how do I fix it?        ← next question, same mode
@@ -296,9 +296,10 @@ The prefix is the whole interface:
 
 | Type | What happens |
 | --- | --- |
-| `@` + Return | prompt becomes `🟅`, nothing is sent |
-| `@what is this?` | asks now, and stays in the mode |
-| `@shot.png what is this?` | attaches the file and asks |
+| `@@` + Return | prompt becomes `🟅`, nothing is sent |
+| `@@what is this?` | asks now, and stays in the mode |
+| `@@shot.png what is this?` | attaches the file and asks |
+| `@shot.png` on its own | still a file, not the mode: one `@` is a reference |
 | `!ls` | runs the command, stays in the mode |
 | `#src` | attaches that folder's files |
 | `terat` | flips in place, either direction |
@@ -306,10 +307,18 @@ The prefix is the whole interface:
 
 Everything else is the shell you had: same prompt, same path, same scrollback.
 
-To toggle without typing anything: `Ctrl+X i`, or `Option+i` where the terminal
-sends meta. `Shift+Enter` starts a second line, so a question can be a paragraph;
-that needs a terminal that reports it (kitty keyboard protocol, xterm
-modifyOtherKeys, or `Option+Enter`).
+**`@@` is the gesture, and it is two characters because one is taken.** A single
+`@` already means "this file", so it cannot also mean "start asking". Two is the
+whole cost, and unlike a key binding it works in every shell, container and SSH
+session the line editor runs in — which is the promise this project makes.
+
+`Shift+Enter` starts a second line, so a question can be a paragraph; that needs a
+terminal that reports it (kitty keyboard protocol, xterm modifyOtherKeys, or
+`Option+Enter`).
+
+Key bindings still exist for the terminals that can send them (`Ctrl+X i`,
+`Option+i`, `Ctrl+Shift+I` where the protocol allows it), but none of them is the
+way in. They are shortcuts on top of a gesture that always works.
 
 ### Ctrl+Shift+I
 
