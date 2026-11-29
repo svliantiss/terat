@@ -1777,6 +1777,12 @@ HOME=/tmp/ihm sh "$D/install.sh" --uninstall >/dev/null 2>&1 ||
 [ -e /tmp/ihm/.local/bin/terat ] && fail "uninstall left the binary"
 [ -e /tmp/ihm/.local/bin/terat.zsh ] && fail "uninstall left terat.zsh"
 [ -e /tmp/ihm/.local/bin/terat.lua ] && fail "uninstall left terat.lua"
+# Tracing is on by default, and the tracer is a separate file the engine looks for
+# beside itself. Leaving it out of the install made every configured machine print
+# "tracing is on but terat-trace.awk is not beside ..." after the answer, so the
+# install has to put it there and the uninstall has to take it away again.
+[ -e /tmp/ihm/.local/bin/terat-trace.awk ] &&
+	fail "uninstall left terat-trace.awk"
 grep -qF 'terat.zsh' /tmp/ihm/.zshrc && fail "uninstall left the .zshrc line"
 grep -qF 'ctrl+shift+i' /tmp/ihm/.config/ghostty/config &&
 	fail "uninstall left the ctrl+shift+i keybind"
@@ -1790,6 +1796,20 @@ HOME=/tmp/ihm sh -c "$(cat "$D/install.sh")" --uninstall >/dev/null 2>&1 ||
 [ -e /tmp/ihm/.local/bin/terat ] &&
 	fail "sh -c ... --uninstall left the binary: the flag arrives in \$0, not \$1"
 note="$note+uninstall"
+
+# A fresh install must carry the tracer, or the first question on a machine with
+# an endpoint prints a warning about a file the installer forgot. This is the
+# direction that was broken: the tracer was in the repo and never in the install,
+# so the suite saw it beside the checkout and every real install did not.
+#
+# The directory is removed first, because this claim was written with a stale
+# /tmp/ihm in place and passed while the installer did not ship the file at all.
+# A claim that reads leftover state from an earlier run proves nothing.
+rm -rf /tmp/ihm && mkdir -p /tmp/ihm
+HOME=/tmp/ihm TERAT_SRC_DIR="$D" sh "$D/install.sh" >/dev/null 2>&1
+[ -s /tmp/ihm/.local/bin/terat-trace.awk ] ||
+	fail "install.sh did not install terat-trace.awk, so tracing cannot send"
+note="$note+tracer-installed"
 
 # A download that is not terat must be refused, not installed and not left
 # looking installed. A 404 body is the realistic case: curl -f hides most, a
