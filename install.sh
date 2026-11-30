@@ -30,13 +30,34 @@ spin_stop() {
 	spin_pid=''
 	spin_draw '\r\033[K\033[?25h'
 }
+# How wide the pane is, minus what the frame needs, so a label can be trimmed.
+spin_width() {
+	spin_cols=''
+	if [ -n "${COLUMNS:-}" ]; then
+		spin_cols=$COLUMNS
+	elif spin_cols=$(stty size <&2 2>/dev/null); then
+		spin_cols=${spin_cols#* }
+	fi
+	case $spin_cols in
+	'' | *[!0-9]*) spin_cols=80 ;;
+	esac
+	[ "$spin_cols" -gt 24 ] || spin_cols=24
+	echo $((spin_cols - 6))
+}
 spin_start() {
 	[ -n "$spin_fd" ] || return 0
 	spin_stop
 	spin_file=${TMPDIR:-/tmp}/terat-spin.$$
 	: >"$spin_file"
 	spin_draw '\033[?25l'
+	# A label longer than the pane wraps, and \r\033[K only erases the row the
+	# cursor is on, so the wrapped tail stays behind and pushes the prompt up.
+	# Trim to fit instead: the path in "installing to ..." is the usual offender.
 	spin_label=$1
+	spin_max=$(spin_width)
+	if [ "${#spin_label}" -gt "$spin_max" ]; then
+		spin_label=$(printf '%s' "$spin_label" | cut -c1-"$spin_max")
+	fi
 	(
 		case ${LC_ALL:-${LC_CTYPE:-${LANG:-}}} in
 		*[Uu][Tt][Ff]*8*) frames='⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏' ;;
@@ -61,7 +82,6 @@ trap 'spin_stop; exit 130' INT TERM
 rat() {
 	[ -t 1 ] || return 0
 	cat <<'ART'
-
    (\_/)
   ( •_•)   te(r)at — Terminal At / Terminal Rat
   / > @    Type @@ -> it fires immediately (no Enter, no daemon)
@@ -149,7 +169,7 @@ grep -q 'rex.action' "$tmp/terat.lua" ||
 	die "the download is not terat.lua; check $base"
 
 spin_stop
-spin_start "installing to $bindir"
+spin_start "installing"
 mkdir -p "$bindir" || die "cannot create $bindir"
 chmod 755 "$tmp/terat" "$tmp/terat.zsh"
 mv "$tmp/terat" "$bindir/terat"

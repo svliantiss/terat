@@ -1582,6 +1582,44 @@ PYX
 		fail "install.sh did not install when run on a terminal"
 	note="$note+spin-draws"
 
+	# A label wider than the pane wraps, and \r\033[K erases only one row, so the
+	# wrapped tail survives and drags the prompt upward. Draw inside the width.
+	cat >"$D/narrow.py" <<'PYX'
+import os, pty, time, select, struct, fcntl, termios, sys, re
+os.environ.update({"TERM": "xterm-256color", "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+                   "TERAT_BIN": sys.argv[1] + "/.local/bin", "ZDOTDIR": sys.argv[1],
+                   "TERAT_SRC_DIR": sys.argv[2] + "/../../..", "COLUMNS": "30"})
+os.environ["TERAT_SRC_DIR"] = sys.argv[2]
+pid, fd = pty.fork()
+if pid == 0:
+    os.execv("/bin/sh", ["sh", sys.argv[2] + "/install.sh"])
+fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 20, 30, 0, 0))
+buf = b""
+end = time.time() + 90
+while time.time() < end:
+    r, _, _ = select.select([fd], [], [], 0.05)
+    if r:
+        try: d = os.read(fd, 65536)
+        except OSError: break
+        if not d: break
+        buf += d
+os.waitpid(pid, 0)
+t = buf.decode("utf-8", "replace")
+frames = re.findall(r"\r\x1b\[K  .  ([^\r\n]*)", t)
+widest = max((len(l) + 5 for l in frames), default=0)
+print("WIDEST%d" % widest)
+PYX
+	nw=$(cd /tmp && python3 "$D/narrow.py" /tmp/isp3 "$D" 2>&1 | tail -1)
+	case $nw in
+	WIDEST*) nw=${nw#WIDEST} ;;
+	*) nw=0 ;;
+	esac
+	[ "$nw" -le 30 ] ||
+		fail "a spinner line is $nw columns wide in a 30-column pane, so it wraps"
+	[ "$nw" -ge 10 ] ||
+		fail "the narrow-pane check measured nothing ($nw), so it proves nothing"
+	note="$note+spin-fits"
+
 rm -rf /tmp/ihm && mkdir -p /tmp/ihm
 HOME=/tmp/ihm TERAT_SRC_DIR="$D" sh "$D/install.sh" >/dev/null 2>&1
 [ -s /tmp/ihm/.local/bin/terat-trace.awk ] ||
