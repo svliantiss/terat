@@ -188,11 +188,13 @@ spin_stop
 "$bindir/terat" --version >/dev/null 2>&1 ||
 	die "$bindir/terat will not run"
 
+at_added=''
 if command -v zsh >/dev/null 2>&1; then
 	if [ -f "$zshrc" ] && grep -qF "source $bindir/terat.zsh" "$zshrc"; then
 		:
 	else
 		printf 'source %s\n' "$bindir/terat.zsh" >>"$zshrc"
+		at_added=1
 		say "ask mode added to $zshrc"
 	fi
 else
@@ -203,6 +205,17 @@ add_keybind
 
 rat
 "$bindir/terat" --version
+
+# This installer runs as a child of the shell that started it, so it cannot
+# bind a key in that shell: the new line in .zshrc is only read at startup.
+# Typing @@ there answers "command not found" and looks broken. Say so, and
+# name the one command that fixes it, rather than leaving people to guess.
+if [ -n "$at_added" ]; then
+	say ""
+	say "ask mode is not live in THIS shell yet; it is read at startup."
+	say "to use @@ right now, run:  exec zsh"
+	say "or open a new tab."
+fi
 
 found=''
 for a in pi claude codex opencode grok dsh; do

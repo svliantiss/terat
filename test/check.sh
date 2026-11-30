@@ -1547,6 +1547,22 @@ case $gout in
 esac
 note="$note+install+keybind+message+gate"
 
+# A fresh install appends to .zshrc, which the shell that ran it has already
+# read. Typing @@ there answers "command not found" and looks like a broken
+# install, so the installer must name the one command that fixes it.
+rm -rf /tmp/imn && mkdir -p /tmp/imn
+nmsg=$(HOME=/tmp/imn TERAT_SRC_DIR="$D" sh "$D/install.sh" 2>&1)
+case $nmsg in
+*'command not found'*) fail "installer suggested a broken command" ;;
+*'exec zsh'*) ;;
+*) fail "installer never said how to pick up ask mode: $nmsg" ;;
+esac
+# And it must stay quiet when the line was already there.
+nmsg=$(HOME=/tmp/imn TERAT_SRC_DIR="$D" sh "$D/install.sh" 2>&1)
+case $nmsg in
+*'exec zsh'*) fail "installer repeated the restart note on a reinstall" ;;
+esac
+
 HOME=/tmp/ihm sh "$D/install.sh" --uninstall >/dev/null 2>&1 ||
 	fail "install.sh --uninstall failed"
 [ -e /tmp/ihm/.local/bin/terat ] && fail "uninstall left the binary"
