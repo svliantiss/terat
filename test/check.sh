@@ -1212,6 +1212,48 @@ PY
 		fail "typing @@ did not fire without Return, or fired mid-word: $atfire"
 	note="$note+at-fires-instantly"
 
+	# Typing @@ again while already asking must leave the mode, not post "@@" to
+	# the agent as a question. It reached the agent before, because the test
+	# stripped one @ and "@@" still looked non-empty.
+	cat >"$D/atexit.py" <<'PYX'
+import os, pty, time, select, struct, fcntl, termios, sys
+os.environ.update({"TERM": "xterm-256color",
+                   "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+                   "TERAT_CMD": "/bin/cat", "TERAT_TRIES": "1"})
+rc = os.path.join("/tmp", "aterc.zsh"); os.makedirs("/tmp/atexit", exist_ok=True); rc = "/tmp/atexit/.zshrc"
+open(rc, "w").write("source " + sys.argv[1] + "\n")
+pid, fd = pty.fork()
+if pid == 0:
+    os.environ["ZDOTDIR"] = "/tmp/atexit"
+    os.execv("/bin/zsh", ["zsh", "-i"])
+fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 100, 0, 0))
+buf = b""
+def drain(t):
+    global buf
+    end = time.time() + t
+    while time.time() < end:
+        r, _, _ = select.select([fd], [], [], 0.05)
+        if r:
+            try: x = os.read(fd, 65536)
+            except OSError: return
+            if not x: return
+            buf += x
+drain(2.5)
+os.write(fd, b"@@"); drain(1.5)
+glyph = "\U0001F7C5".encode("utf-8")
+inmode = glyph in buf
+mark = len(buf)
+os.write(fd, b"@@"); drain(2.0)
+seg = buf[mark:]
+left = glyph not in seg
+print(("LEFT" if left else "STUCK") + ("-ON" if inmode else "-NOMODE"))
+os.write(fd, b"exit\n"); drain(0.5)
+PYX
+	atxit=$(cd /tmp && python3 "$D/atexit.py" "$D/terat.zsh" 2>&1 | tail -1)
+	[ "$atxit" = LEFT-ON ] ||
+		fail "typing @@ while already asking did not leave the mode: $atxit"
+	note="$note+at-exits"
+
 	uion=$(zsh -f -c "source \"$D/terat.zsh\" 2>/dev/null
 		TERAT_MODE=1; _terat_apply; print -r -- \"\${TERAT_ON:-unset}\"" 2>/dev/null | tail -1)
 	uioff=$(zsh -f -c "source \"$D/terat.zsh\" 2>/dev/null

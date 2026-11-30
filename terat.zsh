@@ -306,7 +306,13 @@ _terat_accept() {
 		return
 	fi
 
-	if [[ $q == '@'* && -z ${${q#@}//[[:space:]]/} ]]; then
+	# A bare @ or @@ with nothing else on the line is a way out, not a question.
+	# Strip every @ before testing: ${q#@} removes one, which is why typing @@ in
+	# ask mode used to reach the agent as the question "@@" instead of leaving.
+	if [[ $q == '@'* && -z ${${q//@/}//[[:space:]]/} ]]; then
+		unsetopt localoptions
+		TERAT_MODE=0
+		_terat_apply
 		BUFFER=
 		zle reset-prompt
 		return
