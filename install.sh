@@ -7,6 +7,57 @@ zshrc=${ZDOTDIR:-$HOME}/.zshrc
 
 say() { printf '%s\n' "$*"; }
 
+# A download is five silent round trips, which reads as a hang. The spinner draws
+# only when stderr is a terminal, so `... | sh >log` and captured output stay
+# byte-for-byte what they were. It reuses terat's own frames.
+spin_fd=''
+[ -t 2 ] && spin_fd=2
+spin_pid=''
+spin_file=''
+spin_draw() {
+	[ -n "$spin_fd" ] || return 0
+	printf '%b' "$1" >&"$spin_fd" 2>/dev/null || :
+}
+spin_stop() {
+	[ -n "$spin_pid" ] || return 0
+	# The loop watches for this file disappearing and stops on its own, so the
+	# sleep inside it cannot draw one more frame after the work has finished.
+	rm -f "$spin_file"
+	# Kill as well as signal: the loop may be inside `sleep`, and until that child
+	# is gone it can still draw one more frame over the restored cursor.
+	kill "$spin_pid" 2>/dev/null || :
+	wait "$spin_pid" 2>/dev/null || :
+	spin_pid=''
+	spin_draw '\r\033[K\033[?25h'
+}
+spin_start() {
+	[ -n "$spin_fd" ] || return 0
+	spin_stop
+	spin_file=${TMPDIR:-/tmp}/terat-spin.$$
+	: >"$spin_file"
+	spin_draw '\033[?25l'
+	spin_label=$1
+	(
+		case ${LC_ALL:-${LC_CTYPE:-${LANG:-}}} in
+		*[Uu][Tt][Ff]*8*) frames='⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏' ;;
+		*) frames='- \\ | /' ;;
+		esac
+		set -f
+		while [ -e "$spin_file" ]; do
+			for f in $frames; do
+				[ -e "$spin_file" ] || break
+				spin_draw "\r\033[K  $f  $spin_label"
+				sleep 0.1 2>/dev/null || sleep 1
+			done
+		done
+	) &
+	spin_pid=$!
+}
+trap 'spin_stop' EXIT
+# A trap on INT replaces the default, so it must exit too: otherwise Ctrl+C only
+# stops the spinner and the installer carries on installing.
+trap 'spin_stop; exit 130' INT TERM
+
 rat() {
 	[ -t 1 ] || return 0
 	cat <<'ART'
@@ -75,14 +126,21 @@ for arg in "${1:-}" "${0:-}"; do
 done
 
 tmp=$(mktemp -d 2>/dev/null || mktemp -d -t terat)
-trap 'rm -rf "$tmp"' EXIT INT TERM
+trap 'rm -rf "$tmp"' EXIT
+trap 'spin_stop; rm -rf "$tmp"; exit 130' INT TERM
 
+spin_start 'downloading terat'
 get "$base" terat >"$tmp/terat" || exit 1
+spin_start 'downloading terat.zsh'
 get "$base" terat.zsh >"$tmp/terat.zsh" || exit 1
+spin_start 'downloading terat.lua'
 get "$base" terat.lua >"$tmp/terat.lua" || exit 1
+spin_start 'downloading tracers'
 get "$base" terat-trace.awk >"$tmp/terat-trace.awk" 2>/dev/null || :
 get "$base" terat-trace.js >"$tmp/terat-trace.js" 2>/dev/null || :
+spin_stop
 
+spin_start 'checking the download'
 head -n 1 "$tmp/terat" | grep -q '^#!/bin/sh' ||
 	die "the download is not terat; check $base"
 grep -q '_terat_accept' "$tmp/terat.zsh" ||
@@ -90,6 +148,8 @@ grep -q '_terat_accept' "$tmp/terat.zsh" ||
 grep -q 'rex.action' "$tmp/terat.lua" ||
 	die "the download is not terat.lua; check $base"
 
+spin_stop
+spin_start "installing to $bindir"
 mkdir -p "$bindir" || die "cannot create $bindir"
 chmod 755 "$tmp/terat" "$tmp/terat.zsh"
 mv "$tmp/terat" "$bindir/terat"
@@ -104,6 +164,7 @@ if [ -s "$tmp/terat-trace.js" ]; then
 	mv "$tmp/terat-trace.js" "$bindir/terat-trace.js"
 fi
 
+spin_stop
 "$bindir/terat" --version >/dev/null 2>&1 ||
 	die "$bindir/terat will not run"
 

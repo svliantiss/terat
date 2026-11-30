@@ -1537,6 +1537,51 @@ cat "$D/install.sh" | HOME=/tmp/ipi sh -s -- --uninstall >/dev/null 2>&1
 	fail "the documented 'sh -s -- --uninstall' pipe form left the binary behind"
 note="$note+pipe-form"
 
+	# The installer used to go silent for five downloads, which reads as a hang.
+	# The spinner must draw on a terminal and must not touch anything else: a
+	# piped run has to stay free of escapes, or `... | sh >log` becomes unreadable.
+	rm -rf /tmp/isp && mkdir -p /tmp/isp
+	TERAT_BIN=/tmp/isp/.local/bin ZDOTDIR=/tmp/isp TERAT_SRC_DIR="$D" \
+		sh "$D/install.sh" >/tmp/isp.out 2>/tmp/isp.err
+	if grep -q "$(printf '\033')" /tmp/isp.out /tmp/isp.err 2>/dev/null; then
+		fail "install.sh wrote escape codes when not on a terminal"
+	fi
+	[ -s /tmp/isp/.local/bin/terat ] ||
+		fail "install.sh did not install when output was redirected"
+	note="$note+spin-quiet"
+
+	cat >"$D/spin.py" <<'PYX'
+import os, pty, time, select, sys
+os.environ.update({"TERM": "xterm-256color", "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+                   "TERAT_BIN": sys.argv[1] + "/.local/bin", "ZDOTDIR": sys.argv[1],
+                   "TERAT_SRC_DIR": sys.argv[2]})
+pid, fd = pty.fork()
+if pid == 0:
+    os.execv("/bin/sh", ["sh", sys.argv[2] + "/install.sh"])
+buf = b""
+end = time.time() + 90
+while time.time() < end:
+    r, _, _ = select.select([fd], [], [], 0.05)
+    if r:
+        try: d = os.read(fd, 65536)
+        except OSError: break
+        if not d: break
+        buf += d
+os.waitpid(pid, 0)
+t = buf.decode("utf-8", "replace")
+frames = sum(t.count(c) for c in "\u280b\u2819\u2839\u2838\u283c\u2834\u2826\u2827\u2807\u280f")
+restored = "\x1b[?25h" in t
+print("FRAMES%d-RESTORED%d" % (frames, 1 if restored else 0))
+PYX
+	spin=$(cd /tmp && python3 "$D/spin.py" /tmp/isp2 "$D" 2>&1 | tail -1)
+	case $spin in
+	FRAMES0-*) fail "the installer drew no progress on a terminal" ;;
+	*-RESTORED0) fail "the installer left the cursor hidden" ;;
+	esac
+	[ -s /tmp/isp2/.local/bin/terat ] ||
+		fail "install.sh did not install when run on a terminal"
+	note="$note+spin-draws"
+
 rm -rf /tmp/ihm && mkdir -p /tmp/ihm
 HOME=/tmp/ihm TERAT_SRC_DIR="$D" sh "$D/install.sh" >/dev/null 2>&1
 [ -s /tmp/ihm/.local/bin/terat-trace.awk ] ||
