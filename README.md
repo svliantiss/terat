@@ -743,8 +743,6 @@ the code is wrong** — see [the rule](CONTRIBUTING.md#the-rule).
 - [`docs/automation.md`](docs/automation.md) — driving terat from a program: the
   serial-turn limit that sets your architecture, why there is no streaming, how a
   failed step reports itself, and the environment a shell-less process needs
-- [`docs/pool.md`](docs/pool.md) — Pool as an interactive front end for terat,
-  what it expects that terat does not have, and why `pool exec` cannot use it
 - [`docs/acp-cli.md`](docs/acp-cli.md) — driving terat headlessly from
   `acp-cli`: how to register it as an override, the six methods it calls, and the
   one method name it spells differently
@@ -753,7 +751,6 @@ the code is wrong** — see [the rule](CONTRIBUTING.md#the-rule).
   mentions attach, and which client callbacks terat never makes
 - [`docs/tracing.md`](docs/tracing.md) — OTLP, why a cost panel can read `$0.00`,
   and joining a trace to the router's ledger
-- [`docs/next-steps.md`](docs/next-steps.md) — what is still missing
 
 ## Rules
 
