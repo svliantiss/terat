@@ -47,7 +47,7 @@ _terat_cmd() {
 
 _terat_tui() {
 	local -a words=(${(z)1})
-	local c=${words[1]:t} # basename, so /usr/bin/vim is still vim
+	local c=${words[1]:t}
 	[[ $c == [a-z]* ]] || return 1
 	local -a tuis=(
 		pi vim vi nvim view less more most man top htop btop bt nano emacs
@@ -70,7 +70,7 @@ _terat_pty() {
 		local job=$!
 		for i in {1..50}; do [[ -s $slv && -s $pidf ]] && break; sleep 0.02; done
 		[[ -s $slv && -s $pidf ]] && break
-		kill $job 2>/dev/null # the other flavour of `script`
+		kill $job 2>/dev/null
 		cmd=(script -q -c "$body" /dev/null)
 	done
 	if [[ -s $slv && -s $pidf ]] && exec {_terat_tee_fd}<>"$(<$slv)"; then
@@ -80,7 +80,7 @@ _terat_pty() {
 		_terat_resize
 		return 0
 	fi
-	[[ -s $pidf ]] && _terat_relay=$(<$pidf) # started anyway: still reap it
+	[[ -s $pidf ]] && _terat_relay=$(<$pidf)
 	kill ${_terat_relay:-$job} 2>/dev/null
 	_terat_relay=0
 	rm -f "$slv" "$pidf"
@@ -103,7 +103,7 @@ _terat_raw() {
 		_terat_shutdown
 	fi
 	: >"$TERAT_RAW"
-	exec {_terat_out_fd}>&1 {_terat_err_fd}>&2 # the real tty, kept aside
+	exec {_terat_out_fd}>&1 {_terat_err_fd}>&2
 	_terat_pty || exec {_terat_tee_fd}>> >(tee -a "$TERAT_RAW")
 }
 
@@ -120,7 +120,7 @@ _terat_bytes() {
 
 _terat_rc() {
 	local rc=$?
-	_terat_capture_off # the tty first: the prompt is drawn straight after this
+	_terat_capture_off
 	(( _terat_pending && rc )) && print -r -- "exit: $rc" >>"$TERAT_THREAD"
 	(( _terat_pending )) && _terat_grab
 	_terat_pending=0
@@ -167,10 +167,6 @@ if (( ! ${+_terat_wrapped} )); then
 			print -rn -- "$p"
 		}
 		_terat_prompt_text() { _terat_render prompt --terminal-width=${COLUMNS:-80} }
-		# How many lines the drawn prompt occupies, which is how far up the
-		# cursor has to step to reach its first line. Starship begins its output
-		# with a newline, so a starship prompt is two lines tall; stepping up
-		# once lands on its blank half and leaves the gap this exists to avoid.
 		_terat_prompt_lines() {
 			local ptxt=$(_terat_prompt_text)
 			print -r -- $(( 1 + ${#${ptxt//[^$'\n']/}} ))
@@ -217,10 +213,6 @@ typeset -g _terat_expand=$([[ -o histexpand ]] && print 1)
 _terat_apply() {
 	_terat_glyph
 	_terat_plugins
-	# starship runs as a child process, so it can only see the mode through the
-	# environment. Without this the prompt in ~/.config/starship.toml never
-	# switched to the rat glyph, whatever the shell was doing: the config asked
-	# `test "$TERAT_ON" = 1` about a variable nothing ever set.
 	if (( TERAT_MODE )); then
 		export TERAT_ON=1
 	else
@@ -244,32 +236,10 @@ _terat_trace() {
 }
 zle -N _terat_key
 
-# `@@` fires on the second at sign, without Return.
-#
-# The README says "type @@ and it fires immediately", so it has to: waiting for
-# Return would make the gesture three keys, and the third is the one everybody
-# forgets. This widget runs on every `@`, takes it into the line, and enters the
-# mode as soon as the line ends in two of them -- whether they were typed, pasted
-# together, or arrived as one bracketed paste.
-#
-# Only a *trailing* `@@` fires. A question that begins with `@@` and continues
-# (`@@why is this slow`) is entered by the same two characters and then asked
-# when Return arrives, because there is nothing to fire on while it is still
-# being typed -- firing on the second `@` of a longer word would cut the word.
 _terat_at() {
 	emulate -L zsh
 	LBUFFER+='@'
-	# Only an at sign pair that begins a word counts: `@@` at the start of the
-	# line, or after a space. Without this, typing an address or a leftover
-	# `a@@b` fires mid-word and the rest of the word is eaten -- measured by
-	# typing `echo a@@b`, which entered the mode instead of echoing.
 	if [[ $LBUFFER == '@@' || $LBUFFER == *[[:space:]]'@@' ]]; then
-		# Fires on the pair and asks nothing, so the line starts empty. It cannot
-		# leave an `@` behind for a following path: `@@` fires before `shot.png`
-		# has been typed, so a leftover `@` would be glued to the *next* word and
-		# `@@why is this slow` would be asked as `@why is this slow`. A file is
-		# named with a single `@` once inside the mode instead, which is the same
-		# reference syntax the mode already uses.
 		BUFFER='@@'
 		_terat_accept
 	fi
@@ -281,21 +251,18 @@ _terat_newline() {
 	(( TERAT_MODE )) && LBUFFER+=$'\n' || zle .accept-line
 }
 zle -N _terat_newline
-bindkey '\e[13;2u' _terat_newline    # kitty: shift+enter
-bindkey '\e[27;2;13~' _terat_newline # xterm modifyOtherKeys: shift+enter
-bindkey '\e\r' _terat_newline        # option/alt+enter
-bindkey '^Xi' _terat_key             # Ctrl+X i
-bindkey '^[i' _terat_key             # Option+i, if the terminal sends meta
-bindkey '\e[105;6u' _terat_key        # ctrl+shift+i (kitty keyboard protocol)
+bindkey '\e[13;2u' _terat_newline
+bindkey '\e[27;2;13~' _terat_newline
+bindkey '\e\r' _terat_newline
+bindkey '^Xi' _terat_key
+bindkey '^[i' _terat_key
+bindkey '\e[105;6u' _terat_key
 zle -N _terat_trace
-bindkey '^Xt' _terat_trace            # Ctrl+X t: trace this session
+bindkey '^Xt' _terat_trace
 
 _terat_line() {
 	zle -I
 	local ptxt=$(_terat_prompt_text) up=$(_terat_prompt_lines) esc=''
-	# Step up the prompt's own height, not one line: a two-line prompt (starship)
-	# left the question one row below where the answer then expected it, which is
-	# the blank row between a question and its answer.
 	while (( up-- )); do esc+=$'\033[1A'; done
 	print -n "${esc}\r\033[K"
 	print -rnP -- "${ptxt#$'\n'}"
@@ -308,7 +275,7 @@ _terat_accept() {
 	local q=$BUFFER
 
 	if [[ ${q//[[:space:]]/} == terat ]]; then
-		unsetopt localoptions # the mode's option changes must outlive the widget
+		unsetopt localoptions
 		TERAT_MODE=$(( ! TERAT_MODE ))
 		_terat_apply
 		BUFFER=
@@ -316,26 +283,17 @@ _terat_accept() {
 		return
 	fi
 
-	# `@@` is the way in. A key binding cannot be it: ctrl+shift+i needs a
-	# terminal that will send it, and most will not -- macOS Terminal cannot
-	# report Ctrl+Shift at all, because Ctrl+I is the TAB byte and the modifier is
-	# gone before zsh sees it. A gesture typed into the line works everywhere the
-	# line editor runs, which is the promise.
-	#
-	# Two at signs, because one is already taken: `@path` attaches a file, so a
-	# single `@` has to stay a file reference. `@@` enters, `@@ question` enters
-	# and asks, and `@@ ` on its own asks nothing.
 	if (( ! TERAT_MODE )) && [[ $q == '@@'* ]]; then
 		unsetopt localoptions
 		TERAT_MODE=1
 		_terat_apply
 		BUFFER=
-		if [[ -z ${${q#@@}//[[:space:]]/} ]]; then # `@@` alone: only switch
+		if [[ -z ${${q#@@}//[[:space:]]/} ]]; then
 			zle reset-prompt
 			return
 		fi
 		_terat_words "${q#@@}"
-		if _terat_named "$_terat_out[1]"; then # keep the @word, it is a path
+		if _terat_named "$_terat_out[1]"; then
 			_terat_ask "${q#@}"
 		else
 			_terat_ask "${${q#@@}# }"
@@ -356,7 +314,7 @@ _terat_accept() {
 	BUFFER=
 	if [[ -z ${q//[[:space:]]/} ]]; then
 		unsetopt localoptions
-		TERAT_MODE=0 # empty line leaves the mode
+		TERAT_MODE=0
 		_terat_apply
 		zle .accept-line
 		return
@@ -365,7 +323,7 @@ _terat_accept() {
 	if [[ $q == '!'* ]]; then
 		local cmd=${q#!}
 		if [[ -n ${cmd//[[:space:]]/} ]]; then
-			print -s -- "$cmd" # keep it in history
+			print -s -- "$cmd"
 			_terat_line "$q"
 			print -r -- "cmd: $cmd" >>"$TERAT_THREAD"
 			local out=$TERAT_THREAD.out
@@ -377,7 +335,7 @@ _terat_accept() {
 				[ -n "$tio" ] && stty "$tio" </dev/tty 2>/dev/null
 				rm -f "$out"
 				_terat_pending=0 _terat_off=''
-				_terat_apply # the prompt is drawn by us now, not by zle
+				_terat_apply
 				zle reset-prompt 2>/dev/null
 				return
 			fi
@@ -435,7 +393,7 @@ _terat_words() {
 				(( i++ ))
 			done
 			if (( $#parts > 1 )) && ! _terat_named "${(j: :)parts}"; then
-				(( i -= $#parts - 1 )) # no such path: give the words back
+				(( i -= $#parts - 1 ))
 				parts=( $w )
 			fi
 			w=${(j: :)parts}
@@ -458,21 +416,12 @@ _terat_answer() {
 	_terat_fd=0
 	_terat_busy=0
 	zle -I
-	# The prompt zle drew when the widget returned is already on the screen:
-	# step onto it, erase it and print the answer there. Redrawing instead
-	# leaves that glyph stranded above the answer, looking like a prompt that
-	# was never asked.
-	# The prompt zle has just drawn may be taller than one line: starship begins
-	# its output with a newline, so it takes two. Stepping up once would land on
-	# its blank half and leave a gap between the question and the answer.
 	local _up=$(_terat_prompt_lines) _esc=''
 	while (( _up-- )); do _esc+=$'\033[1A'; done
 	printf '%s\r\033[K%s\n' "$_esc" "$out"
 	_terat_pump
 }
 
-# The run is watched by zle, not waited on, so the line stays typable while it
-# is out and the answer is printed the moment it lands.
 _terat_run() {
 	_terat_words "$1"
 	_terat_busy=1
@@ -523,8 +472,6 @@ _terat_clean() {
 add-zsh-hook zshexit _terat_clean
 
 TRAPINT() {
-	# An interrupt drops what was waiting, or the queue keeps running after the
-	# user has said stop.
 	_terat_q=()
 	_terat_busy=0
 	(( TERAT_MODE )) && { TERAT_MODE=0; _terat_apply }

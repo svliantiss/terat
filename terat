@@ -1,9 +1,4 @@
 #!/bin/sh
-# terat - ask an AI one question and print the answer.
-#   terat "why did that build fail?"      terat @shot.png "what is this?"
-#   terat claude "why?"                   terat set agent claude
-#   terat acp                             JSON-RPC on stdin, for an editor
-#   terat --version
 
 thread=${TERAT_THREAD:-${HOME:-.}/.terat/thread.$PPID}
 terat_version=1.0.0
@@ -440,7 +435,7 @@ __TERAT_ACP_AWK__
 	while acp_next; do
 		case $acp_line in
 		*[![:space:]]*) ;;
-		*) continue ;; # a blank line carries nothing
+		*) continue ;;
 		esac
 		acp_id=$(acp_get_id "$acp_line")
 		acp_method=$(acp_get method "$acp_line")
@@ -468,14 +463,6 @@ __TERAT_ACP_AWK__
 			acp_sid=sess_$acp_n
 			acp_sessions="$acp_sessions $acp_sid"
 			eval "acp_dir_$acp_sid=\$acp_where"
-			# A session owns a thread, the way a shell does.
-			#
-			# The thread is keyed on $PPID, which is exactly what makes two questions in one
-			# shell a conversation: the shell outlives both calls, so both land on one file.
-			# Each turn here is a subshell forked from this bridge, and its parent is gone
-			# when the turn ends -- so $PPID differed every turn, the thread file was new
-			# each time, and the second question of a session was asked with no history, as
-			# though the first had never happened. Sending a second prompt is the whole point.
 			eval "acp_thread_$acp_sid=\$acp_tmp/thread.$acp_sid"
 			acp_m=$(cfg_get model)
 			acp_opts=''
@@ -515,12 +502,6 @@ __TERAT_ACP_AWK__
 				acp_aopts="$acp_aopts${acp_aopts:+,}{\"value\":\"$_aa\",\"name\":\"$_aa\"}"
 			done
 			acp_reply "$acp_id" "{\"sessionId\":\"$acp_sid\",\"configOptions\":[{\"type\":\"select\",\"id\":\"model\",\"category\":\"model\",\"name\":\"Model\",\"currentValue\":\"$(acp_esc "$acp_m")\",\"options\":[$acp_opts]},{\"type\":\"select\",\"id\":\"_agent\",\"category\":\"_agent\",\"name\":\"Agent\",\"currentValue\":\"$(acp_esc "$acp_agent_now")\",\"options\":[$acp_aopts]}],\"modes\":{\"currentModeId\":\"ask\",\"availableModes\":[{\"id\":\"ask\",\"name\":\"Ask\",\"description\":\"One question, one answer.\"}]}}" ;;
-		# The spec name is session/set_config_option, and the Rust SDK's
-		# SetSessionConfigOptionRequest serialises to it. Some clients call the
-		# serialiser method name instead and send session/set_session_config_option --
-		# acp-cli, a real client in use, does -- and got -32601 for a method that
-		# works. Both spellings mean the same request, so both are served; the reply
-		# is identical because the rest of the branch never looks at the name again.
 		session/set_config_option | session/set_session_config_option)
 			acp_sid=$(acp_get sessionId "$acp_line")
 			acp_cfg=$(acp_get configId "$acp_line")
@@ -579,9 +560,6 @@ __TERAT_ACP_AWK__
 				acp_error "$acp_id" -32602 'no text content in prompt'
 				continue
 			fi
-			# Referenced files arrive as arguments, because that is the only way terat
-			# attaches: `terat '@file' question`. Passing them inside the question text
-			# would make them words, and the agent would read a filename it cannot open.
 			set --
 			acp_np=$(acp_paths "$acp_line")
 			if [ -n "$acp_np" ]; then
@@ -603,9 +581,6 @@ __TERAT_ACP_AWK__
 			acp_errf=$acp_tmp/err.$$
 			acp_pidf=$acp_tmp/pid.$$
 			acp_thr=$(acp_var thread "$acp_sid")
-			# Handed down as TERAT_THREAD, because the turn is a child process and cannot see
-			# this bridge's variables: without it the child recomputes the default thread from
-			# its own $PPID and answers as though the session were brand new.
 			[ -n "$acp_thr" ] || acp_thr=$acp_tmp/thread.$acp_sid
 			(
 				cd "$acp_where" 2>/dev/null || cd .
@@ -725,7 +700,7 @@ if [ "${1:-}" = '--' ]; then
 	shift
 else
 	case ${1:-} in
-	'' | -*) ;; # no question yet, or a flag rather than a name
+	'' | -*) ;;
 	*)
 		if is_agent "$1" && [ "$#" -gt 1 ]; then
 			agent=$1
@@ -873,16 +848,6 @@ if [ "$#" -eq 0 ] && [ -t 0 ] && [ -t 1 ]; then
 	bare_shell=1
 fi
 
-# A GUI app does not inherit a login shell's PATH. It gets launchd's, which is
-# /usr/bin:/bin:/usr/sbin:/sbin, and the agents are installed in ~/.local/bin --
-# so `terat acp` spawned from an editor handshook perfectly, created a session,
-# and then failed the first turn with "pi is not installed" on a machine where pi
-# was installed. The message was about the search path, not about the machine,
-# and it arrived after a successful handshake, which reads like a broken agent.
-#
-# Look where the package managers put things before believing the agent is absent.
-# Only after PATH, so an explicit PATH still decides; and only for the lookup, so
-# nothing else about the environment is rewritten.
 for _p in "$HOME/.local/bin" /opt/homebrew/bin /usr/local/bin; do
 	case ":$PATH:" in
 	*":$_p:"*) ;;
@@ -897,8 +862,6 @@ if [ -z "${TERAT_CMD:-}" ] && [ -z "$bare_shell" ]; then
 	if ! command -v "$bin" >/dev/null 2>&1; then
 		printf 'terat: %s is not installed, and it is what answers the question\n' "$bin" >&2
 		printf 'terat: install it, point TERAT_CMD at another harness, or ask a different agent: %s\n' "$agents" >&2
-		# Say where it looked, because the usual cause is a PATH that is not the
-		# one the user's shell has.
 		printf 'terat: looked on PATH=%s\n' "$PATH" >&2
 		exit 127
 	fi
@@ -1017,9 +980,6 @@ tty_out() {
 	[ -t 1 ] || [ -n "${TERAT_TTY:-}" ]
 }
 
-# The spinner is for a person, never for whatever is reading the answer. In ask
-# mode the answer is read through a pipe, so draw frames on the terminal itself
-# instead of leaving them in the text.
 spin_fd=''
 if [ -t 1 ]; then
 	spin_fd=1
@@ -1056,8 +1016,6 @@ spin() {
 		for f in $frames; do
 			sleep 0.1 2>/dev/null || sleep 1
 			kill -0 "$pid" 2>/dev/null || return 0
-			# Erase first: ask mode draws the prompt on the line the spinner
-			# borrows, so a bare \r would leave "⠦ rat on  main 🟅" behind.
 			spin_draw "\r\033[K$f "
 			if done_yet; then
 				: >"$tmp.stopped"
@@ -1097,7 +1055,7 @@ here() {
 	[ -n "$names" ] || return 0
 	total=$(printf '%s\n' "$names" | wc -l | tr -d ' ')
 	names=$(printf '%s\n' "$names" | head -n "${TERAT_LIST:-20}" | tr '\n' ' ')
-	names=${names% } # tr leaves one behind
+	names=${names% }
 	[ "$total" -gt "${TERAT_LIST:-20}" ] && names="$names... ($total in all)"
 	printf 'Here: %s\n' "$names"
 	printf '\n'
@@ -1339,9 +1297,6 @@ if tty_out; then
 	[ -n "$cols" ] || cols=$(tput cols 2>/dev/null)
 	case $cols in ''|*[!0-9]*) cols=80 ;; esac
 	[ "$cols" -ge 20 ] || cols=80
-	# Ask mode has already erased the line the answer belongs on, so a blank
-	# line here would push the answer down one and leave a gap under the
-	# question. Piped through a shell prompt, the gap is wanted.
 	[ -n "${TERAT_TTY:-}" ] || printf '\n'
 	if command -v fold >/dev/null 2>&1; then
 		label | fold -s -w $((cols - 1))
@@ -1351,11 +1306,6 @@ if tty_out; then
 else
 	printf '%s\n' "$ans"
 fi
-# The thread is a convenience, not the answer: with no writable HOME it lands in the
-# cwd, and with a read-only cwd there is nowhere to put it. The mkdir above already
-# treats that as non-fatal; this append did not -- so on the documented "no HOME at
-# all" setup the answer arrived and then one line of the product's own output was
-# replaced by "No such file or directory" from the shell.
 printf 'user: %s\nassistant: %s\n' "$q" "$ans" 2>/dev/null >>"$thread"
 
 trace_ask
