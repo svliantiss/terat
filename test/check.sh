@@ -1532,6 +1532,10 @@ HOME=/tmp/ihm TERAT_SRC_DIR="$D" sh "$D/install.sh" >/dev/null 2>&1
 	fail "install.sh did not install terat-trace.awk, so tracing cannot send"
 note="$note+tracer-installed"
 
+[ -s /tmp/ihm/.local/bin/terat-trace.js ] ||
+	fail "install.sh did not install terat-trace.js, so pi gets no -e extension and tracing silently does nothing"
+note="$note+trace-js-installed"
+
 grep -qF '(\_/)' "$D/install.sh" ||
 	fail "the installer lost its rat"
 grep -qF '[ -t 1 ] || return 0' "$D/install.sh" ||

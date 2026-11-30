@@ -68,7 +68,7 @@ for arg in "${1:-}" "${0:-}"; do
 		drop_rc
 		drop_keybind
 		rm -f "$bindir/terat" "$bindir/terat.zsh" "$bindir/terat.lua" \
-			"$bindir/terat-trace.awk"
+			"$bindir/terat-trace.awk" "$bindir/terat-trace.js"
 		say "removed terat from $bindir"
 		exit 0
 	fi
@@ -81,6 +81,7 @@ get "$base" terat >"$tmp/terat" || exit 1
 get "$base" terat.zsh >"$tmp/terat.zsh" || exit 1
 get "$base" terat.lua >"$tmp/terat.lua" || exit 1
 get "$base" terat-trace.awk >"$tmp/terat-trace.awk" 2>/dev/null || :
+get "$base" terat-trace.js >"$tmp/terat-trace.js" 2>/dev/null || :
 
 head -n 1 "$tmp/terat" | grep -q '^#!/bin/sh' ||
 	die "the download is not terat; check $base"
@@ -97,6 +98,10 @@ mv "$tmp/terat.lua" "$bindir/terat.lua"
 if [ -s "$tmp/terat-trace.awk" ] && grep -qF 'TERAT_TRACE_Q' "$tmp/terat-trace.awk"; then
 	chmod 644 "$tmp/terat-trace.awk"
 	mv "$tmp/terat-trace.awk" "$bindir/terat-trace.awk"
+fi
+if [ -s "$tmp/terat-trace.js" ]; then
+	chmod 644 "$tmp/terat-trace.js"
+	mv "$tmp/terat-trace.js" "$bindir/terat-trace.js"
 fi
 
 "$bindir/terat" --version >/dev/null 2>&1 ||
