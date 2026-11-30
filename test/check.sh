@@ -1595,6 +1595,21 @@ cat "$D/install.sh" | HOME=/tmp/ipi sh -s -- --uninstall >/dev/null 2>&1
 	fail "the documented 'sh -s -- --uninstall' pipe form left the binary behind"
 note="$note+pipe-form"
 
+# The PATH warning must describe the shell the user will get, not the installer's
+# own environment. A .zshrc that already exports the directory means silence.
+rm -rf /tmp/ipc && mkdir -p /tmp/ipc
+printf 'export PATH="$PATH:/tmp/ipc/.local/bin"\n' >/tmp/ipc/.zshrc
+pmsg=$(HOME=/tmp/ipc TERAT_SRC_DIR="$D" sh "$D/install.sh" 2>&1)
+case $pmsg in
+*'not on PATH'*) fail "installer warned about PATH that .zshrc already sets" ;;
+esac
+rm -rf /tmp/ipd && mkdir -p /tmp/ipd
+pmsg=$(HOME=/tmp/ipd TERAT_SRC_DIR="$D" sh "$D/install.sh" 2>&1)
+case $pmsg in
+*'not on PATH'*) ;;
+*) fail "installer stayed silent when PATH is genuinely missing" ;;
+esac
+
 	# The installer used to go silent for five downloads, which reads as a hang.
 	# The spinner must draw on a terminal and must not touch anything else: a
 	# piped run has to stay free of escapes, or `... | sh >log` becomes unreadable.

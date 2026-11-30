@@ -233,14 +233,23 @@ else
 	say "install one and it answers; terat has no key of its own"
 fi
 
+# Reflect the shell the user will actually get, not this child process: a
+# .zshrc that already exports $bindir means there is nothing to tell them.
+on_path=''
 case ":${PATH}:" in
-*":$bindir:"*) ;;
-*) say "note: $bindir is not on PATH; add it with"
-   case $bindir in
-   "$HOME"/*) say "  echo 'export PATH=\"\$HOME/${bindir#"$HOME"/}:\$PATH\"' >> ~/.zshrc" ;;
-   *) say "  echo 'export PATH=\"$bindir:\$PATH\"' >> ~/.zshrc" ;;
-   esac ;;
+*":$bindir:"*) on_path=1 ;;
 esac
+if [ -z "$on_path" ] && [ -f "$zshrc" ] && grep -qF "$bindir" "$zshrc" &&
+	grep -qE "^[[:space:]]*export[[:space:]]+PATH" "$zshrc"; then
+	on_path=1
+fi
+if [ -z "$on_path" ]; then
+	say "note: $bindir is not on PATH; add it with"
+	case $bindir in
+	"$HOME"/*) say "  echo 'export PATH=\"\$HOME/${bindir#"$HOME"/}:\$PATH\"' >> ~/.zshrc" ;;
+	*) say "  echo 'export PATH=\"$bindir:\$PATH\"' >> ~/.zshrc" ;;
+	esac
+fi
 
 if [ -d "${XDG_CONFIG_HOME:-$HOME/.config}/rex" ]; then
 	say "Rex is installed. For Cmd+Shift+I there, add to its init.lua:"
