@@ -1,5 +1,8 @@
 # What acpx does better, and what terat should take from it
 
+Companion: [`docs/openinterpreter-review.md`](openinterpreter-review.md) covers the
+installer and product-boundary side, where Open Interpreter is stronger.
+
 Reviewed: [`openclaw/acpx`](https://github.com/openclaw/acpx) v0.23.0, HEAD
 `170985b`, cloned read-only to `refs.local/acpx/` (gitignored, never vendored).
 Everything below was measured against this checkout of terat.
