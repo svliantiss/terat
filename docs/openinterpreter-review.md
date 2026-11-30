@@ -1,375 +1,362 @@
 # What Open Interpreter does better, and what terat should take from it
 
+Second pass. The first version of this doc was written from Open Interpreter's
+documentation and README. This one is written from its source — `install.sh` read
+in full, `codex-rs/acp-server` read in full — and it tests terat against what it
+found. Where the first pass was shallow, it says so.
+
 Reviewed: [`openinterpreter/openinterpreter`](https://github.com/openinterpreter/openinterpreter)
 v0.0.66, HEAD `c1723324c`, cloned read-only to `refs.local/openinterpreter/`
 (gitignored, never vendored). 439 MB on disk, 329 MB of it history; 10 846
-commits.
+commits; 2 636 Rust test files; 29 GitHub workflows.
 
-This is a **fork of OpenAI's Codex**, rewritten in Rust, whose stated thesis is in
-its own README: *"a fork of OpenAI's Codex, with a focus on emulating the agent
-harness that gets the best performance out of low-cost models."*
-
-That makes it the second-most-relevant repo in this folder for terat, and in one
-specific way more relevant than acpx: terat's whole job is *wrapping other
-people's agent CLIs* — pi, claude, codex, opencode, grok, dsh. Open Interpreter
-went the other way (`/harness` re-shapes its own runtime to *speak like* Claude
-Code, Kimi, Qwen, SWE-agent), but both projects live or die on the same
-questions: how do you install without a package manager, how do you survive
-somebody else's CLI versioning, and how do you stay interoperable without
-becoming a private island.
-
-Companion doc: [`docs/acpx-review.md`](acpx-review.md) covers the ACP-client side.
-This one is mostly about the **installer and product-boundary** side, where
-Open Interpreter is substantially better than terat.
+Companion: [`docs/acpx-review.md`](acpx-review.md).
 
 ---
 
-## 1. The installer is tested, and terat's is not
+## 0. What the first pass missed
 
-This is the headline finding, and it is uncomfortable.
+The first pass called Open Interpreter's installer "tested, unlike terat's". That
+is true and it is the least interesting thing about it. The interesting thing is
+*what* the tests assert, and what the installer does about failure — three
+mechanisms terat has no equivalent of:
 
-| | Open Interpreter | terat |
-| --- | --- | --- |
-| `install.sh` | 1 228 lines | 257 lines |
-| test for it | `scripts/install/test_install_sh.py`, **424 lines** | none as a file; claims live inside `test/check.sh` |
-| checksum verification | SHA-256 against a published `SHA256SUMS` asset | **none** |
-| existing-install detection | yes, by package manager | **none** |
-| non-interactive flag | `OPEN_INTERPRETER_NONINTERACTIVE` | **none** |
-| Windows script | `install.ps1` + its own test | n/a |
+1. **A staging directory and an atomic rename** (§1.1).
+2. **An install lock with stale-lock recovery** (§1.2).
+3. **Fail-closed digest verification** (§2).
 
-terat's claims *do* cover the installer (88 matches for `install` in
-`test/check.sh`), and this session added three of them. That is real. But they
-are shell substrings inside a general suite. Open Interpreter wrote a Python
-`unittest` module whose job is only the installer, with fake release assets —
-`write_executable()`, `sha256()`, `tarfile` — so it can assert on the *download
-and extraction* path without a network. Its first test alone is worth copying:
+terat has none of the three. Each is a few dozen lines. Two of them fix bugs in
+terat that are reachable by pressing Ctrl+C at the wrong moment.
 
-```python
-def test_help_advertises_only_open_interpreter_environment_names(self):
-    result = subprocess.run([str(INSTALL_SH), "--help"], ...)
-    self.assertIn("OPEN_INTERPRETER_RELEASE", result.stdout)
-    self.assertNotIn("CODEX_NON_INTERACTIVE", result.stdout)
-```
+---
 
-It asserts that a **fork did not leak its parent's environment variable names into
-user-facing help**. terat has no equivalent, and it is a live risk: the agent
-list is already duplicated in four files (§3), so `TERAT_*` names drifted before.
+## 1. The installer: what 1 228 lines buys
 
-### 1.1 The real gap: terat does not verify its download
+`scripts/install/install.sh` is 1 228 lines against terat's 257. The ratio is not
+the point; the three failure modes it handles are.
 
-terat's `"checking the download"` step is three `grep`s:
+### 1.1 Stage, then rename — terat mutates in place
+
+Open Interpreter never installs into a live directory. Every layout does the same
+dance (`install_package_release`, `:816`):
 
 ```sh
-head -n 1 "$tmp/terat" | grep -q '^#!/bin/sh' ||
-	die "the download is not terat; check $base"
-grep -q '_terat_accept' "$tmp/terat.zsh" || die "the download is not terat.zsh; check $base"
-grep -q 'rex.action' "$tmp/terat.lua" || die "the download is not terat.lua; check $base"
+stage_release="$RELEASES_DIR/.staging.$(basename "$release_dir").$$"
+mkdir -p "$stage_release"
+tar -xzf "$archive_path" -C "$stage_release"
+# ... chmod, verify ...
+if [ -e "$release_dir" ] || [ -L "$release_dir" ]; then rm -rf "$release_dir"; fi
+mv "$stage_release" "$release_dir"
 ```
 
-That answers *"is this plausibly terat?"*. It does not answer *"is this the
-terat I meant?"*. A truncated file that still contains the marker passes. A
-tampered file that keeps the marker passes. Open Interpreter's answer:
+The live path is replaced by a single `mv` of a fully-populated directory. Until
+that `mv`, the old install is untouched and working; after it, the new one is
+whole. There is no window in which a user has a half-installed tree.
+
+Then `update_current_link` (`:897`) swaps a symlink atomically, with
+`replace_path_with_symlink` (`:621`) trying `mv -Tf`, then `mv -hf`, then
+`rm && mv` — because macOS `mv` historically lacks `-T`. And
+`release_dir_is_complete` (`:863`) checks the staged tree has every executable it
+expects, including `bwrap` on Linux specifically, before it is promoted.
+
+terat instead moves five files **one at a time** into the live directory
+(`install.sh:175`):
 
 ```sh
-verify_archive_digest() {
-  actual_digest="$(file_sha256 "$archive_path")"
-  if [ "$actual_digest" != "$expected_digest" ]; then
-    echo "Downloaded $PRODUCT_NAME archive checksum did not match expected digest." >&2
-    exit 1
+mv "$tmp/terat" "$bindir/terat"
+mv "$tmp/terat.zsh" "$bindir/terat.zsh"
+mv "$tmp/terat.lua" "$bindir/terat.lua"
+```
+
+Between the first `mv` and the last there is a real window — a `SIGINT` during
+`spin`'s `install` phase, a full disk, a `kill -9` — where `$bindir/terat` is the
+new version and `$bindir/terat.zsh` is still the old one. Because `terat.zsh`
+drives `terat`, that state is *between two files that must agree*: the shell
+widget from one release talking to the CLI from another.
+
+I could not win the race reliably in a test (`kill -9` at 0.4 s and 0.55 s both
+landed after the last `mv` — the window is milliseconds), which is exactly why it
+has never bitten. It is still the wrong shape, and the fix is OI's: install into
+`$bindir/.terat.$$`, then one `mv`. That also shrinks the concurrency hazard in
+§1.2 to a single rename.
+
+### 1.2 An install lock, with stale-lock recovery
+
+`acquire_install_lock` (`:565`) tries three mechanisms in order — `lockf` on
+macOS, `flock` elsewhere, and a `mkdir` fallback with a PID file:
+
+```sh
+if [ "$os" = "darwin" ] && command -v lockf >/dev/null 2>&1; then
+  : >>"$LOCK_FILE"; exec 9<>"$LOCK_FILE"; lockf 9; return
+fi
+if command -v flock >/dev/null 2>&1; then
+  exec 9>"$LOCK_FILE"; flock 9; return
+fi
+while ! mkdir "$LOCK_DIR" 2>/dev/null; do
+  if mkdir_lock_is_stale; then
+    warn "Removing stale installer lock at $LOCK_DIR"; rm -rf "$LOCK_DIR"; continue
   fi
-}
+  sleep 1
+done
 ```
 
-with a `file_sha256()` that falls back across `sha256sum` → `shasum -a 256` →
-`openssl dgst -sha256`, so it works on macOS and Linux without assuming a
-package.
+`mkdir_lock_is_stale` (`:541`) is careful in the way that matters: if the stored
+PID is alive it is *not* stale; if the timestamp is unreadable it *is*.
 
-The honest counter-argument: terat fetches **four small text files over HTTPS**
-from one host, and a checksum file fetched from the same host over the same
-channel is only as trustworthy as the host. Checksums defend against a corrupted
-mirror and a truncated transfer, not against a compromised origin. Still — the
-`curl | sh` idiom means the user has already granted the origin full execution,
-and a published `SHA256SUMS` costs an afternoon and removes the whole
-"half-downloaded script" class of failure. I would rank this **high value, low
-urgency** — worth doing, not worth panicking about.
+terat has no lock, and it is not theoretical. Two installers run concurrently:
 
-### 1.2 What terat does better here, and should keep
+```
+$ (install.sh &) ; (install.sh &) ; wait
+A done rc=0
+B done rc=0
+$ grep -c 'terat.zsh' ~/.zshrc
+2
+```
 
-Do not over-correct. Open Interpreter's installer installs a **native binary per
-platform**, so it must detect arch, pick a release asset, verify, extract, and
-symlink. terat installs four files whose content is the same on every platform,
-which is why 257 lines is enough. The lesson is the *test*, not the 1 228 lines.
+Both succeed, and the `source` line is appended **twice**. I checked the damage
+before claiming it: `terat.zsh` has no double-source guard (`head -20`), but it is
+idempotent — `typeset -g TERAT_MODE=0` re-runs, the `bindkey` is re-bound, the
+`@` widget still works. Verified in a pty with a deliberately doubled `.zshrc`:
 
-terat's `--uninstall` is also better than Open Interpreter's: `grep -n uninstall
-scripts/install/install.sh` finds only `brew/bun/npm uninstall` of a *conflicting
-Codex*, i.e. Open Interpreter has no uninstall for itself. terat has one, and this
-session proved it works — and found that it leaves a dangling Rex `dofile`
-(already fixed in `init.lua`, not yet in the installer).
+```
+double-sourced: @@ enters ask mode: True
+double-sourced: bindkey present  : True
+```
 
----
+So the duplicate is cosmetic today, and would stop being cosmetic the moment
+`terat.zsh` gained any accumulating state. Worth fixing because the fix is free:
+guard the append with `grep -qF` — the installer already does exactly that for the
+Ghostty keybind.
 
-## 2. They answer the question terat fumbled this session
+### 1.3 Ghostty and terminal guidance, which terat already matches
 
-Recall the bug: the installer appended to `.zshrc`, the installing shell had
-already read it, so `@@` answered `command not found`, and the user reasonably
-concluded the install was broken.
-
-Open Interpreter solves this in two places, and both are worth copying verbatim.
-
-**In the installer** (`scripts/install/install.sh:744`) it prints a command that
-works *in the shell you are already in*, then a separate instruction for future
-terminals:
+OI's `print_launch_instructions` (`:735`) is the function terat's `exec zsh` note
+was modelled on and now equals:
 
 ```sh
 step "Current terminal: export PATH=\"$BIN_DIR:\$PATH\" then run: $start_command"
 step "Future terminals: open a new terminal and run: $start_command"
 ```
 
-**In the docs** (`docs/install.md:22`) the ordering is explicit — restart
-*before* verifying, never after:
+`docs/install.md:22` says the shouter version of the same thing: "Restart your
+shell after installation, then verify the binary." terat's note is one line in
+`install.sh` plus the `at_added` flag; the difference is that OI separates
+*current* from *future* terminal, which is the distinction users actually get
+wrong. terat's phrasing already does this, so the first pass's recommendation
+here is withdrawn.
 
-> Restart your shell after installation, then verify the binary:
->
-> ```bash
-> interpreter --version
-> ```
+### 1.4 An edge case worth stealing: self-referential install directory
 
-terat's new message (added this session) says `to use @@ right now, run: exec
-zsh`, which is the same idea. Two refinements from reading theirs:
-
-1. **Separate "current" from "future".** terat's message offers `exec zsh` *or*
-   "open a new tab" as if interchangeable. They are not: one preserves your
-   directory and history, the other does not. Say which is which.
-2. **Put it in `docs/install`-equivalent prose too.** terat's note lives only in
-   installer output, which scrolls away. A user who installs, gets distracted,
-   and comes back an hour later reads the README, not their scrollback.
-
----
-
-## 3. Conflict detection: terat silently installs a second copy
-
-`handle_conflicting_install()` in their installer classifies any existing Codex
-and offers to remove it, with the reasoning stated plainly:
-
-```
-step "Detected existing $manager-managed Codex at $existing_path"
-warn "Multiple managed Codex installs can be ambiguous because PATH order decides which one runs."
-```
-
-terat has nothing like this. `grep -n "already\|existing\|Detected" install.sh`
-returns one hit, and it is about a `.zshrc` line, not an install. So on a machine
-with terat already present, `curl … | sh` just overwrites four files in
-`$bindir` — which is usually what you want, but it is silent, and it cannot tell
-you that you have a **stale copy somewhere earlier on PATH**, which is the actual
-failure mode: `terat --version` reports the old one, and the new install looks
-broken.
-
-Cheapest useful version, no package-manager knowledge needed:
+`reject_self_referential_install_dir` (`:925`) resolves both paths with
+`pwd -P` and refuses:
 
 ```sh
-old=$(command -v terat 2>/dev/null)
-if [ -n "$old" ] && [ "$old" != "$bindir/terat" ]; then
-	say "note: another terat is already at $old and wins on PATH; remove it or"
-	say "      put $bindir first, or this install will appear to do nothing."
+if [ -n "$managed_dir_real" ] && [ "$managed_dir_real" = "$bin_dir_real" ]; then
+  echo "OPEN_INTERPRETER_INSTALL_DIR ($BIN_DIR) resolves to this release's managed
+        executable directory ($managed_dir_real)." >&2
+  echo "Installing here would overwrite the managed executable with a
+        self-referential symlink. Choose a different ..." >&2
+  exit 1
 fi
 ```
 
-Open Interpreter's `classify_existing_codex` is over-engineering for four text
-files. The *check* is not.
+terat accepts `TERAT_BIN` and writes into it without resolving symlinks. Setting
+`TERAT_BIN` to a symlink that loops back is a narrow case, but the pattern — `pwd
+-P` both sides, compare, refuse with an actionable message — is three lines and
+terat has no path-realism check anywhere.
 
 ---
 
-## 4. Portability: the strongest idea in the repo
+## 2. Download verification: terat's check is a shebang test
 
-`docs/portability.md` is the doc I would most like terat to have an equivalent of.
-Its thesis:
-
-> Open Interpreter's goal is to participate in a shared agent ecosystem, not
-> create a private island of instructions, skills, and workflows. When a practical
-> cross-tool standard exists, Open Interpreter should read it directly and preserve
-> it in a form other compatible tools can use.
-
-and then the rule that makes it real rather than aspirational:
-
-> Before adding a new product-owned file format or directory, first check whether
-> an established agent, editor, or operating-system standard can represent the
-> same data. If a product-specific format is still necessary: 1. Use plain,
-> documented data where practical. 2. Keep the boundary narrow. 3. Provide a
-> migration or export path for user-authored data. 4. Avoid making the
-> product-specific copy the only usable source of truth.
-
-with a table of what is shared and what is not:
-
-| Capability | Shared surface |
-| --- | --- |
-| Project instructions | `AGENTS.md` |
-| Project skills | `.agents/skills/` |
-| Personal skills | `~/.agents/skills/` |
-| Tool integrations | MCP |
-| Editor and client integration | ACP |
-| Programmatic execution | Codex-compatible exec protocol |
-
-### How this applies to terat, concretely
-
-terat stores its conversation in `~/.terat/thread.$$` — a private format, keyed on
-a PID, with no export path, and (per `docs/acpx-review.md` §2) no continuity
-across tabs. Measured against those four rules it scores 0/4.
-
-The portability answer is not "make a better private format". It is: **the
-transcript is the scrollback**, which terat already says in
-`docs/acp-compatibility.md` ("terat's thread is the scrollback, not a database").
-That is a defensible position, and it is *more* portable than a JSON store,
-because the user's shell already owns it. What is missing is the consequence:
-if the thread is not data, then `@@` cannot promise memory. Right now
-`docs/automation.md` promises history across turns while `tail -n 200` silently
-truncates it.
-
-So the actionable version of this lesson is narrower than Open Interpreter's:
-**write down, once, which of terat's state is data and which is ephemeral, and
-make every doc agree.** That is a paragraph, not a project.
-
----
-
-## 5. Interop testing as a first-class script
-
-`scripts/test-codex-sdk-compat.sh` exists so that a claim in the README — *"keep
-the SDK and make a one-line binary override"* — is executable rather than
-asserted:
+Open Interpreter resolves a release, reads the GitHub release metadata, and pulls
+the SHA-256 for each asset out of it (`:267`), validating the shape first:
 
 ```sh
--const codex = new Codex();
-+const codex = new Codex({ codexPathOverride: "interpreter" });
+case "$digest" in
+  sha256:????????????????????????????????????????????????????????????????)
+    printf '%s\n' "${digest#sha256:}"; ;;
+  *) return 1; ;;
+esac
 ```
 
-It builds the real TypeScript SDK and runs one named test
-(`--testNamePattern "resumes thread by id"`) against `interpreter`. If the fork
-breaks the interface it claims to preserve, CI says so.
+and `release_asset_digest` **fails closed** if the digest is missing (`:293`):
 
-terat makes a comparable claim — `docs/acp-compatibility.md` cites
-`acp-tck` at `1 failed, 68 passed, 81 skipped` — and that is genuinely good, and
-better than Open Interpreter's single jest pattern in breadth. But terat's claim
-is *manual*: the number is pasted in a doc and nothing re-runs it. Two ways to
-close that, cheapest first:
-
-1. A `test/interop.sh` that runs the `acp-tck` invocation from the doc and fails if
-   the pass count drops below the recorded 68. It needs `uvx` (absent on this
-   machine — `uvx` and `uv` are both missing, so the suite must skip cleanly, which
-   is itself the pattern `test/check.sh` already uses for `tmux`).
-2. Do nothing, but mark the number with the date and the tck version, so a reader
-   knows it is a snapshot rather than a guarantee. The doc already pins
-   `acp-tck@v0.5.0`, which is most of this.
-
-Honest assessment: Open Interpreter's script is 36 lines and tests one pattern.
-This is a *pattern* worth knowing about, not a project to copy.
-
----
-
-## 6. Their ACP server confirms the bug found in acpx's spec
-
-`docs/acpx-review.md` §1.1 reports that terat replies to `session/cancel`, which
-is a notification, and emits `{"jsonrpc":"2.0","id":,"result":{}}` — invalid
-JSON.
-
-Open Interpreter's Rust ACP server gets this right by *construction*, which is the
-clearest confirmation that terat's line is a bug and not a design choice. In
-`codex-rs/acp-server/src/lib.rs` the two registrations are separate methods, and
-`session/cancel` goes through the notification path, which returns `Ok(())` and
-writes no frame:
-
-```rust
-.on_receive_notification(
-    {
-        let agent = agent.clone();
-        async move |notification: CancelNotification, cx: ConnectionTo<Client>| {
-            let agent = agent.clone();
-            cx.spawn(async move { agent.cancel(notification).await })?;
-            Ok(())
-        }
-    },
-    acp::on_receive_notification!(),
-)
+```sh
+if [ -z "$digest" ]; then
+  echo "Could not find SHA-256 digest for release asset $asset." >&2
+  exit 1
+fi
 ```
 
-and `cancel()` itself returns `Result<(), Error>` — the outcome is carried by the
-*in-flight prompt's* `stopReason`, exactly as the conformance spec requires.
+There is a second manifest check (`package_archive_digest`, `:305`) and
+`verify_archive_digest` (`:352`) at the point of extraction.
 
-The transferable lesson is the typing, not the Rust: **a notification handler
-cannot return a response, because the handler has no return channel for one.** In a
-shell script with `printf`, nothing stops you writing `"id":,`. A `$acp_id` that
-is either empty or a number, and a single `acp_reply` that refuses an empty id,
-recovers most of the type system's help for one line of code.
+terat's entire verification is three `grep`s (`install.sh:164-169`):
 
-Note also what Open Interpreter's server does **not** do: `grep -n "loadSession\|sessionCapabilities"
-src/lib.rs` returns nothing. It advertises no session capabilities either. So
-terat's `loadSession:false` / `sessionCapabilities:{}` is not a deficiency
-relative to a serious sibling — it is the same honest position acpx's spec
-describes as "an agent that claims less is tested on less".
+```sh
+head -n 1 "$tmp/terat" | grep -q '^#!/bin/sh' || die "the download is not terat; check $base"
+grep -q '_terat_accept' "$tmp/terat.zsh" || die "..."
+grep -q 'rex.action' "$tmp/terat.lua" || die "..."
+```
+
+A two-line file beginning `#!/bin/sh` satisfies the first check:
+
+```
+$ printf '#!/bin/sh\necho partial\n' > /tmp/t3.sh
+$ head -n 1 /tmp/t3.sh | grep -q '^#!/bin/sh' && echo pass
+pass
+```
+
+So "is this terat" means "does it start with a shebang". Five files are fetched
+independently (`get "$base" terat`, `.zsh`, `.lua`, `-trace.awk`, `-trace.js`)
+with nothing tying them to one another or to a version. A truncated `terat` plus
+an intact `terat.zsh` installs happily.
+
+**The honest framing:** terat fetches from
+`https://raw.githubusercontent.com/svliantiss/terat/main`
+(`install.sh:4`), so an attacker who can substitute one file can substitute the
+installer. Checksums would not stop a network attacker here. What they *would*
+stop is **version skew**: `main` is a moving ref, so two users installing an hour
+apart get different code under the same "1.0.0", and a partially-cached fetch
+gives a mismatched set. That is a real, ordinary failure, and it is the argument —
+not MITM theatre.
+
+Two things make this concrete and cheap:
+
+1. Publish `terat.manifest` with a `sha256` per file, and have the installer
+   verify all five, failing closed. ~15 lines with `shasum -a 256`.
+2. Pin `base` to a release tag rather than `main`. `TERAT_BASE_URL` already
+   allows it, which means the mechanism exists and the default ignores it.
 
 ---
 
-## 7. What NOT to copy
+## 3. The ACP server: 1 500 lines of Rust, and what it gets right
 
-- **439 MB and Rust.** The clone is 329 MB of `.git` and 99 MB of `codex-rs`,
-  with Bazel (`MODULE.bazel`, 1.7 MB lock file) and 2 048 Rust test files. terat's
-  entire value is being 257 lines of installer plus four text files that need no
-  toolchain. Every hour spent moving toward this is an hour against terat's only
-  moat.
-- **Harness emulation.** `/harness` re-shapes the runtime to imitate ten other
-  agents. terat does the opposite — it *runs* the real CLI. Emulating a harness
-  is a way to avoid depending on one; terat's bet is that depending on the real one
-  is more honest. Both are defensible; they are not compatible strategies, and
-  mixing them would produce a tool that emulates badly instead of wrapping well.
-- **The permission-profile system.** `docs/permissions.md` is elaborate —
-  workspace roots, glob-based filesystem rules with `deny`, per-domain network
-  allowlists. terat has no `request_permission` surface at all (see
-  `docs/acpx-review.md` §5). Copying this would be building a gate on a path with
-  no traffic.
-- **`AGENTS.md` / `.agents/skills`.** Worth knowing the convention exists, and
-  worth *reading* if terat ever ships skills. Not worth adopting: terat has no
-  skills concept and the file at the repo root is about Rust style, not agent
-  instructions.
+`codex-rs/acp-server/src/lib.rs` is the closest published analogue to terat's
+`acp)` branch. Two things in it are worth having.
+
+### 3.1 A notification cannot write a response, by construction
+
+Cancel is registered through `on_receive_notification` (`:411`), whose closure
+calls `agent.cancel()` and returns `Ok(())`. `cancel()` (`:707`) returns
+`Result<(), Error>` — there is no return channel. A notification *cannot*
+produce a frame even if someone wanted it to.
+
+terat's `session/cancel` is a `case` branch that calls `acp_reply` with an empty
+`id` (`terat:656`):
+
+```
+{"jsonrpc":"2.0","id":,"result":{}}     <- not JSON
+```
+
+This is the single strongest argument for terat validating its own output: the
+Rust server makes the bug unrepresentable, terat makes it one forgotten `if`.
+The fix is `[ -n "$acp_id" ] && acp_reply ...`, and the durable fix is the JSON
+parse claim in `docs/acpx-review.md` §4.2.
+
+### 3.2 Capabilities are announced honestly
+
+`grep -n "loadSession\|sessionCapabilities" codex-rs/acp-server/src/lib.rs` → **0
+hits**. The Rust server does not claim capabilities it lacks, and terat does the
+same (`"loadSession":false`, `"sessionCapabilities":{}`). Both are right; neither
+should change. Recorded because a review that only lists faults is not measuring.
 
 ---
 
-## 8. Ranked recommendations
+## 4. Shared-surface discipline: the doc terat should write
+
+`docs/portability.md` is 60 lines and is the best strategic document in either
+project. It lists the surfaces Open Interpreter shares with other agents rather
+than owning:
+
+| Surface | Location |
+| --- | --- |
+| Instructions | `AGENTS.md` |
+| Skills | `.agents/skills/`, `~/.agents/skills/` |
+| MCP | shared config |
+| ACP | the protocol |
+| Codex exec protocol | compatible JSON |
+
+and then four rules before adding a product-owned format: prefer the shared file,
+read in place, never fork a copy, and only own a format when nothing shared fits.
+
+`docs/migrate.md` is the complement: a table mapping each Codex-era thing to its
+Open Interpreter destination, plus a "review after import" list for the parts
+that cannot migrate mechanically (MCP auth, hooks that run commands, permission
+grants).
+
+**terat has no equivalent and is starting to need one.** It owns `TERAT_CMD`,
+`TERAT_GLYPH`, `TERAT_SYMBOL`, `TERAT_ON`, `TERAT_MODE`, `TERAT_THREAD`,
+`~/.terat/thread.*`, `~/.config/terat/`, `~/.config/starship.toml` modules, a
+Ghostty keybind, and a Rex `.lua`. That last one is already a shared-surface
+mistake handled correctly: `~/.config/rex/init.lua` is owned by Rex, and terat's
+installer *prints* a `dofile` line for the user to add rather than writing it —
+which is right, and the reason is exactly portability.md's rule. Writing that rule
+down would stop the next feature from forking someone else's config.
+
+The concrete ask: a `docs/surfaces.md` listing every file terat reads and writes,
+who owns each, and what happens on uninstall. The uninstall behaviour is already
+good — it is only undocumented.
+
+---
+
+## 5. Where terat is deliberately simpler, and should stay so
+
+- **No session store.** OI is a Codex fork with a full `~/.openinterpreter/`
+  runtime; terat's context is a `tail -n 200` of a temp file. That is a design
+  choice, not a gap, and `acpx-review.md` §3 explains why copying it would be
+  wrong for a tool whose user is a person, not an orchestrator.
+- **No 29-workflow CI.** OI needs `cargo-deny`, `blob-size-policy`, `codespell`,
+  translation sync, and per-platform nextest matrices because it ships binaries
+  for five targets. terat is 19 shell files. One workflow running
+  `sh test/check.sh` on Linux and macOS would be proportionate — and is currently
+  zero, which is the actual finding.
+- **No install daemon, no profiles, no lockfile format.** `pick_profile` (`:431`)
+  and the `codex-package.json` entrypoint resolver exist because OI ships a
+  bundled Node runtime. terat has no runtime.
+
+---
+
+## 6. Ranked recommendations
 
 | # | Change | Effort | Why |
 | --- | --- | --- | --- |
-| 1 | Publish a `SHA256SUMS` and verify it in `install.sh` | ~30 lines | Download currently only checked by `grep` |
-| 2 | Warn when another `terat` wins on PATH | ~6 lines | Silent stale-copy failure mode |
-| 3 | Split the shell-pickup note into "current" vs "future" terminal | 2 lines | They are not interchangeable |
-| 4 | Move the pickup note into README prose, not just installer output | 3 lines | Scrollback is not documentation |
-| 5 | Give `install.sh` its own test file, not just claims in `check.sh` | ~1 day | 257 lines with no dedicated harness |
-| 6 | State which terat state is data vs ephemeral, and make docs agree | paragraph | `tail -n 200` currently contradicts the promise |
-| 7 | Record the `acp-tck` number with its date, or re-run it in CI | ~30 lines | Claimed but not enforced |
+| 1 | `fail()` must `exit 1` in `test/check.sh` | 1 char | Shared with the acpx review: the suite cannot fail CI |
+| 2 | Install into a staging dir, then one `mv` | ~10 lines | Removes the mixed-version window and shrinks the concurrent-install race |
+| 3 | Guard the `.zshrc` append with `grep -qF` | 1 line | Two concurrent installs currently write `source` twice |
+| 4 | Publish and verify a `sha256` manifest, fail closed | ~15 lines | `main` is a moving ref; catches skew and partial fetches |
+| 5 | Default `base` to a release tag, not `main` | 1 line | `TERAT_BASE_URL` already supports it |
+| 6 | Refuse a `TERAT_BIN` that resolves to the install's own dir | ~3 lines | `pwd -P` both sides, as OI does |
+| 7 | Add a `docs/surfaces.md` | ~60 lines | Portability discipline; the Rex precedent shows why |
+| 8 | One CI workflow running `test/check.sh` | ~20 lines | The Docker matrix exists and is never invoked |
 
-Item 1 is the only one with a security flavour. Items 2–4 are small and prevent
-the exact class of confusion that this session spent an hour on.
+Items 1–5 are an afternoon and remove two reachable failure modes.
 
 ---
 
 ## Verification
 
-Every claim in this doc was run against this checkout:
+- §1.1 — `install_package_release` `:816-835`, `release_dir_is_complete` `:863`,
+  `replace_path_with_symlink` `:621`, `update_current_link` `:897`, all read in
+  full. terat's `mv` sequence is `install.sh:175-186`. The mixed-version window is
+  argued from statement order, not from a won race; two `kill -9` attempts at
+  0.4 s and 0.55 s both landed after the last `mv`, and the doc says so.
+- §1.2 — `acquire_install_lock` `:565-596`, `mkdir_lock_is_stale` `:541`. The
+  concurrent-install result is a real run: two `install.sh` processes, both
+  `rc=0`, `grep -c 'terat.zsh' ~/.zshrc` = 2. The harmless-ness claim is the pty
+  test in §1.2, with a deliberately doubled `.zshrc`.
+- §1.3 — `print_launch_instructions` `:735-749`; `docs/install.md:22`.
+- §1.4 — `reject_self_referential_install_dir` `:925-943`.
+- §2 — `release_asset_digest_or_empty` `:267`, `release_asset_digest` `:293`,
+  `verify_archive_digest` `:352`. terat's three `grep`s are `install.sh:164-169`;
+  the two-line-file pass is a literal run. `base` is `install.sh:4`.
+- §3 — `codex-rs/acp-server/src/lib.rs:405-425` (notification), `:707`
+  (`cancel` signature); `grep -c` for capability claims returns 0.
+- §4 — `docs/portability.md` and `docs/migrate.md` read in full.
+- §5 — `pick_profile` `:431`.
 
-- §1 — `wc -l scripts/install/install.sh` = 1228; `wc -l
-  scripts/install/test_install_sh.py` = 424; `grep -n sha256\|checksum\|shasum
-  install.sh` → no hits; the three `grep`s quoted are `install.sh:164-169`.
-- §1.2 — `grep -n uninstall scripts/install/install.sh` → only `brew/bun/npm
-  uninstall -g @openai/codex` at 796-812.
-- §2 — `sed -n '738,760p' scripts/install/install.sh`; `sed -n '22p'
-  docs/install.md`.
-- §3 — `sed -n '778,815p' scripts/install/install.sh`; `grep -n
-  "already\|existing\|Detected" install.sh` → one `.zshrc` hit.
-- §4 — `docs/portability.md`, quoted directly.
-- §5 — `scripts/test-codex-sdk-compat.sh`, 36 lines; `command -v uvx` and `uv`
-  both fail on this machine.
-- §6 — `sed -n '405,425p'` and `sed -n '707,730p' codex-rs/acp-server/src/lib.rs`;
-  `grep -n "loadSession\|sessionCapabilities" src/lib.rs` → no hits.
-- §7 — `du -sh` on the clone; `ls *.bazel*`; `grep -rl '#\[test\]' codex-rs
-  --include='*.rs' | wc -l` = 2048.
-
-Open Interpreter figures: `git log -1` = v0.0.66; `git rev-list --count HEAD` =
-10846; `ls docs/*.md | wc -l` = 54; `wc -l codex-rs/acp-server/src/lib.rs` = 1500.
-Clone at `refs.local/openinterpreter/`, confirmed untracked (`git ls-files |
-grep -c refs.local` = 0).
+Figures: `wc -l scripts/install/install.sh` = 1228; `wc -l
+codex-rs/acp-server/src/lib.rs` = 1500; `ls .github/workflows/*.yml | wc -l` = 29;
+`find . -path '*codex-rs*' -name '*test*' | wc -l` = 2636; `git rev-list --count
+HEAD` = 10846.

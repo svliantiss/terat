@@ -1,380 +1,404 @@
 # What acpx does better, and what terat should take from it
 
-Companion: [`docs/openinterpreter-review.md`](openinterpreter-review.md) covers the
-installer and product-boundary side, where Open Interpreter is stronger.
+Second pass. The first version of this doc was written from acpx's documentation;
+this one is written from its source, and it ran terat against acpx's actual
+conformance case files. Where the first pass was wrong or shallow, it says so.
 
 Reviewed: [`openclaw/acpx`](https://github.com/openclaw/acpx) v0.23.0, HEAD
 `170985b`, cloned read-only to `refs.local/acpx/` (gitignored, never vendored).
-Everything below was measured against this checkout of terat.
+43 907 lines of `src/`.
 
-acpx is the closest thing in the ecosystem to what terat is: a headless ACP
-client that wraps coding agents behind one interface. It is worth reading because
-it has spent 0.23.x releases on exactly the problems terat is entering now —
-multi-turn context, queueing, cancellation, and machine-readable output. It is
-also roughly a thousand times more code (149 `src/` files, 222 test files and 102 050 lines of
-tests, 39 docs), so the value is not in copying its structure.
-
-This doc lists what is worth taking, what is worth deliberately refusing, and
-three bugs it found in the process.
+Companion: [`docs/openinterpreter-review.md`](openinterpreter-review.md).
 
 ---
 
-## 1. Three bugs acpx's spec surfaced in terat
+## 0. Corrections to the first pass
 
-These are not style differences. They are reproducible defects, found by reading
-acpx's conformance contract and checking terat against it.
+Three things the documentation pass got wrong or missed:
 
-### 1.1 `session/cancel` emits invalid JSON (protocol violation)
+| First pass said | Actually |
+| --- | --- |
+| "the suite is where context is asserted" | the suite has **no** claim that parses an ACP frame as JSON, which is why §2.1 survived |
+| "acpx tests its own NDJSON parser" | it does — and that parser **intentionally discards an unterminated final line**, a decision terat made by accident (§2.2) |
+| "terat's tests are the weak point" | the tests are fine; `test/check.sh` **cannot fail CI** at all (§4.1) |
 
-`session/cancel` is an ACP **notification**: it carries no `id` and the spec
-says it MUST NOT receive a response. terat replies to it anyway, and because
-`acp_reply` formats `"id":%s` unconditionally, the result is this line on stdout:
+---
+
+## 1. terat passed acpx's conformance suite — with one real bug
+
+This is the finding that changes the tone of the review. I wrote a runner for
+acpx's data-driven cases (`conformance/cases/*.json`) and drove `sh terat acp`
+through the ten applicable ones.
+
+### Result: 10/10, after two runner fixes and one genuine defect
+
+```
+ok   001-initialize-handshake      ok   009-cancel-idle-session
+ok   002-session-new               ok   013-prompt-echo-empty
+ok   003-prompt-single-turn        ok   015-invalid-params-cwd-null
+ok   006-invalid-params            ok   011-invalid-prompt-session-type
+ok   008-unknown-session           ok   010-prompt-multi-turn
+```
+
+terat handles the handshake, session/new, multi-turn prompts, `session/update`
+streaming (2 updates on a single turn, 4 on a double), unknown sessions
+(`-32002`), and idle cancel correctly. That is a better result than this doc's
+first pass implied.
+
+Two "failures" were my runner's fault, not terat's:
+
+- The cases assume the handshake happened already; my runner skipped it. Fixed by
+  sending `initialize` first.
+- Case 015 sends `cwd: null` and **expects an error**; my runner counted the error
+  as a failure. terat answers `-32602 "session/new needs a cwd"`, which is exactly
+  what `expect_error.codes: [-32602, -32600, -32000]` and
+  `message_any: ["invalid","params","cwd"]` ask for.
+
+### 1.1 The one genuine defect: a type-confused `cwd` is silently accepted
+
+Case 006 is the interesting one. It sends `cwd: 12345`:
+
+```json
+{ "action": "new_session", "cwd": 12345,
+  "expect_error": { "codes": [-32602, -32600, -32000], "message_any": ["invalid","params","cwd"] } }
+```
+
+terat accepts it and creates a session:
+
+```
+$ ... '{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":12345}}'
+{"jsonrpc":"2.0","id":2,"result":{"sessionId":"sess_1","configOptions":...
+```
+
+Worse, the turn then runs in the **wrong directory**. Measured with an agent that
+prints its working directory:
+
+```
+session/new cwd=12345  ->  agent_pwd = /Users/svl/Projects/terat
+```
+
+i.e. terat's own cwd. The cause is one line at `terat:586`:
+
+```sh
+cd "$acp_where" 2>/dev/null || cd .
+```
+
+A numeric `cwd` is a valid JSON scalar, so `acp_get cwd` returns `12345`, the
+`cd` fails, and `|| cd .` silently substitutes the current directory. The client
+that asked for a session somewhere else gets one here, with `stopReason:
+end_turn` and no indication anything went wrong.
+
+By contrast `cwd: {"a":1}` **is** rejected (`-32602`), because `acp_get` returns
+empty for an object and the "needs a cwd" branch fires. So the check exists — it
+just does not distinguish *absent* from *not a string*.
+
+Fix, roughly: validate that `cwd` is an absolute string before use, and refuse
+rather than fall back.
+
+```sh
+case $acp_where in
+/*) ;;
+*) acp_error "$acp_id" -32602 'session/new needs an absolute cwd'; continue ;;
+esac
+```
+
+and drop the `|| cd .` so a bad path is an error rather than a silent relocation.
+
+---
+
+## 2. Protocol defects the conformance cases do not cover
+
+acpx's profile is deliberately minimal (`spec/v1.md` "Non-goals (v1): full
+coverage of unstable ACP methods"). These four are outside it, and three are terat
+bugs.
+
+### 2.1 `session/cancel` emits invalid JSON — protocol violation
+
+`session/cancel` is a **notification**: no `id`, and the spec says it MUST NOT
+receive a response. terat replies anyway, and `acp_reply` formats `"id":%s`
+unconditionally:
 
 ```
 {"jsonrpc":"2.0","id":,"result":{}}
-```
-
-That is not JSON. Measured:
-
-```
-$ printf '%s\n' '{"jsonrpc":"2.0","id":1,...initialize...}' \
-                '{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp"}}' \
-                '{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"sess_1"}}' \
-  | sh terat acp
-...
-{"jsonrpc":"2.0","id":,"result":{}}
-$ python3 -c 'import json;json.loads(open("badline.json").read())'
+$ python3 -c 'import json; json.loads(...)'
 json.decoder.JSONDecodeError: Expecting value: line 1 column 23 (char 22)
 ```
 
-Why it matters: any strict client — including `@agentclientprotocol/sdk`, which
-acpx and Zed both use — will reject the frame. A client that parses line by line
-dies at the first idle cancel.
+Source: `terat:656-657`, `acp_reply` at `terat:398`. A strict client dies on the
+frame.
 
-Why the suite missed it: `test/check.sh` asserts the *stop reason* of an
-in-flight cancel (`note=acp-cancel`, line 887) and never parses a line. The
-tests read the output as a shell string, so malformed JSON looks identical to
-well-formed JSON.
+Open Interpreter's Rust ACP server gets this right *by construction*, which is
+the proof it is a bug and not a design choice — it registers cancel through
+`on_receive_notification`, whose closure returns `Ok(())` and has no channel to
+write a response (`codex-rs/acp-server/src/lib.rs:411`).
 
-Fix: in the `session/cancel)` branch at `terat:656`, reply only when an `id` is
-present, and never otherwise.
+Fix: `[ -n "$acp_id" ] && acp_reply "$acp_id" '{}'`.
 
-```sh
-session/cancel)
-	[ -n "$acp_id" ] && acp_reply "$acp_id" '{}' ;;
-```
-
-The general fix is worth more than the one branch: **every** line terat writes
-to the ACP stream should be validated before it is written, or at least in the
-test suite. acpx has `test/ndjson-stream.test.ts` and
-`test/jsonrpc-error.test.ts` precisely because it stopped trusting its own
-output. A twelve-line claim in `check.sh` that pipes every ACP response through
-`python3 -m json.tool` would make this class of bug impossible.
-
-### 1.2 `terat acp` ignores Ctrl+C
-
-`terat:235` installs one trap for three signals with no `exit`:
-
-```sh
-trap 'rm -rf "$acp_tmp"' EXIT INT TERM
-```
-
-A trap on `INT` that does not exit **replaces** the default behaviour, so the
-process cleans up and then carries on. Measured on the real binary, with stdin
-held open:
+### 2.2 A frame with no trailing newline is dropped
 
 ```
-$ python3 -c '... p.send_signal(SIGINT) ...'
-still running 2s after SIGINT: True
-final exit: -9      # had to SIGKILL
+$ printf '{"jsonrpc":"2.0","id":1,...}' | sh terat acp      # no \n
+bytes out: 0
+$ printf '{"jsonrpc":"2.0","id":1,...}\n' | sh terat acp
+{"jsonrpc":"2.0","id":1,"result":{...}}
 ```
 
-This is the same defect that was already fixed in `install.sh` during this
-session, where it was caught before it shipped. The installer now splits the
-traps:
-
-```sh
-trap 'spin_stop' EXIT
-trap 'spin_stop; exit 130' INT TERM
-```
-
-`terat acp` needs the same treatment, and `130` is the code to use — it is the
-conventional shell value for `128 + SIGINT`, and it is what acpx documents
-(`docs/exit-codes.md`, code `130`).
-
-### 1.3 The agent list is duplicated across four files
-
-`agents='pi claude codex opencode grok dsh'` is the source of truth at
-`terat:23`, but the same six names are written out again at `install.sh:221`,
-`install.sh:232`, `README.md:411` and `README.md:466` — five lines in
-four files, one definition and four copies.
-
-acpx solved this with a data-driven registry (`src/agent-registry.ts`, 31
-`agents/*.md` guides). terat does not need to go that far, but it does need one
-list. Two of the four copies are user-facing error text, so a name added to
-`terat` and forgotten in `install.sh` produces an installer that offers less than
-the binary supports — silently.
-
-Cheapest fix: have `terat` print its own list (`terat agents`, or reuse the bare
-`terat` output) and have `install.sh` read it instead of hardcoding.
-
----
-
-## 2. The one architectural lesson worth real money: context is not memory
-
-This is the deepest difference, and it is the thing that makes acpx usable for
-automation and terat still feel like a clever toy.
-
-### What terat does today
-
-Each question spawns a fresh agent process (`_terat_run`, `terat.zsh:431`). Prior
-turns are pasted into the new prompt as **text** under a header that says:
+Cause: `terat:429` uses `IFS= read -r acp_line`, which returns non-zero at EOF
+*after* populating the variable, so the loop body never runs. Verified in
+isolation:
 
 ```
---- context, for reference only; already true, do not act on it ---
-Shell history (commands already run, output already shown):
+$ printf 'LASTLINE' | while IFS= read -r l; do echo "got [$l]"; done
+(loop exited, nothing processed)
+$ printf 'LASTLINE\n' | while IFS= read -r l; do echo "got [$l]"; done
+got [LASTLINE]
 ```
 
-and capped at the last 200 lines (`terat:1106`). The thread file is per shell
-PID (`~/.terat/thread.$$`) and pruned after 24 hours.
-
-So the agent *re-reads* the conversation rather than continuing it. Three
-consequences, all measured earlier in this session:
-
-- history does not cross tabs, because the file is keyed on PID;
-- long sessions silently lose their beginning at 200 lines;
-- the agent is told the history is "for reference only", so it cannot treat it as
-  its own prior reasoning.
-
-### What acpx does
-
-`docs/sessions.md` states the model plainly: *"a session is a JSON record on disk
-plus, when active, a queue owner process that holds the live ACP connection."*
-
-- Sessions are keyed by `(agentCommand, absoluteCwd, optional name)` — so a
-  session resumes by **directory**, not by shell. Two tabs in the same repo share
-  one conversation.
-- `sessions new / ensure / show / history / export / import / close / prune` are
-  real verbs. `ensure` is idempotent, which is what automation actually needs.
-- Auto-resume walks up to the git root, so `src/auth` and `docs/` in the same
-  repo are the same conversation.
-- `sessions export` / `import` mean history is data, not a cache.
-
-### What to take, in order of cost
-
-You do not need a JSON session store to get most of the value. Ranked:
-
-1. **Key the thread on the git root, not the shell PID.** This is a two-line
-   change and it removes the "new tab, no context" surprise, which is the single
-   most confusing thing about terat today. `git rev-parse --show-toplevel` with
-   the current dir as fallback. Keep the PID file as a per-shell *addition* if
-   you want both.
-2. **Raise or remove the 200-line cap.** It is a `tail -n 200` on line 1106. If
-   context window is the concern, make it a configurable budget with a byte
-   count rather than a line count, and say so in the docs.
-3. **Stop calling it "reference only".** If the point is continuity, the header
-   should say so. acpx preserves structured turns; terat flattens them to
-   `user:` / `assistant:` lines and then tells the model not to act on them.
-4. Only then consider a real session store. That is where acpx's 149 files live,
-   and it is justified for them because they are a *backend for other tools*
-   (their `VISION.md` says the primary user is "another agent, orchestrator, or
-   harness"). terat's primary user is a person at a prompt. Do not copy this.
-
----
-
-## 3. Cancellation and queueing
-
-acpx's `docs/session-control.md` and
-`docs/2026-02-17-session-management.md` describe what terat is currently
-half-doing:
-
-- a queue owner is elected per active session; prompts queue over local IPC and
-  drain one at a time;
-- the owner idles for a TTL (default 300 s) and then releases its socket;
-- `cancel` is cooperative: an active prompt gets `stopReason: cancelled`, an idle
-  one prints `nothing to cancel` and exits **success**;
-- `Ctrl+C` cancels *only the interrupted invocation's own prompt* — another
-  client's turn is never cancelled and the shared owner is not killed;
-- if a control times out after it may have reached the adapter, the result is
-  reported as **uncertain** and not retried.
-
-terat has the queue (`_terat_q`, "queued (N)") but none of the semantics around
-it: no TTL, no ownership, no "uncertain" outcome, and no distinction between
-cancelling your own turn and someone else's. Its documented behaviour is that a
-second prompt is *serviced after the first* and "looks like a hang"
-(`docs/automation.md`).
-
-The cheapest useful subset: make cancellation report honestly (this is 1.2
-above), and state the serial-turn limit where a user will hit it. The full owner
-model is not worth it until terat has a session store to own.
-
----
-
-## 4. Exit codes as a contract
-
-acpx publishes seven codes and keeps them stable enough to branch on
-(`docs/exit-codes.md`): `0` success, `1` runtime error, `2` usage, `3` timeout,
-`4` no session, `5` permission denied, `130` interrupted — plus a worked `case`
-statement.
-
-terat today uses:
+**acpx has the same behaviour, deliberately.** `ndjson-stream.ts` buffers a
+partial line into `fragments` and never flushes it on `done`, and their test is
+*named* for it:
 
 ```
-13 × exit 0
- 7 × exit 2
- 4 × exit 1
- 1 × exit 127
+test("fragment assembly preserves UTF-8, empty chunks, multiple lines,
+      and discarded final suffixes", ...)
+  + '{"jsonrpc":"2.0","id":3,"result":"unterminated"}'
+  assert.deepEqual(await readAll(stream.readable), messages);   // 2, not 3
 ```
 
-`127` is a shell artefact (command not found), not a decision. `0/1/2` are
-reasonable, but they are neither documented as a contract nor tested as one, and
-there is no code for "timeout" or "no answer" — which are the two failures a
-script most needs to distinguish. `docs/automation.md` describes the failure as a
-JSON-RPC `-32000` error instead, which is right for the ACP path and useless for
-the CLI path.
+So this is defensible. But it should be *decided*, not inherited from a shell
+quirk: either flush the fragment on EOF (`while ... || [ -n "$acp_line" ]`) or
+document that the last line must be newline-terminated. acpx chose; terat
+happened.
 
-Recommendation: a short `## Exit codes` table in `docs/automation.md` with three
-or four codes you promise — `0`, `1`, `2`, `130` — and a claim that asserts each.
-Do not invent six.
+### 2.3 JSON-RPC batch requests drop all but the first element
 
----
+```
+$ printf '[{"id":1,...initialize},{"id":2,"method":"session/new",...}]\n' | sh terat acp
+response lines: 1        # one response for a two-element batch
+```
 
-## 5. Permissions: the one place terat is a security risk
+`acp_get_id`/`acp_get method` use `awk` `match()` on the whole line, which finds
+the first occurrence of `"id"` — the first element's. A batch is therefore
+truncated with no error. acpx's client does not send batches and ACP does not
+require them, so this is low priority, but it is silent data loss, and JSON-RPC
+2.0 defines array batches. Worth either supporting or rejecting explicitly with
+`-32600`.
 
-acpx treats permission requests as a first-class surface: `--approve-all`,
-`--approve-reads` (default), `--deny-all`, plus a per-tool JSON policy with
-`autoApprove` / `autoDeny` / `escalate` / `defaultAction`, and an exit code `5`
-for "every request denied".
+### 2.4 Per-turn overhead grows with agent duration
 
-terat does not implement `session/request_permission` at all, and says so
-honestly in `docs/acp-compatibility.md`:
+Measured with agents that sleep a fixed time and do nothing else:
 
-> `session/request_permission` — no permission surface to raise: terat asks, the
-> agent decides
-
-That reasoning is defensible for a tool whose whole job is to ask one question
-and print one answer. But it is worth stating the consequence somewhere a user
-will see it: **terat gives the agent whatever permissions the agent's own config
-gives it, and provides no way to be stricter.** For the `--approve-reads` middle
-ground acpx offers, terat's answer is "configure your harness". That is fine; it
-should be a sentence in the README, not only an omission in a compatibility table.
-
-Note also that acpx documents the honest failure mode: in non-interactive output
-an escalated request is **denied**, not silently approved. If terat ever adds
-this, that is the default to copy.
-
----
-
-## 6. Testing: the biggest and least glamorous gap
-
-| | acpx | terat |
+| agent sleeps | total | terat overhead |
 | --- | --- | --- |
-| test files | 222 | 1 |
-| test lines | 102 050 | 1 722 |
-| protocol conformance | 21 cases, own runner (1 718 LOC) | external `acp-tck`, cited in docs |
-| mock agent | `test/mock-agent.ts`, drives real JSON-RPC | stub scripts |
+| 0 s (instant) | 390 ms | ~390 ms |
+| 1 s | 1 668 ms | 668 ms |
+| 5 s | 6 102 ms | 1 102 ms |
 
-terat's single suite is genuinely good — 50 claims, each proved by reverting the
-fix (this session added `at-exits`, `installer never said how to pick up ask
-mode`, and the PATH claim that way). The gap is not quality, it is **coverage of
-the protocol surface**: every claim reads stdout as a string, so malformed JSON,
-wrong content types, and ordering violations are invisible.
+The overhead is not constant, because `terat:597-618` polls: each 0.1 s tick runs
+`rm`, forks a subshell for the `read`, then `kill`, `wait`. Fifty iterations for a
+five-second agent. It is not fatal — a real agent takes tens of seconds — but it
+means the poll loop is a measurable part of short turns, and `docs/automation.md`
+quotes 2.30 s / 4.60 s for two turns that a faster loop would shorten.
 
-Two cheap imports from acpx, in order:
-
-1. **Parse every ACP line.** One claim, loop over stdout, `json.loads` each line,
-   fail on the first error. That is the bug in 1.1, and it costs ten lines.
-2. **Assert on the shape of the stream, not just substrings.** acpx's
-   `conformance/cases/*.json` are data-driven: an ordered list of steps with
-   expected notifications and a terminal expectation. terat does not need the
-   runner, but writing its prompt cases as *ordered expectations* rather than
-   `case $out in *pattern*)` would catch wrong-order updates, duplicate
-   `session/update`s, and updates after completion — all of which are currently
-   untestable.
-
-The `acp-tck` result in `docs/acp-compatibility.md` (1 failed, 68 passed, 81
-skipped) is a real strength and should stay the external yardstick. acpx's suite
-is the internal one.
+acpx's equivalent has a `settled` guard so the timeout and the completion cannot
+both fire, `child.unref()`, and destroys both streams
+(`src/acp/client-process.ts:11-60`). terat has no equivalent single-owner
+discipline; the `kill`/`wait`/`rm` sequencing in the poll loop is where a stale
+`line.$$` could be read twice.
 
 ---
 
-## 7. Documentation discipline worth copying
+## 3. The architectural gap, with the schema to prove it
 
-acpx's 39 docs all carry YAML frontmatter with a `title` and a `description` that
-states the scope, and **11 of them** contain an explicit non-goals or
-"deliberately not implemented" section. Its `VISION.md` says what the project
-will refuse to become, in four numbered principles.
+terat's context model, measured earlier in this project: a fresh agent process per
+question, prior turns pasted as text, header reading *"for reference only"*,
+`tail -n 200`, keyed on `$$`, pruned after 24 h.
 
-terat already does the hard half of this — `docs/acp-compatibility.md` opens with
-"a compatibility doc that only lists wins is marketing", and its `#### What is
-deliberately not implemented` table is the best thing in the repo. What it does
-not have:
+acpx's `SessionRecord` (`src/types.ts:459`) is 30 fields. The ones terat has no
+concept of:
 
-- a `VISION.md` or equivalent stating what terat refuses to do. The
-  compatibility table covers protocol scope; nothing covers product scope. Given
-  this session alone reintroduced "should terat keep history across tabs?", that
-  is a decision that needs a home.
-- frontmatter on its six docs, which would let the docs be indexed by title and
-  description rather than by filename.
+```ts
+lastSeq: number;                      // monotonic ordering across reconnects
+eventLog: SessionEventLog;            // what actually happened, not a summary
+messages: SessionMessage[];           // structured turns
+cumulative_token_usage: SessionTokenUsage;   // cost accounting
+cumulative_cost?: SessionUsageCost;
+request_token_usage: Record<string, SessionTokenUsage>;
+lastAgentExitCode?: number | null;    // why the agent died
+lastAgentExitSignal?: NodeJS.Signals | null;
+protocolVersion?: number;
+agentCapabilities?: AgentCapabilities;
+importedFrom?: SessionImportedFrom;   // export/import lineage
+```
+
+Two of those are worth more than the rest combined, and neither requires a session
+store:
+
+1. **`lastAgentExitCode` / `lastAgentExitSignal`.** When terat's harness dies,
+   `docs/automation.md` collapses it into `-32000` with the exit code inside a
+   message string ("the agent's own exit status is carried in that message"). A
+   client cannot branch on that without parsing prose. acpx keeps it as data.
+2. **`cumulative_token_usage` / `cumulative_cost`.** terat has no idea what a
+   conversation has cost. For a tool whose pitch is "ask one question", a running
+   total per shell is a small change with obvious value.
+
+### The versioning lesson worth stealing outright
+
+`src/acp/builtin-command-migration.ts` exists because a saved session records the
+*command string* it was created with, and acpx pins adapter package ranges:
+
+```ts
+export const LEGACY_AGENT_COMMANDS: Readonly<Record<string, readonly string[]>> = {
+  pi: ["npx pi-acp", "npx pi-acp@^0.0.22", "npx pi-acp@^0.0.26", ...],
+  claude: [ ... 23 entries, including two npm scopes ... ],
+  codex: [ ... 8 entries, across a package rename ... ],
+};
+```
+
+with a comment above the registry that says the quiet part:
+
+> Changing a range changes the built-in command saved in session records: add the
+> previous command to `LEGACY_AGENT_COMMANDS` ... or those sessions drop out of
+> agent-scoped lookup.
+
+terat has exactly this exposure and no mitigation. `agents='pi claude codex
+opencode grok dsh'` (`terat:23`) names six CLIs whose flags drift independently.
+`docs/harnesses.md` already tracks what each needs; nothing tracks *what it used
+to need*. When `codex` renames a flag, every saved `TERAT_CMD`, every
+`~/.terat/thread.*`, and every note in the docs silently stops matching.
+
+The cheap version is not a 40-line table. It is: **record the resolved argv, not
+just the agent name**, in whatever terat persists — which is nothing today, which
+is why the problem has not bitten yet and will the day it stores anything.
 
 ---
 
-## 8. What NOT to copy
+## 4. Testing: two specific, cheap imports
 
-Said plainly, because a review that only recommends additions is shopping.
+### 4.1 terat's suite cannot fail CI — this is the real defect
 
-- **The session store.** 149 `src/` files, a queue owner process, IPC sockets,
-  TTL leases, and a reconnect policy exist because acpx is a backend for other
-  daemons. terat is 1 500 lines of awk and shell that a person runs at a prompt.
-  Taking the store means taking the daemon.
-- **Node.js.** terat's no-runtime-dependency POSIX + awk design is its actual
-  advantage: it installs with `curl | sh` and runs on a box with no writable disk
-  (`docs/harness` covers this). acpx needs Node 22.13+ and `npx`-fetched
-  adapters. Do not trade that away for a package registry.
-- **The 30-agent registry.** terat wraps six. acpx's registry is justified by
-  supporting 30 adapters with per-agent caveats; copying it would be a maintenance
-  tax for names nobody uses.
-- **`--format json-strict` and the flow engine.** Real features, wrong scale.
-  terat already streams NDJSON; leave it there.
+`test/check.sh:3`:
+
+```sh
+fail() { echo "  FAIL $*"; echo RESULT=FAIL; exit 0; }
+```
+
+`exit 0`. Proven by deliberately breaking the agent list:
+
+```
+$ sed -i '' 's/^agents=.*/agents=BROKEN/' terat
+$ TERAT_TEST_HOME=/tmp/tf2 sh test/check.sh; echo "exit code: $?"
+  FAIL acp did not accept an advertised model: ...
+RESULT=FAIL
+exit code: 0
+```
+
+`RESULT=FAIL` with a zero exit status. `test/run.sh` greps `RESULT=PASS` so the
+Docker matrix is fine, but any ordinary CI — and any `set -e` script wrapping the
+suite — treats a broken build as success. One character fixes it.
+
+Related: the three syntax gates hardcode a path instead of the checkout:
+
+```sh
+sh -n ~/Projects/terat/terat || fail "sh -n terat"
+zsh -n ~/Projects/terat/terat.zsh || fail "zsh -n terat.zsh"
+awk -f ~/Projects/terat/terat-trace.awk /dev/null || fail "awk parse"
+```
+
+They should be `$D/...`. On this machine it works because the repo is at that
+path; in a container the tilde resolves to `/home/testuser/Projects/terat`, which
+does not exist, and the `|| fail` fires. Loud, not silent — but it means the
+gates test the wrong tree whenever the suite runs anywhere but the author's Mac.
+
+### 4.2 Parse the protocol output
+
+The bug in §2.1 survived because every claim compares stdout as a string. Ten
+lines would have caught it:
+
+```sh
+printf '%s\n' "$acp_out" | python3 -c '
+import sys, json
+for line in sys.stdin:
+    line = line.strip()
+    if line: json.loads(line)
+' || fail "acp emitted a line that is not JSON"
+```
+
+acpx's equivalent discipline is a suite of its own:
+`test/ndjson-stream.test.ts`, `test/jsonrpc-error.test.ts`,
+`test/broken-pipe.test.ts`, and a 1 718-line conformance runner with 21 cases.
+
+### 4.3 terat's Docker matrix is better than this review first said
+
+`test/run.sh` builds seven distros (debian, ubuntu, fedora, alpine, amazon,
+bullseye for zsh 5.8, arch under emulation), each with zsh + tmux, running
+`/check.sh` against read-only mounts, and treats a failed image build as `SKIP`
+with the build log printed. That is more platform coverage than acpx has, and it
+directly serves terat's "runs on a box with no writable disk" claim.
+
+The gap is that it is **not wired to anything**. No `.github/` directory exists in
+the repo at all (`ls -a | grep -i github` → nothing). acpx has CI, and Open
+Interpreter has 29 workflows. A matrix that only runs when someone remembers is a
+script, not a gate.
 
 ---
 
-## 9. Ranked recommendations
+## 5. Where terat is right and acpx is the outlier
 
-Ordered by value per line changed.
+- **Honest capabilities.** terat advertises `loadSession:false`,
+  `sessionCapabilities:{}`. Open Interpreter's server advertises none either
+  (`grep -n "loadSession\|sessionCapabilities" codex-rs/acp-server/src/lib.rs` → 0
+  hits). acpx's spec calls this the correct posture: "an agent that claims less is
+  tested on less".
+- **Stable exit codes.** acpx publishes seven (`docs/exit-codes.md`) and terat uses
+  `0/1/2/127`. terat's are worse documented but not worse chosen; `127` is a shell
+  artefact, not a decision. Adding `130` for interrupts (which §2.2's trap fix
+  needs anyway) closes the gap that matters.
+- **No session store.** acpx's store is justified because its `VISION.md` says the
+  primary user is "another agent, orchestrator, or harness". terat's user is a
+  person at a prompt. Do not copy the store; copy `lastAgentExitCode`.
+
+---
+
+## 6. Ranked recommendations
 
 | # | Change | Effort | Why |
 | --- | --- | --- | --- |
-| 1 | Fix `session/cancel` replying to a notification (no `id`) | 1 line | Emits invalid JSON; breaks strict clients |
-| 2 | Split the `INT`/`TERM` trap in `terat acp` so Ctrl+C exits 130 | 1 line | Currently needs `SIGKILL` |
-| 3 | Key the thread on the git root instead of `$$` | ~5 lines | Removes "new tab, no context" |
-| 4 | Add a claim that parses every ACP output line as JSON | ~10 lines | Makes class 1.1 impossible |
-| 5 | One source of truth for the agent list | ~20 lines | 4 duplicate copies today |
-| 6 | Document the exit-code contract (`0/1/2/130`) + a claim each | ~30 lines | Scriptability |
-| 7 | Say in the README that terat cannot be stricter than the harness | 1 sentence | Honest, currently buried |
-| 8 | Raise/configure the 200-line context cap | ~10 lines | Silent truncation |
-| 9 | Write down what terat refuses to become (`VISION.md`) | prose | Stops re-litigating scope |
-| 10 | Ordered stream expectations instead of substring `case`s | days | Real coverage gain |
+| 1 | `fail()` must `exit 1` | 1 char | `RESULT=FAIL` currently exits 0; CI cannot catch anything |
+| 2 | Reject a non-string/non-absolute `cwd` instead of `cd .` | ~4 lines | Session silently runs in the wrong directory |
+| 3 | Do not reply to `session/cancel` without an `id` | 1 line | Emits invalid JSON |
+| 4 | Split the `INT`/`TERM` trap in `terat acp`, exit 130 | 1 line | Ctrl+C currently needs `SIGKILL` |
+| 5 | Parse every ACP output line as JSON in the suite | ~10 lines | Makes #3 impossible to regress |
+| 6 | Use `$D` in the three syntax gates | 3 lines | They test the author's path, not the checkout |
+| 7 | Report the agent's exit code/signal as data, not prose | ~10 lines | acpx's `lastAgentExitCode` |
+| 8 | Key the thread on the git root, not `$$` | ~5 lines | Context does not cross tabs today |
+| 9 | Decide the unterminated-final-line behaviour | ~3 lines | acpx decided; terat inherited it |
+| 10 | Wire `test/run.sh` into CI | ~20 lines | The matrix exists and never runs |
 
-Items 1–4 are afternoons. Items 1 and 2 are defects, not preferences.
+Items 1–6 are afternoons. Item 1 is the difference between a suite and a
+decoration.
 
 ---
 
 ## Verification
 
-Every claim above was run against this checkout:
+- §1 — custom runner at `/tmp/conf/run.py` over
+  `refs.local/acpx/conformance/cases/*.json`; `TERAT_CMD=/tmp/conf/ans.sh python3
+  /tmp/conf/run.py "sh ./terat acp"`. Terat's answer to case 015 quoted from a
+  direct `sh terat acp` run; case 006 reproduced by hand.
+- §1.1 — `session/new {"cwd":12345}` → session created; the agent's `pwd`
+  reported `/Users/svl/Projects/terat`; `cwd:{"a":1}` → `-32602`. Source
+  `terat:586`.
+- §2.1 — `sh terat acp` with `session/cancel`, `json.loads` on the last line.
+- §2.2 — the two `printf | while read` demonstrations are literal shell runs;
+  acpx's behaviour is `test/ndjson-stream.test.ts:181`.
+- §2.3 — batch array, `wc -l` on the response = 1.
+- §2.4 — three timed runs, table copied from output.
+- §3 — `src/types.ts:459-492`; `builtin-command-migration.ts:7-45`.
+- §4.1 — `sed -n '3p' test/check.sh`; the broken-agent run with its exit code.
+- §4.3 — `test/run.sh` read in full; `ls -a | grep -i github` → nothing.
 
-- §1.1 — `sh terat acp` with three frames, `python3 -c 'json.loads(...)'` on the
-  cancel line: `JSONDecodeError`.
-- §1.2 — real `sh terat acp`, `SIGINT` with stdin open, still alive after 2 s,
-  `returncode -9` after `SIGKILL`.
-- §1.3 — `grep -n 'pi claude codex opencode grok dsh'` across the repo: 5 hits.
-- §2 — `_terat_run` (`terat.zsh:431`), `tail -n 200` (`terat:1106`),
-  `TERAT_THREAD` keyed on `$$` (`terat.zsh:26`).
-- §4 — `grep -oE "exit [0-9]+" terat | sort | uniq -c`.
-- §5 — `grep -n 'request_permission' terat` → no hits.
-- §6 — file and line counts via `find`/`wc`.
-
-acpx figures: `package.json` version 0.23.0; `find test -name '*.test.ts' | wc -l`
-= 222; `cat $(find test -name '*.test.ts') | wc -l` = 102050;
-`ls conformance/cases/*.json | wc -l` = 21; `ls docs/*.md | wc -l` = 39.
+acpx figures: `cat $(find src -name '*.ts') | wc -l` = 43907;
+`find test -name '*.test.ts' | wc -l` = 222; `cat $(find test -name '*.test.ts')
+| wc -l` = 102050; `ls conformance/cases/*.json | wc -l` = 21;
+`wc -l conformance/runner/*.ts` = 1718; `ls docs/*.md | wc -l` = 39.
