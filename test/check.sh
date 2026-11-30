@@ -1526,6 +1526,17 @@ HOME=/tmp/ihm sh -c "$(cat "$D/install.sh")" --uninstall >/dev/null 2>&1 ||
 	fail "sh -c ... --uninstall left the binary: the flag arrives in \$0, not \$1"
 note="$note+uninstall"
 
+rm -rf /tmp/ipi && mkdir -p /tmp/ipi
+HOME=/tmp/ipi TERAT_SRC_DIR="$D" sh "$D/install.sh" >/dev/null 2>&1
+[ -s /tmp/ipi/.local/bin/terat ] || fail "install.sh did not install via the direct form"
+cat "$D/install.sh" | HOME=/tmp/ipi sh >/dev/null 2>&1
+[ -s /tmp/ipi/.local/bin/terat ] ||
+	fail "install.sh does not survive being piped into sh, which is the documented form"
+cat "$D/install.sh" | HOME=/tmp/ipi sh -s -- --uninstall >/dev/null 2>&1
+[ -e /tmp/ipi/.local/bin/terat ] &&
+	fail "the documented 'sh -s -- --uninstall' pipe form left the binary behind"
+note="$note+pipe-form"
+
 rm -rf /tmp/ihm && mkdir -p /tmp/ihm
 HOME=/tmp/ihm TERAT_SRC_DIR="$D" sh "$D/install.sh" >/dev/null 2>&1
 [ -s /tmp/ihm/.local/bin/terat-trace.awk ] ||

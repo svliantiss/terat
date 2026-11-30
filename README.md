@@ -385,7 +385,7 @@ and why.
 Nothing to build.
 
 ```sh
-sh -c "$(curl -fsSL https://raw.githubusercontent.com/svliantiss/terat/main/install.sh)"
+curl -fsSL https://raw.githubusercontent.com/svliantiss/terat/main/install.sh | sh
 ```
 
 That writes `terat` and `terat.zsh` to `~/.local/bin`, adds one `source` line to
@@ -443,8 +443,12 @@ echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc
 To remove it again:
 
 ```sh
-sh -c "$(curl -fsSL https://raw.githubusercontent.com/svliantiss/terat/main/install.sh)" --uninstall
+curl -fsSL https://raw.githubusercontent.com/svliantiss/terat/main/install.sh | sh -s -- --uninstall
 ```
+
+That last form matters: `... | sh --uninstall` passes the flag to `sh` itself,
+which rejects it and installs nothing, so there is no error and nothing is
+removed. `sh -s --` is what gets the flag through the pipe to the script.
 
 The `terat` command needs one agent on `PATH` and otherwise only `awk`, `grep`,
 `sed`, `od` and `date`, which are on any Unix. **Ask mode needs `zsh`** — that is
