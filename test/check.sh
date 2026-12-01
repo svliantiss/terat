@@ -1508,6 +1508,22 @@ grep -qF 'export PATH="$HOME/bin:$PATH"' /tmp/ihm_noagent.log ||
 	fail "install.sh did not name the real install dir in its PATH hint; log was [$(grep -A1 'not on PATH' /tmp/ihm_noagent.log | tr '\n' '|')]"
 grep -qF 'export PATH="$HOME/.local/bin:$PATH"' /tmp/ihm_noagent.log &&
 	fail "install.sh printed the default bindir instead of the one it used"
+# An agent in ~/.local/bin must be found even when PATH does not list it.
+# terat augments PATH before resolving an agent (terat:851); this installer
+# used to check the raw PATH and so reported "no agent found" on a machine
+# that had one -- the normal case for `curl | sh`, whose PATH often omits
+# ~/.local/bin. The agent below is a stub so this cannot depend on the host.
+rm -rf /tmp/ihm_path && mkdir -p /tmp/ihm_path/.local/bin
+printf '#!/bin/sh\nexit 0\n' >/tmp/ihm_path/.local/bin/pi
+chmod +x /tmp/ihm_path/.local/bin/pi
+PATH=/usr/bin:/bin HOME=/tmp/ihm_path TERAT_BIN=/tmp/ihm_path/bin \
+	TERAT_SRC_DIR="$D" sh "$D/install.sh" >/tmp/ihm_path.log 2>&1 ||
+	fail "install.sh failed when an agent was only reachable via ~/.local/bin"
+grep -q 'agents found:.* pi' /tmp/ihm_path.log ||
+	fail "install.sh did not find pi in ~/.local/bin when PATH omitted it; log said [$(grep -E 'agents found:|no agent found' /tmp/ihm_path.log | tr '\n' '|')]"
+grep -q 'no agent found' /tmp/ihm_path.log &&
+	fail "install.sh said no agent was found while pi was in ~/.local/bin"
+rm -rf /tmp/ihm_path
 cat >/tmp/gateprobe.sh <<'SH'
 #!/bin/sh
 cat >/dev/null
@@ -1583,6 +1599,34 @@ HOME=/tmp/ihm sh -c "$(cat "$D/install.sh")" --uninstall >/dev/null 2>&1 ||
 [ -e /tmp/ihm/.local/bin/terat ] &&
 	fail "sh -c ... --uninstall left the binary: the flag arrives in \$0, not \$1"
 note="$note+uninstall"
+
+# Uninstall must not leave a Rex dofile pointing at a file it just deleted: a
+# dofile on a missing path is fatal, stops init.lua where it failed, and takes
+# every action defined after it -- plus all resume rules -- down with it. The
+# line is commented, not deleted, and only when its target is actually gone.
+rm -rf /tmp/rexu && mkdir -p /tmp/rexu/.config/rex /tmp/rexu/bin
+printf 'rex.bind("a","b")\ndofile(os.getenv("HOME") .. "/bin/terat.lua")\nrex.bind("c","d")\n' \
+	>/tmp/rexu/.config/rex/init.lua
+touch /tmp/rexu/bin/terat.lua
+HOME=/tmp/rexu TERAT_BIN=/tmp/rexu/bin sh "$D/install.sh" --uninstall >/dev/null 2>&1 ||
+	fail "uninstall failed with a Rex config present"
+grep -qE '^-- *dofile.*terat\.lua' /tmp/rexu/.config/rex/init.lua ||
+	fail "uninstall left a live Rex dofile whose terat.lua it had just deleted"
+grep -qE '^dofile.*terat\.lua' /tmp/rexu/.config/rex/init.lua &&
+	fail "uninstall left an uncommented Rex dofile pointing at a deleted file"
+grep -qF 'rex.bind("c","d")' /tmp/rexu/.config/rex/init.lua ||
+	fail "uninstall dropped content after the Rex dofile"
+grep -qF 'rex.bind("a","b")' /tmp/rexu/.config/rex/init.lua ||
+	fail "uninstall dropped content before the Rex dofile"
+# A dofile aimed at a checkout that still exists must be left alone.
+rm -rf /tmp/rexv && mkdir -p /tmp/rexv/.config/rex /tmp/rexv/bin /tmp/rexv/src
+printf 'dofile(os.getenv("HOME") .. "/src/terat.lua")\n' >/tmp/rexv/.config/rex/init.lua
+touch /tmp/rexv/src/terat.lua
+HOME=/tmp/rexv TERAT_BIN=/tmp/rexv/bin sh "$D/install.sh" --uninstall >/dev/null 2>&1
+grep -qE '^dofile' /tmp/rexv/.config/rex/init.lua ||
+	fail "uninstall commented a Rex dofile whose terat.lua still exists"
+rm -rf /tmp/rexu /tmp/rexv
+note="$note+rex-uninstall"
 
 rm -rf /tmp/ipi && mkdir -p /tmp/ipi
 HOME=/tmp/ipi TERAT_SRC_DIR="$D" sh "$D/install.sh" >/dev/null 2>&1

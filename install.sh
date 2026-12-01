@@ -112,6 +112,7 @@ drop_rc() {
 }
 
 ghostty_conf=${XDG_CONFIG_HOME:-$HOME/.config}/ghostty/config
+rex_conf=${XDG_CONFIG_HOME:-$HOME/.config}/rex/init.lua
 ghostty_key='keybind = ctrl+shift+i=text:\x1b[105;6u'
 
 add_keybind() {
@@ -134,12 +135,66 @@ drop_keybind() {
 	mv "$ghostty_conf.terat.tmp" "$ghostty_conf"
 }
 
+# A dofile() on a path that does not exist is fatal in Rex, and it is fatal
+# loudly: the whole init.lua stops where it failed, so every action defined
+# AFTER that line disappears and the resume rules are disarmed. Removing
+# terat.lua while leaving the line behind therefore does not degrade Rex, it
+# breaks it -- the user loses their own bindings and gets an error they never
+# asked for. Comment the line out (not delete: the intent was theirs) but only
+# when the file it names is actually gone, so a dofile pointing at a checkout
+# that still exists is left alone.
+drop_rex() {
+	[ -f "$rex_conf" ] || return 0
+	grep -q 'terat\.lua' "$rex_conf" || return 0
+	_terat_changed=
+	: >"$rex_conf.terat.tmp"
+	while IFS= read -r _line || [ -n "$_line" ]; do
+		case $_line in
+		*dofile*terat\.lua*)
+			# Pull the path out of the arguments between dofile( and the last ).
+			_res=${_line#*dofile(}
+			_res=${_res%)*}
+			# Only the two shapes the README and this installer print:
+			#   os.getenv("HOME") .. "/.local/bin/terat.lua"
+			#   "/absolute/path/terat.lua"
+			case $_res in
+			*'os.getenv("HOME")'*)
+				_res=${_res##*..}
+				_res=${_res#*\"}
+				_res=${_res%\"*}
+				_res=$HOME$_res
+				;;
+			*)
+				_res=${_res#*\"}
+				_res=${_res%\"*}
+				;;
+			esac
+			if [ -e "$_res" ]; then
+				printf '%s\n' "$_line" >>"$rex_conf.terat.tmp"
+			else
+				printf -- '-- %s\n' "$_line" >>"$rex_conf.terat.tmp"
+				_terat_changed=1
+			fi
+			;;
+		*) printf '%s\n' "$_line" >>"$rex_conf.terat.tmp" ;;
+		esac
+	done <"$rex_conf"
+	if [ -n "$_terat_changed" ]; then
+		mv "$rex_conf.terat.tmp" "$rex_conf"
+		say "commented out the Rex dofile: its terat.lua is gone, and a dofile on a missing path stops all of Rex"
+	else
+		rm -f "$rex_conf.terat.tmp"
+	fi
+	unset _terat_changed _line _res
+}
+
 for arg in "${1:-}" "${0:-}"; do
 	if [ "$arg" = "--uninstall" ]; then
 		drop_rc
 		drop_keybind
 		rm -f "$bindir/terat" "$bindir/terat.zsh" "$bindir/terat.lua" \
 			"$bindir/terat-trace.awk" "$bindir/terat-trace.js"
+		drop_rex
 		say "removed terat from $bindir"
 		exit 0
 	fi
@@ -217,10 +272,31 @@ if [ -n "$at_added" ]; then
 	say "or open a new tab."
 fi
 
+# Look for agents the way terat does, not the way this shell happens to see them.
+# terat prepends $HOME/.local/bin, /opt/homebrew/bin and /usr/local/bin to its own
+# PATH before resolving an agent (terat:851). This check used the raw PATH, so a
+# curl | sh run -- which often inherits a bare PATH with none of those -- reported
+# "no agent found" on a machine that had all six installed. The installer then
+# contradicted itself by printing "terat 1.0.0" two lines earlier.
+#
+# The widened PATH is deliberately restored afterwards: the "is $bindir on PATH"
+# note below must describe the shell the user will get, not this search. Leaving
+# it in place made the installer go silent about a bindir it had just added
+# itself, which is the opposite of the note's purpose.
+_terat_path=$PATH
+for _p in "$HOME/.local/bin" /opt/homebrew/bin /usr/local/bin; do
+	case ":$PATH:" in
+	*":$_p:"*) ;;
+	*) [ -d "$_p" ] && PATH=$PATH:$_p ;;
+	esac
+done
 found=''
 for a in pi claude codex opencode grok dsh; do
 	command -v "$a" >/dev/null 2>&1 && found="$found $a"
 done
+PATH=$_terat_path
+export PATH
+unset _p _terat_path
 if [ -n "$found" ]; then
 	say "agents found:$found"
 	say "no key to set: each agent holds its own"

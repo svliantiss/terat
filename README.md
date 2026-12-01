@@ -450,6 +450,12 @@ That last form matters: `... | sh --uninstall` passes the flag to `sh` itself,
 which rejects it and installs nothing, so there is no error and nothing is
 removed. `sh -s --` is what gets the flag through the pipe to the script.
 
+If you added the [Rex](#rex) `dofile`, `--uninstall` comments it out for you once
+`terat.lua` is gone — a `dofile` on a missing path is fatal, and it stops Rex's
+`init.lua` where it failed, taking every action defined after it and all three
+resume rules with it. A `dofile` aimed at a checkout that still exists is left
+alone, because that is not a broken path.
+
 The `terat` command needs one agent on `PATH` and otherwise only `awk`, `grep`,
 `sed`, `od` and `date`, which are on any Unix. **Ask mode needs `zsh`** — that is
 what holds your line while a question is out. `curl` only for traces; `script` for
