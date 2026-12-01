@@ -266,7 +266,16 @@ _terat_line() {
 	while (( up-- )); do esc+=$'\033[1A'; done
 	print -n "${esc}\r\033[K"
 	print -rnP -- "${ptxt#$'\n'}"
-	print -r -- "$1"
+	# The ask path leaves the line open on purpose. zle redraws the prompt when
+	# the widget returns and starts that redraw with its own \r\n, so ending the
+	# question with a newline here stacks two breaks and leaves a blank line
+	# between the question and the spinner. The !cmd path needs the newline,
+	# because a command's output follows on the next line.
+	if [[ ${2:-nl} == open ]]; then
+		print -rn -- "$1"
+	else
+		print -r -- "$1"
+	fi
 }
 
 
@@ -443,7 +452,7 @@ _terat_pump() {
 }
 
 _terat_ask() {
-	_terat_line "$1"
+	_terat_line "$1" open
 	if (( _terat_busy )); then
 		_terat_q+=( "$1" )
 		print -r -- "  queued ($#_terat_q)"
