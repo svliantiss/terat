@@ -123,13 +123,21 @@ uninstall | --uninstall)
 	fi
 
 	if [ -f "$_ghostty" ] && grep -qF 'keybind = ctrl+shift+i=text:' "$_ghostty" 2>/dev/null; then
-		# Drop the keybind and the two comment lines the installer wrote above
-		# it, and nothing else in the file.
+		# Match the meaning, not one exact sentence: the comment wording has
+		# changed over time and users edit it, and deleting only the current text
+		# left orphaned comments explaining a keybind that no longer existed.
 		grep -vF 'keybind = ctrl+shift+i=text:' "$_ghostty" 2>/dev/null |
-			grep -vF '# terat: ctrl+shift+i asks in this terminal' 2>/dev/null |
-			grep -vF '# by default: Ctrl+I is the TAB byte' >"$_ghostty.terat.tmp" 2>/dev/null
+			grep -viE '^[[:space:]]*#.*ctrl\+shift\+i' 2>/dev/null |
+			grep -viE '^[[:space:]]*#.*ctrl\+i is the tab byte' >"$_ghostty.terat.tmp" 2>/dev/null
 		mv "$_ghostty.terat.tmp" "$_ghostty" 2>/dev/null &&
 			printf 'removed the ctrl+shift+i keybind from %s\n' "$_ghostty"
+		rm -f "$_ghostty.terat.tmp" 2>/dev/null
+		# The block was appended after a blank line, so removing it leaves one at
+		# the end of the file.
+		while [ -s "$_ghostty" ] && [ -z "$(tail -n 1 "$_ghostty")" ]; do
+			sed -e '$d' "$_ghostty" >"$_ghostty.terat.tmp" 2>/dev/null || break
+			mv "$_ghostty.terat.tmp" "$_ghostty" 2>/dev/null
+		done
 		rm -f "$_ghostty.terat.tmp" 2>/dev/null
 	fi
 

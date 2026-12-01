@@ -129,10 +129,20 @@ add_keybind() {
 drop_keybind() {
 	[ -f "$ghostty_conf" ] || return 0
 	grep -qF "$ghostty_key" "$ghostty_conf" || return 0
+	# Match the meaning, not one exact sentence. The wording of the comment has
+	# changed over time and users edit it, so deleting only the current text left
+	# orphaned comments behind explaining a keybind that no longer existed.
 	grep -vF "$ghostty_key" "$ghostty_conf" |
-		grep -vF '# terat: ctrl+shift+i asks in this terminal' |
-		grep -vF '# by default: Ctrl+I is the TAB byte' >"$ghostty_conf.terat.tmp" || :
+		grep -viE '^[[:space:]]*#.*ctrl\+shift\+i' |
+		grep -viE '^[[:space:]]*#.*ctrl\+i is the tab byte' >"$ghostty_conf.terat.tmp" || :
 	mv "$ghostty_conf.terat.tmp" "$ghostty_conf"
+	# The block was appended with a leading blank line, so removing it leaves one
+	# (or more) behind at the end of the file.
+	while [ -s "$ghostty_conf" ] && [ -z "$(tail -n 1 "$ghostty_conf")" ]; do
+		sed -e '$d' "$ghostty_conf" >"$ghostty_conf.terat.tmp" || break
+		mv "$ghostty_conf.terat.tmp" "$ghostty_conf"
+	done
+	rm -f "$ghostty_conf.terat.tmp"
 }
 
 # A dofile() on a path that does not exist is fatal in Rex, and it is fatal
