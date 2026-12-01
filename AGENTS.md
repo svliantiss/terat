@@ -52,6 +52,7 @@ keeps their own shell under bare `terat`. It is documented in
 | Topic | Doc |
 | --- | --- |
 | acpx (headless ACP client) — lessons, and terat defects found | `docs/acpx-review.md` |
+| acp-cli — interop with terat, and the session-key lesson | `docs/acp-cli.md`, `docs/acp-cli-lessons.md` |
 | Open Interpreter — installer and ACP server lessons | `docs/openinterpreter-review.md` |
 | ACP conformance and protocol behaviour | `docs/acp-compatibility.md` |
 | Automation, exit codes, headless use | `docs/automation.md` |
