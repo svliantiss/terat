@@ -42,7 +42,7 @@ spin_width() {
 	'' | *[!0-9]*) spin_cols=80 ;;
 	esac
 	[ "$spin_cols" -gt 24 ] || spin_cols=24
-	echo $((spin_cols - 6))
+	echo $((spin_cols - 4))
 }
 spin_start() {
 	[ -n "$spin_fd" ] || return 0
@@ -67,7 +67,7 @@ spin_start() {
 		while [ -e "$spin_file" ]; do
 			for f in $frames; do
 				[ -e "$spin_file" ] || break
-				spin_draw "\r\033[K  $f  $spin_label"
+				spin_draw "\r\033[K$f $spin_label"
 				sleep 0.1 2>/dev/null || sleep 1
 			done
 		done

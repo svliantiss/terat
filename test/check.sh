@@ -1722,8 +1722,10 @@ while time.time() < end:
         buf += d
 os.waitpid(pid, 0)
 t = buf.decode("utf-8", "replace")
-frames = re.findall(r"\r\x1b\[K  .  ([^\r\n]*)", t)
-widest = max((len(l) + 5 for l in frames), default=0)
+# The frame is "\r\033[K" + one glyph + one space + the label, so the drawn
+# width is the glyph plus that space plus the label.
+frames = re.findall(r"\r\x1b\[K(.) ([^\r\n]*)", t)
+widest = max((len(g) + 1 + len(l) for g, l in frames), default=0)
 print("WIDEST%d" % widest)
 PYX
 	nw=$(cd /tmp && python3 "$D/narrow.py" /tmp/isp3 "$D" 2>&1 | tail -1)
@@ -1762,6 +1764,48 @@ if HOME=/tmp/ihm2 TERAT_SRC_DIR=/tmp/ihbad sh "$D/install.sh" >/dev/null 2>&1; t
 fi
 [ -e /tmp/ihm2/.local/bin/terat ] && fail "a refused download left a binary behind"
 note="$note+install-refuse"
+
+# The installer's spinner must start at column 1, like terat's does. It drew
+# "\r\033[K  $f  $label" -- two leading spaces -- so the frame sat inset from the
+# left edge while every other line of output started flush, and it disagreed with
+# terat's own spinner, which draws "\r\033[K$f ". Both frame sets are checked
+# because the braille frames are replaced by - \ | / outside a UTF-8 locale.
+rm -rf /tmp/ihspin && mkdir -p /tmp/ihspin
+script -q /dev/null sh -c "HOME=/tmp/ihspin PATH=/usr/bin:/bin TERAT_SRC_DIR='$D' TERAT_BIN=/tmp/ihspin/bin sh '$D/install.sh'" >/tmp/ihspin.txt 2>&1
+# Braille frames plus the ASCII fallback, with no space inside either class:
+# a space in the set would make the "inset" pattern match the buggy form too.
+_iframes='⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'
+_ierase=$(printf '\033[K')
+# Take each frame apart character by character instead of with a regex: the
+# erase sequence does not survive being used as a grep class or an awk -F
+# separator. S is the frame after the erase sequence; the first char of S is
+# column 1, so a leading space there is the bug.
+_ispin=$(LC_ALL=C tr '\r' '\n' </tmp/ihspin.txt | awk -v er="$_ierase" -v fr="$_iframes" '
+	{
+		i = index($0, er)
+		if (i == 0) next
+		s = substr($0, i + length(er))
+		if (s == "") next
+		# Skip any run of spaces, then ask what the frame character is. A run of
+		# one or more spaces means the glyph is inset; zero means column 1.
+		j = 1
+		while (substr(s, j, 1) == " ") j++
+		c = substr(s, j, 1)
+		hit = (index(fr, c) > 0 || c == "-" || c == "\\" || c == "|" || c == "/")
+		if (!hit) next
+		if (j > 1) inset++
+		else left++
+	}
+	END { print (left + 0) " " (inset + 0) }')
+_ileft=$(printf '%s\n' "$_ispin" | cut -d' ' -f1)
+_inset=$(printf '%s\n' "$_ispin" | cut -d' ' -f2)
+# Report the real defect first: if any frame was indented, that is the bug.
+# Only when nothing matched either way is the claim itself vacuous.
+[ "${_inset:-0}" -eq 0 ] ||
+	fail "the installer spinner indented $_inset frame(s), so the glyph sits inset from the left edge; screen was [$(LC_ALL=C tr '\r' '\n' </tmp/ihspin.txt | grep -a 'downloading' | head -2 | cat -v | tr '\n' '|')]"
+[ "${_ileft:-0}" -gt 0 ] ||
+	fail "the installer spinner drew no frames at all, so this claim would be vacuous; screen was [$(LC_ALL=C tr '\r' '\n' </tmp/ihspin.txt | grep -a 'downloading' | head -2 | cat -v | tr '\n' '|')]"
+note="$note+install-spin"
 
 echo "  note=$note"
 echo RESULT=PASS
