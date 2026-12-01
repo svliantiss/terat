@@ -94,7 +94,95 @@ cfg_set() {
 	return 0
 }
 
+# Undo an install from the installed copy.
+#
+# This used to live only in install.sh, so the one thing a stuck user wants -- to
+# start over -- needed a working network and a fresh download of the very script
+# they were trying to be rid of. It is the same work either way: the five files,
+# the zshrc line, the Ghostty keybind, and the Rex dofile.
+#
+# The install directory is derived exactly as install.sh derives it, and that
+# matters: an earlier attempt defaulted to the directory the running script lived
+# in, so running it from a checkout deleted the checkout's own sources. An
+# install goes to $TERAT_BIN or ~/.local/bin, so that is what gets cleaned.
+#
+# Everything here tolerates things already being gone. The point is to end up
+# uninstalled, not to complain about what is not there.
 case ${1:-} in
+uninstall | --uninstall)
+	_bindir=${TERAT_BIN:-$HOME/.local/bin}
+	_zshrc=${ZDOTDIR:-$HOME}/.zshrc
+	_ghostty=${XDG_CONFIG_HOME:-$HOME/.config}/ghostty/config
+	_rex=${XDG_CONFIG_HOME:-$HOME/.config}/rex/init.lua
+
+	if [ -f "$_zshrc" ] && grep -q 'source .*terat\.zsh' "$_zshrc" 2>/dev/null; then
+		grep -v 'source .*terat\.zsh' "$_zshrc" >"$_zshrc.terat.tmp" 2>/dev/null &&
+			mv "$_zshrc.terat.tmp" "$_zshrc" &&
+			printf 'removed the terat line from %s\n' "$_zshrc"
+		rm -f "$_zshrc.terat.tmp" 2>/dev/null
+	fi
+
+	if [ -f "$_ghostty" ] && grep -qF 'keybind = ctrl+shift+i=text:' "$_ghostty" 2>/dev/null; then
+		# Drop the keybind and the two comment lines the installer wrote above
+		# it, and nothing else in the file.
+		grep -vF 'keybind = ctrl+shift+i=text:' "$_ghostty" 2>/dev/null |
+			grep -vF '# terat: ctrl+shift+i asks in this terminal' 2>/dev/null |
+			grep -vF '# by default: Ctrl+I is the TAB byte' >"$_ghostty.terat.tmp" 2>/dev/null
+		mv "$_ghostty.terat.tmp" "$_ghostty" 2>/dev/null &&
+			printf 'removed the ctrl+shift+i keybind from %s\n' "$_ghostty"
+		rm -f "$_ghostty.terat.tmp" 2>/dev/null
+	fi
+
+	# Files first, then the Rex dofile: the dofile is only commented out once its
+	# target is genuinely gone, because a dofile on a missing path stops all of
+	# Rex, and a live checkout's dofile should be left alone.
+	for _f in terat terat.zsh terat.lua terat-trace.awk terat-trace.js; do
+		rm -f "$_bindir/$_f" 2>/dev/null
+	done
+	printf 'removed terat from %s\n' "$_bindir"
+
+	if [ -f "$_rex" ] && grep -q 'terat\.lua' "$_rex" 2>/dev/null; then
+		: >"$_rex.terat.tmp"
+		_changed=''
+		while IFS= read -r _line || [ -n "$_line" ]; do
+			case $_line in
+			# Already commented out by an earlier run: leave it exactly as it is,
+			# or every second uninstall prefixes another '-- '.
+			'#'*dofile*terat\.lua* | '--'*dofile*terat\.lua*)
+				printf '%s\n' "$_line" >>"$_rex.terat.tmp" ;;
+			*dofile*terat\.lua*)
+				_res=${_line#*dofile(}
+				_res=${_res%)*}
+				case $_res in
+				*'os.getenv("HOME")'*)
+					_res=${_res##*..}
+					_res=${_res#*\"}
+					_res=${_res%\"*}
+					_res=$HOME$_res ;;
+				*)
+					_res=${_res#*\"}
+					_res=${_res%\"*} ;;
+				esac
+				if [ -e "$_res" ]; then
+					printf '%s\n' "$_line" >>"$_rex.terat.tmp"
+				else
+					printf -- '-- %s\n' "$_line" >>"$_rex.terat.tmp"
+					_changed=1
+				fi ;;
+			*) printf '%s\n' "$_line" >>"$_rex.terat.tmp" ;;
+			esac
+		done <"$_rex"
+		if [ -n "$_changed" ]; then
+			mv "$_rex.terat.tmp" "$_rex"
+			printf 'commented out the Rex dofile: its terat.lua is gone, and a dofile on a missing path stops all of Rex\n'
+		else
+			rm -f "$_rex.terat.tmp" 2>/dev/null
+		fi
+	fi
+
+	printf 'terat is uninstalled; open a new shell to drop ask mode\n'
+	exit 0 ;;
+
 set)
 	shift
 	key=${1:-}

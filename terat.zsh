@@ -166,19 +166,9 @@ if (( ! ${+_terat_wrapped} )); then
 			(( TERAT_MODE )) && p=${p//$TERAT_GLYPH/$TERAT_SYMBOL}
 			print -rn -- "$p"
 		}
-		_terat_prompt_text() { _terat_render prompt --terminal-width=${COLUMNS:-80} }
-		_terat_prompt_lines() {
-			local ptxt=$(_terat_prompt_text)
-			print -r -- $(( 1 + ${#${ptxt//[^$'\n']/}} ))
-		}
 		_terat_glyph() { : }
 	else
 		typeset -g _terat_plain=$PROMPT
-		_terat_prompt_text() { print -rnP -- "$PROMPT" }
-		_terat_prompt_lines() {
-			local ptxt=$(_terat_prompt_text)
-			print -r -- $(( 1 + ${#${ptxt//[^$'\n']/}} ))
-		}
 		_terat_glyph() {
 			PROMPT=$_terat_plain
 			(( TERAT_MODE )) || return 0
@@ -206,7 +196,7 @@ _terat_plugins() {
 		(( _terat_expand )) && setopt histexpand
 	fi
 }
-typeset -g _terat_q=() _terat_busy=0 _terat_fd=0
+typeset -g _terat_busy=0
 typeset -g _terat_hl _terat_as
 typeset -g _terat_expand=$([[ -o histexpand ]] && print 1)
 
@@ -215,8 +205,15 @@ _terat_apply() {
 	_terat_plugins
 	if (( TERAT_MODE )); then
 		export TERAT_ON=1
+		# Ask mode runs terat from the command line so zsh supervises it, and
+		# terat has to know it is drawing under a prompt rather than starting at
+		# column 1 of a fresh line. Exporting it here keeps the accepted line
+		# looking like a plain `terat -- ...` instead of carrying a TERAT_TTY=1
+		# prefix in front of every question.
+		export TERAT_TTY=1
 	else
 		unset TERAT_ON
+		unset TERAT_TTY
 	fi
 }
 
@@ -260,22 +257,18 @@ bindkey '\e[105;6u' _terat_key
 zle -N _terat_trace
 bindkey '^Xt' _terat_trace
 
+# End the line the typed text is on, without touching the prompt: it is already
+# on screen exactly as zle laid it out, so this only moves below it. Ask mode no
+# longer needs this -- _terat_run hands the question to zsh, which does its own
+# line handling. It is kept for the `!cmd` path, which really does run a command
+# from inside the widget and must get off the typed line before that command
+# writes anything.
+#
+# What must never come back is the cursor arithmetic this used to do: stepping
+# up over the prompt and reprinting it. Any miscount moved or resized the prompt
+# and could erase it, and a prompt that wraps cannot be counted at all.
 _terat_line() {
-	zle -I
-	local ptxt=$(_terat_prompt_text) up=$(_terat_prompt_lines) esc=''
-	while (( up-- )); do esc+=$'\033[1A'; done
-	print -n "${esc}\r\033[K"
-	print -rnP -- "${ptxt#$'\n'}"
-	# The ask path leaves the line open on purpose. zle redraws the prompt when
-	# the widget returns and starts that redraw with its own \r\n, so ending the
-	# question with a newline here stacks two breaks and leaves a blank line
-	# between the question and the spinner. The !cmd path needs the newline,
-	# because a command's output follows on the next line.
-	if [[ ${2:-nl} == open ]]; then
-		print -rn -- "$1"
-	else
-		print -r -- "$1"
-	fi
+	print -r -- "$1"
 }
 
 
@@ -424,40 +417,57 @@ _terat_named() {
 	[[ -e $p ]]
 }
 
-_terat_answer() {
-	local out=$(cat <&$_terat_fd 2>/dev/null)
-	zle -F $_terat_fd
-	exec {_terat_fd}<&-
-	_terat_fd=0
-	_terat_busy=0
-	zle -I
-	local _up=$(_terat_prompt_lines) _esc=''
-	while (( _up-- )); do _esc+=$'\033[1A'; done
-	printf '%s\r\033[K%s\n' "$_esc" "$out"
-	_terat_pump
-}
-
 _terat_run() {
 	_terat_words "$1"
-	_terat_busy=1
-	exec {_terat_fd}< <(TERAT_TTY=1 command ${_terat_ask_bin:-terat} -- "${_terat_out[@]}" 2>&1 </dev/null)
-	zle -F $_terat_fd _terat_answer
-}
-
-_terat_pump() {
-	(( $#_terat_q )) || return 0
-	local q=$_terat_q[1]
-	_terat_q=( "${(@)_terat_q[2,-1]}" )
-	_terat_run "$q"
+	# Hand the question to zsh as a command line and let zsh run it.
+	#
+	# zsh then does exactly what it does for `ls` or `tree`: breaks the line
+	# after the text already on screen, runs the command, and paints the next
+	# prompt itself. terat's spinner and answer appear under the question, and
+	# the prompt comes back at its native size and place.
+	#
+	# Every earlier attempt drew from inside the widget and each one produced a
+	# visible defect, so none of these should be revived:
+	#   * stepping the cursor up over the prompt and reprinting it -- any
+	#     miscount moved or resized the prompt, and a wrapped prompt cannot be
+	#     counted at all, so the prompt jumped, changed shape, or vanished;
+	#   * capturing the answer asynchronously (zle -F) and placing it by hand,
+	#     with the same miscount;
+	#   * printing the answer then `zle reset-prompt`, which erases the lines
+	#     just printed, so the answer disappeared;
+	#   * `zle -I` after the answer, which leaves one empty line under it -- the
+	#     difference that made ask mode look unlike a real command;
+	#   * blanking PROMPT while busy, which left the prompt missing entirely.
+	# Letting zsh accept the line is what makes Return indistinguishable from
+	# running a normal command.
+	_terat_busy=0
+	local bin=${_terat_ask_bin:-terat}
+	# Show `terat -- question` only when that is what the binary actually is:
+	# the installed copy on PATH. Anything else -- a checkout being tested, or an
+	# explicit _terat_ask_bin stub -- keeps its path, because replacing it with
+	# the name would run the wrong program.
+	# `*(/)#terat` needs extendedglob, which is not set here, so match the name
+	# plainly and let the resolved-path comparison do the real work.
+	if [[ ${bin:t} == terat && ${bin:A} == ${commands[terat]:A} ]] && (( $+commands[terat] )); then
+		bin=terat
+	fi
+	# Built word by word, not with ${(q)array[@]} inside the quotes: that form
+	# escapes every space, so `what is broken` arrived as a single argument. It
+	# still read correctly on screen, which is why it looked fine -- but terat
+	# decides what is an @file by testing arguments one at a time, and one
+	# argument containing a whole question cannot be a path. Quoting each word
+	# separately keeps plain words plain (`-- what is broken`) and still keeps a
+	# word with a space in it (an @file path) a single argument.
+	local w
+	BUFFER="${(q)bin} --"
+	for w in "${_terat_out[@]}"; do
+		BUFFER+=" ${(q)w}"
+	done
+	zle .accept-line
+	return 0
 }
 
 _terat_ask() {
-	_terat_line "$1" open
-	if (( _terat_busy )); then
-		_terat_q+=( "$1" )
-		print -r -- "  queued ($#_terat_q)"
-		return 0
-	fi
 	_terat_run "$1"
 	return 0
 }
@@ -487,7 +497,6 @@ _terat_clean() {
 add-zsh-hook zshexit _terat_clean
 
 TRAPINT() {
-	_terat_q=()
 	_terat_busy=0
 	(( TERAT_MODE )) && { TERAT_MODE=0; _terat_apply }
 	return 130

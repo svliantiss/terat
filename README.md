@@ -443,14 +443,30 @@ echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc
 To remove it again:
 
 ```sh
+terat uninstall
+```
+
+That is the whole thing: it removes the five files from the install directory,
+takes its line out of `~/.zshrc`, drops the Ghostty keybind, and comments out the
+Rex `dofile` if you added one. It needs no network and no download, which is the
+point — the moment you want to uninstall is usually the moment the install is not
+working.
+
+It uses `$TERAT_BIN` or `~/.local/bin` exactly as the installer does, so running
+it from a checkout cleans your install and not the checkout. Running it twice is
+safe: a line already removed is left alone rather than commented a second time.
+
+The installer still accepts the flag too, for when the files are already gone:
+
+```sh
 curl -fsSL https://raw.githubusercontent.com/svliantiss/terat/main/install.sh | sh -s -- --uninstall
 ```
 
-That last form matters: `... | sh --uninstall` passes the flag to `sh` itself,
-which rejects it and installs nothing, so there is no error and nothing is
-removed. `sh -s --` is what gets the flag through the pipe to the script.
+That form matters: `... | sh --uninstall` passes the flag to `sh` itself, which
+rejects it and installs nothing, so there is no error and nothing is removed.
+`sh -s --` is what gets the flag through the pipe to the script.
 
-If you added the [Rex](#rex) `dofile`, `--uninstall` comments it out for you once
+If you added the [Rex](#rex) `dofile`, uninstalling comments it out for you once
 `terat.lua` is gone — a `dofile` on a missing path is fatal, and it stops Rex's
 `init.lua` where it failed, taking every action defined after it and all three
 resume rules with it. A `dofile` aimed at a checkout that still exists is left
