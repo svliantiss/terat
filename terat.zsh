@@ -244,6 +244,57 @@ _terat_at() {
 zle -N _terat_at
 bindkey '@' _terat_at
 
+# Tab after `@` or `#` completes a file name, and the sigil stays in front.
+#
+# zsh's own completion cannot do this: the word is `@hello.txt`, so the `@` is
+# part of the path it tries to match and nothing is found. Rather than fight the
+# completion system, expand the fragment with a glob -- that is all a file
+# completion is -- and leave the sigil alone.
+#
+# The previous Tab binding is remembered and used for every other word, so this
+# changes nothing except a word that starts with `@` or `#`.
+typeset -g _terat_tab_prev=
+if [[ -z $_terat_tab_prev ]]; then
+	local -a _terat_tabb
+	_terat_tabb=( ${(z)$(bindkey '^I' 2>/dev/null)} )
+	_terat_tab_prev=${_terat_tabb[2]:-expand-or-complete}
+	[[ $_terat_tab_prev == _terat_tab ]] && _terat_tab_prev=expand-or-complete
+fi
+
+_terat_tab() {
+	emulate -L zsh
+	setopt localoptions nullglob
+	local w=${LBUFFER##*[[:space:]]}
+	if [[ $w == [@#]?* ]]; then
+		local sig=${w[1]} frag=${w[2,-1]}
+		local base=${LBUFFER[1,$(( ${#LBUFFER} - ${#w} ))]}
+		local -a m=( ${~frag}*(N) )
+		if (( ${#m} == 1 )); then
+			local hit=${m[1]}
+			[[ -d $hit ]] && hit+=/
+			LBUFFER="$base$sig$hit"
+			return 0
+		elif (( ${#m} > 1 )); then
+			# Extend to the longest common prefix; list the rest.
+			local p=${m[1]} x
+			for x in "${m[@]}"; do
+				while [[ $x != ${p}* ]]; do
+					p=${p[1,-2]}
+				done
+			done
+			if (( ${#p} > ${#frag} )); then
+				LBUFFER="$base$sig$p"
+			else
+				zle -M "${(j:  :)${m[@]:#}}"
+			fi
+			return 0
+		fi
+	fi
+	zle ${_terat_tab_prev:-expand-or-complete}
+}
+zle -N _terat_tab
+bindkey '^I' _terat_tab
+
 _terat_newline() {
 	(( TERAT_MODE )) && LBUFFER+=$'\n' || zle .accept-line
 }
