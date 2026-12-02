@@ -1674,13 +1674,14 @@ esac
 note="$note+install+keybind+message+gate"
 
 # A fresh install appends to .zshrc, which the shell that ran it has already
-# read. Typing @@ there answers "command not found" and looks like a broken
-# install, so the installer must name the one command that fixes it.
+# read. Typing @ there answers "command not found" and looks like a broken
+# install, so the installer must name the one command that fixes it -- and that
+# command is a source, not a restart.
 rm -rf /tmp/imn && mkdir -p /tmp/imn
 nmsg=$(HOME=/tmp/imn TERAT_SRC_DIR="$D" sh "$D/install.sh" 2>&1)
 case $nmsg in
 *'command not found'*) fail "installer suggested a broken command" ;;
-*'exec zsh'*) ;;
+*source*/terat.zsh*) ;;
 *) fail "installer never said how to pick up ask mode: $nmsg" ;;
 esac
 # And it must stay quiet when the line was already there.
@@ -1710,15 +1711,12 @@ HOME=/tmp/ihm sh -c "$(cat "$D/install.sh")" --uninstall >/dev/null 2>&1 ||
 	fail "sh -c ... --uninstall left the binary: the flag arrives in \$0, not \$1"
 note="$note+uninstall"
 
-# The install command in the README ends in `&& exec zsh`, and it has to work:
-# the installer appends a source line to ~/.zshrc that the shell running it has
-# already read, so without the restart ask mode is dead until the user does it
-# by hand -- which is exactly the papercut the command exists to remove.
-#
-# A child cannot do it: `sh -c 'exec zsh'` starts a shell inside a shell and
-# drops back to the old one. `&&` is evaluated by the parent, so it replaces
-# this shell. That distinction is the whole reason the restart lives in the
-# command, and it is invisible in the installer's own output -- hence a pty.
+# After install, ask mode must be live in the shell the user is already in.
+# Sourcing terat.zsh does that; a restart was the old answer and is no longer
+# part of the documented flow. This has to be a pty: `bindkey` and `functions`
+# only mean anything in an interactive shell, and the point of the gate is that
+# the *same* shell that ran the installer ends up with @ bound -- a child
+# process cannot do that, which is why it is sourced rather than executed.
 rm -rf /tmp/irs && mkdir -p /tmp/irs
 cat >/tmp/irs.py <<'IRSPY'
 import os, pty, fcntl, termios, struct, time, select, sys
@@ -1746,21 +1744,27 @@ def drain(t):
                 return
             buf += x
 drain(2.5)
-os.write(fd, b"sh $TERAT_SRC_DIR/install.sh && exec zsh\n")
+# The documented flow: install, then source the file it installed.
+os.write(fd, b"sh $TERAT_SRC_DIR/install.sh && source $HOME/.local/bin/terat.zsh\n")
 drain(9.0)
 mark = len(buf)
 # The marker must be printed, never typed: a pty echoes the command line back,
 # so a literal sentinel in the command would "pass" even with ask mode dead.
 # printf assembles it from two pieces so it appears only in the output.
-os.write(fd, b"functions _terat_at >/dev/null && printf 'BOUND%s-RESTART\\n' -AFTER\n")
+# `functions _terat_at` is the real signal: the widget only exists after
+# terat.zsh has been sourced in this shell, which is the whole claim being
+# tested. bindkey was tried first and abandoned -- the pty wraps its output at
+# the terminal width, splitting `"@" _terat_at` across two lines, so a grep for
+# the widget name failed even when the binding was correct.
+os.write(fd, b"functions _terat_at >/dev/null && printf 'BOUND%s-AFTER\\n' -SOURCE\n")
 drain(2.5)
-print("RESTART-OK" if b"BOUND-AFTER-RESTART" in buf[mark:] else "RESTART-DEAD")
+print("SOURCE-OK" if b"BOUND-SOURCE-AFTER" in buf[mark:] else "SOURCE-DEAD")
 os.write(fd, b"exit\n")
 drain(0.5)
 IRSPY
 irs=$(cd /tmp && python3 /tmp/irs.py /tmp/irs "$D" 2>&1 | tail -1)
-[ "$irs" = RESTART-OK ] ||
-	fail "the documented install command did not leave ask mode live: $irs"
+[ "$irs" = SOURCE-OK ] ||
+	fail "install + source did not leave ask mode live in that shell: $irs"
 note="$note+install-restarts-shell"
 
 # Uninstall must not leave a Rex dofile pointing at a file it just deleted: a

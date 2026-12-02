@@ -94,11 +94,12 @@ running it is told:
 
 ```
 ask mode added to /tmp/fishu/.zshrc
-ask mode is not live in THIS shell yet; it is read at startup.
-to use @@ right now, run:  exec zsh
+
+ask mode is on after one line in this shell, no restart:
+  source /tmp/fishu/.local/bin/terat.zsh
 ```
 
-All three lines are zsh instructions shown to someone who does not run zsh.
+Both lines are zsh instructions shown to someone who does not run zsh.
 
 Worse, the PATH hint is emitted unconditionally when `$bindir` is not on PATH:
 

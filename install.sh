@@ -272,18 +272,20 @@ rat
 "$bindir/terat" --version
 
 # This installer runs as a child of the shell that started it, so it cannot
-# bind a key in that shell: the new line in .zshrc is only read at startup.
-# Typing @ there lands on the shell as a command called "@" and looks like a
-# broken install, so say the one thing that fixes it and nothing else.
+# bind a key in that shell: sourcing terat.zsh in a child leaves the parent's
+# keymap untouched (measured -- `bindkey @` there stays `self-insert`).
 #
-# Measured, because it decides what can be promised: a child cannot replace its
-# parent. `sh -c 'exec zsh'` starts a shell inside a shell and drops back to the
-# old one. `install.sh && exec zsh` does replace it, because the && runs in the
-# parent -- ZSH_SUBSHELL=0 afterwards. That is why the restart lives in the
-# install command in the README and not in here.
+# It does not need to restart the shell either. Sourcing terat.zsh in the shell
+# you are already in binds it immediately, and the file is written for that: it
+# re-binds cleanly and remembers the previous Tab binding rather than nesting
+# one widget inside another. So the one thing to do is source it, which keeps
+# your scrollback and your working directory. Typing @ before that lands on the
+# shell as a command called "@" and looks like a broken install, which is why
+# this is said at all.
 if [ -n "$at_added" ]; then
 	say ""
-	say "ask mode is live in your NEXT shell, not this one: run  exec zsh"
+	say "ask mode is on after one line in this shell, no restart:"
+	say "  source $bindir/terat.zsh"
 fi
 
 # Look for agents the way terat does, not the way this shell happens to see them.
