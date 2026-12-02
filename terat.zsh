@@ -461,7 +461,15 @@ _terat_run() {
 	local w
 	BUFFER="${(q)bin} --"
 	for w in "${_terat_out[@]}"; do
-		BUFFER+=" ${(q)w}"
+		# Quote only words that need it. ${(q)} is correct but escapes glob
+		# characters with backslashes, so a question ending in `?` arrived on
+		# screen as `Hlleo\?` and read like a bug. Single-quoting just those
+		# words keeps them one argument and shows `'Hlleo?'` instead.
+		if [[ $w == *[^A-Za-z0-9._/@:+,-]* ]]; then
+			BUFFER+=" ${(qq)w}"
+		else
+			BUFFER+=" $w"
+		fi
 	done
 	zle .accept-line
 	return 0
