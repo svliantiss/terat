@@ -419,58 +419,42 @@ _terat_named() {
 
 _terat_run() {
 	_terat_words "$1"
-	# Hand the question to zsh as a command line and let zsh run it.
-	#
-	# zsh then does exactly what it does for `ls` or `tree`: breaks the line
-	# after the text already on screen, runs the command, and paints the next
-	# prompt itself. terat's spinner and answer appear under the question, and
-	# the prompt comes back at its native size and place.
-	#
-	# Every earlier attempt drew from inside the widget and each one produced a
-	# visible defect, so none of these should be revived:
-	#   * stepping the cursor up over the prompt and reprinting it -- any
-	#     miscount moved or resized the prompt, and a wrapped prompt cannot be
-	#     counted at all, so the prompt jumped, changed shape, or vanished;
-	#   * capturing the answer asynchronously (zle -F) and placing it by hand,
-	#     with the same miscount;
-	#   * printing the answer then `zle reset-prompt`, which erases the lines
-	#     just printed, so the answer disappeared;
-	#   * `zle -I` after the answer, which leaves one empty line under it -- the
-	#     difference that made ask mode look unlike a real command;
-	#   * blanking PROMPT while busy, which left the prompt missing entirely.
-	# Letting zsh accept the line is what makes Return indistinguishable from
-	# running a normal command.
 	_terat_busy=0
 	local bin=${_terat_ask_bin:-terat}
-	# Show `terat -- question` only when that is what the binary actually is:
-	# the installed copy on PATH. Anything else -- a checkout being tested, or an
-	# explicit _terat_ask_bin stub -- keeps its path, because replacing it with
-	# the name would run the wrong program.
-	# `*(/)#terat` needs extendedglob, which is not set here, so match the name
-	# plainly and let the resolved-path comparison do the real work.
 	if [[ ${bin:t} == terat && ${bin:A} == ${commands[terat]:A} ]] && (( $+commands[terat] )); then
 		bin=terat
 	fi
-	# Built word by word, not with ${(q)array[@]} inside the quotes: that form
-	# escapes every space, so `what is broken` arrived as a single argument. It
-	# still read correctly on screen, which is why it looked fine -- but terat
-	# decides what is an @file by testing arguments one at a time, and one
-	# argument containing a whole question cannot be a path. Quoting each word
-	# separately keeps plain words plain (`-- what is broken`) and still keeps a
-	# word with a space in it (an @file path) a single argument.
-	local w
-	BUFFER="${(q)bin} --"
-	for w in "${_terat_out[@]}"; do
-		# Quote only words that need it. ${(q)} is correct but escapes glob
-		# characters with backslashes, so a question ending in `?` arrived on
-		# screen as `Hlleo\?` and read like a bug. Single-quoting just those
-		# words keeps them one argument and shows `'Hlleo?'` instead.
-		if [[ $w == *[^A-Za-z0-9._/@:+,-]* ]]; then
-			BUFFER+=" ${(qq)w}"
-		else
-			BUFFER+=" $w"
-		fi
-	done
+
+	# The line on screen already reads `🟅 Hlleo?`. That *is* the question, so it
+	# stays exactly as typed: no `terat --`, no quoting, no redrawing. Everything
+	# below happens after that line, never on top of it.
+	#
+	# What used to be here, and why it is gone:
+	#   * BUFFER="terat -- 'Hlleo?'" + accept-line: zsh echoed an internal
+	#     command and backslash-escaped the question (`Hlleo\?`). Ugly.
+	#   * drawing from the widget and stepping the cursor back over the prompt:
+	#     any miscount moved, resized or erased the prompt.
+	#   * print then `zle reset-prompt`: reset-prompt repaints from the start of
+	#     the line and wipes the lines just printed, so the answer vanished.
+	#
+	# The empty line is printed *before* BUFFER is touched. If it is not, the
+	# child's first write lands on the question line and overwrites it, because
+	# zle clears the edited line as soon as BUFFER changes.
+	BUFFER=
+	_terat_capture_off
+	print -r -- ""
+
+	# Ask mode leaves fd 1 on zsh's capture pty, so a child writing to stdout
+	# would be recorded in the trace and never reach the screen -- the answer
+	# then reappeared under the *next* prompt, which read like a lost answer.
+	# _terat_capture_off above restores the real stdout first, so terat draws
+	# straight onto the terminal. TERAT_TTY=1 stops terat adding its own leading
+	# newline, which is already printed above.
+	TERAT_TTY=1 "$bin" -- "${_terat_out[@]}"
+
+	# Accepting an empty line is what makes zsh close the command and paint the
+	# next prompt at its normal size and place -- and it re-runs _terat_accept,
+	# which is where ask mode is switched back off for the empty buffer.
 	zle .accept-line
 	return 0
 }
@@ -484,7 +468,12 @@ zle -N accept-line _terat_accept
 
 autoload -Uz add-zsh-hook
 add-zsh-hook preexec _terat_cmd
-precmd_functions=(_terat_rc $precmd_functions)
+# `source terat.zsh` in a running shell is a normal thing to want, and it must
+# be safe. Assigning into precmd_functions directly (rather than going through
+# add-zsh-hook) appended a second copy on every source, and a third, each one
+# re-capturing the answer. Strip any existing copy first so sourcing is
+# idempotent; add-zsh-hook does the same job for preexec above.
+precmd_functions=(_terat_rc ${precmd_functions:#_terat_rc})
 [[ -o interactive ]] && _terat_raw
 
 
