@@ -14,21 +14,24 @@ Linux, SSH, Docker, plain `sh`.
 **The agent client protocol compatible native terminal experience.**
 
 Your prompt stays exactly as it is — same starship, same path, same colours — and
-one character changes: `❯` becomes `🟅`. Type `@`, and the prompt has already
+one character changes: `❯` becomes `✦`. Type `@`, and the prompt has already
 changed: the mode opens as you press it, with no Return to remember. Then type a
 question instead of a command, read the answer, type another. Your terminal is
 the thread.
 
-This is real output, not a mock-up:
+This is real output, not a mock-up. One substitution: the prompt star below is
+`✦` (U+2726), because the character terat actually prints, `🟅` (U+1F7C5), only
+exists in Unicode 16 — from 2024 — and so is a blank box in most browsers,
+including this page. `TERAT_SYMBOL='✦'` gives you the one shown here.
 
 ```
-🟅 why did that build fail?
+✦ why did that build fail?
 Pi: Missing semicolon on line 42 of main.c.
-🟅 !cat main.c
+✦ !cat main.c
 int main(void) {
   return 0
 }
-🟅
+✦
 MacBookPro%                           ← empty line or Ctrl+C: back to ❯
 ```
 
@@ -49,10 +52,10 @@ Then type `@` at any prompt, and you are in the mode — one character, on the
 key press. `@@` does the same thing and is still perfectly fine:
 
 ```
-~/src/api ❯ @                         ← the prompt becomes the glyph
-~/src/api 🟅 why did that build fail?  ← typed, then Return asks it
+~/src/api ❯ @                        ← the prompt becomes the glyph
+~/src/api ✦ why did that build fail? ← typed, then Return asks it
 Pi: Missing semicolon on line 42 of main.c.
-~/src/api 🟅 and how do I fix it?        ← next question, same mode
+~/src/api ✦ and how do I fix it?     ← next question, same mode
 ```
 
 ## Ask mode, in your shell's own editor
@@ -189,10 +192,10 @@ can ask what the terminal asks. One engine, two front doors — that is the
 and asked in order as the answers land. Nothing blocks the line:
 
 ```
-🟅 why did that build fail?
-🟅 and the flaky test?
+✦ why did that build fail?
+✦ and the flaky test?
   queued (1)
-🟅 ok, fix it then
+✦ ok, fix it then
   queued (2)
 Pi: Missing semicolon on line 42 of main.c.
 Pi: It sleeps 50ms and asserts a wall clock; CI is slower.
@@ -501,7 +504,7 @@ The prefix is the whole interface:
 
 | Type | What happens |
 | --- | --- |
-| `@` | fires on the key press: prompt becomes `🟅`, nothing is asked |
+| `@` | fires on the key press: prompt becomes `✦`, nothing is asked |
 | `@@` | the same gesture, still supported: typing it twice costs nothing |
 | `@why is this slow` | fires into the mode as you type; Return asks it |
 | `#shot.png what is this?` | inside the mode: attaches the file and asks |
@@ -575,8 +578,11 @@ character on the way out:
 
 ```zsh
 eval "p=$_terat_prompt"          # p=$(starship prompt …)
-(( TERAT_MODE )) && p=${p//❯/🟅}
+(( TERAT_MODE )) && p=${p//$TERAT_GLYPH/$TERAT_SYMBOL}
 ```
+
+Both characters are variables, so the prompt star is yours to choose:
+`TERAT_SYMBOL` is the one that replaces `TERAT_GLYPH`.
 
 So the prompt is always the real one. Nothing is drawn in its place and nothing is
 redrawn after the fact, so there is no flicker to have.
@@ -604,9 +610,9 @@ text — and a folder is expanded to the files it holds, because an agent cannot
 read a directory:
 
 ```
-🟅 @shot.png what is wrong with this layout?
-🟅 #src/parser why is this slow?
-🟅 @package.json and #. compare these
+✦ @shot.png what is wrong with this layout?
+✦ #src/parser why is this slow?
+✦ @package.json and #. compare these
 ```
 
 The attachment goes in before the question, as text or as an image depending on
