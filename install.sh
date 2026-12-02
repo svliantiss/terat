@@ -84,7 +84,7 @@ rat() {
 	cat <<'ART'
    (\_/)
   ( •_•)   te(r)at — Terminal At / Terminal Rat
-  / > @    Type @ -> it fires immediately (no Enter, no daemon)
+  / > @    Type @ to add AI to your terminal
 
 ART
 }

@@ -8,7 +8,7 @@ Linux, SSH, Docker, plain `sh`.
 ```text
    (\_/)
   ( •_•)   te(r)at — Terminal At / Terminal Rat
-  / > @    Type @ -> it fires immediately (no Enter, no daemon)
+  / > @    Type @ to add AI to your terminal
 ```
 
 **The agent client protocol compatible native terminal experience.**
@@ -60,8 +60,8 @@ Pi: Missing semicolon on line 42 of main.c.
 
 ## Ask mode, in your shell's own editor
 
-`@` is a binding in the line editor you already have. Nothing is installed
-beside it, no daemon is started, and the key is not stolen from the terminal.
+`@` is a binding in the line editor you already have. It runs where you
+already are.
 
 zsh, where the rest of ask mode lives:
 
