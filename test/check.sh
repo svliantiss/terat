@@ -1711,6 +1711,24 @@ HOME=/tmp/ihm sh -c "$(cat "$D/install.sh")" --uninstall >/dev/null 2>&1 ||
 	fail "sh -c ... --uninstall left the binary: the flag arrives in \$0, not \$1"
 note="$note+uninstall"
 
+# Uninstall has to leave nothing behind. It used to remove the five files and
+# the two config edits, and stop: `terat set` had written the user's endpoint to
+# ~/.config/terat/settings, and every run had appended a conversation to
+# ~/.terat/thread.<pid>. Those accumulate invisibly -- 300 files, 1.2 MB, on the
+# machine where this was noticed, after the user believed terat was gone.
+rm -rf /tmp/ud
+mkdir -p /tmp/ud/.config/terat /tmp/ud/.terat
+printf '' >/tmp/ud/.zshrc
+printf 'agent=pi\n' >/tmp/ud/.config/terat/settings
+printf 'user: hello\n' >/tmp/ud/.terat/thread.1
+HOME=/tmp/ud TERAT_SRC_DIR="$D" sh "$D/install.sh" >/dev/null 2>&1
+HOME=/tmp/ud TERAT_SRC_DIR="$D" sh "$D/install.sh" --uninstall >/dev/null 2>&1
+[ -e /tmp/ud/.config/terat/settings ] &&
+	fail "uninstall left the settings file, which holds the user's endpoint"
+[ -d /tmp/ud/.terat ] &&
+	fail "uninstall left saved conversations in ~/.terat"
+note="$note+uninstall-state"
+
 # The install command in the README ends in `&& exec zsh`, and it has to work:
 # the installer appends a source line to ~/.zshrc that the shell running it has
 # already read, so without the restart ask mode is dead until the user does it
@@ -1778,6 +1796,17 @@ grep -qE '^-- *dofile.*terat\.lua' /tmp/rexu/.config/rex/init.lua ||
 	fail "uninstall left a live Rex dofile whose terat.lua it had just deleted"
 grep -qE '^dofile.*terat\.lua' /tmp/rexu/.config/rex/init.lua &&
 	fail "uninstall left an uncommented Rex dofile pointing at a deleted file"
+# Running it again must not stack another "-- " on the line it already
+# commented: install/uninstall cycles used to produce `-- -- -- dofile(...)`.
+HOME=/tmp/rexu TERAT_BIN=/tmp/rexu/bin sh "$D/install.sh" --uninstall >/dev/null 2>&1
+ncur=$(grep -E 'dofile.*terat\.lua' /tmp/rexu/.config/rex/init.lua | head -1)
+case $ncur in
+*'-- -- '*) fail "uninstall stacked a second comment marker: $ncur" ;;
+esac
+case $ncur in
+'-- '*dofile*) ;;
+*) fail "uninstall lost the single comment marker on the Rex dofile: $ncur" ;;
+esac
 grep -qF 'rex.bind("c","d")' /tmp/rexu/.config/rex/init.lua ||
 	fail "uninstall dropped content after the Rex dofile"
 grep -qF 'rex.bind("a","b")' /tmp/rexu/.config/rex/init.lua ||

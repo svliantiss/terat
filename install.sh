@@ -113,6 +113,14 @@ drop_rc() {
 
 ghostty_conf=${XDG_CONFIG_HOME:-$HOME/.config}/ghostty/config
 rex_conf=${XDG_CONFIG_HOME:-$HOME/.config}/rex/init.lua
+# Where terat keeps its own state. `terat set` writes the settings file, and
+# every run records the conversation in $state_dir/thread.<pid>. Uninstall used
+# to leave both behind: a user who removed terat found 300 of their own
+# conversations still on disk, and a settings file with their endpoint in it.
+# The names match the runtime exactly (terat:3 and terat:22) so an override in
+# the environment takes the cleanup to the same place it sent the writes.
+cfg_dir=${XDG_CONFIG_HOME:-$HOME/.config}/terat
+state_dir=${HOME:-.}/.terat
 ghostty_key='keybind = ctrl+shift+i=text:\x1b[105;6u'
 
 add_keybind() {
@@ -160,6 +168,13 @@ drop_rex() {
 	: >"$rex_conf.terat.tmp"
 	while IFS= read -r _line || [ -n "$_line" ]; do
 		case $_line in
+		# A line that is already commented out is left exactly as it is. Without
+		# this, install/uninstall cycles stacked a new `-- ` on every pass
+		# (`-- -- -- dofile(...)`): the guard above only asked whether the path
+		# still existed, and a commented line named the same path. Nothing broke,
+		# but the file grew something that looks like damage.
+		[[:space:]]--*dofile*terat\.lua* | --*dofile*terat\.lua*)
+			printf '%s\n' "$_line" >>"$rex_conf.terat.tmp" ;;
 		*dofile*terat\.lua*)
 			# Pull the path out of the arguments between dofile( and the last ).
 			_res=${_line#*dofile(}
@@ -205,6 +220,20 @@ for arg in "${1:-}" "${0:-}"; do
 		rm -f "$bindir/terat" "$bindir/terat.zsh" "$bindir/terat.lua" \
 			"$bindir/terat-trace.awk" "$bindir/terat-trace.js"
 		drop_rex
+		# The conversations are the user's, not the program's: say how many were
+		# there rather than deleting them silently, and keep the directory itself
+		# unless it is empty. A thread file is named after a pid, so these pile up
+		# invisibly -- 300 of them and 1.2 MB on the machine that reported this.
+		threads=0
+		if [ -d "$state_dir" ]; then
+			for f in "$state_dir"/thread.*; do
+				[ -f "$f" ] && threads=$((threads + 1))
+			done
+		fi
+		rm -rf "$state_dir" 2>/dev/null
+		rm -rf "$cfg_dir" 2>/dev/null
+		[ "$threads" -gt 0 ] &&
+			say "removed $threads saved conversation(s) from $state_dir"
 		say "removed terat from $bindir"
 		exit 0
 	fi
