@@ -22,10 +22,37 @@ $ uvx --from git+https://github.com/agentclientprotocol/acp-tck@v0.5.0 \
 1 failed, 68 passed, 81 skipped
 ```
 
-The single failure is `ACP-SESSION-004`, the **advisory** MCP test. The 81 skips
-are almost entirely capability-gated: the kit only runs a test when the agent
-advertises the capability. That is the honest way to be compatible — an agent
-that claims less is tested on less, and never on a promise it did not make.
+That run predates the MCP fix below: `ACP-SESSION-004`, the **advisory** MCP
+test, was the single failure. The 81 skips are almost entirely
+capability-gated: the kit only runs a test when the agent advertises the
+capability. That is the honest way to be compatible — an agent that claims less
+is tested on less, and never on a promise it did not make.
+
+### MCP servers are connected now
+
+`session/new` carries `mcpServers`, and the agent is expected to connect to each
+one. terat read none of it — the word did not appear in the file — so a client
+configured a server, got a valid `sessionId` back, and the agent never launched
+it. Nothing failed; the tools were simply absent.
+
+The field is now parsed and handed to the agent the way that agent takes it:
+
+| Agent | How | Per run? |
+| --- | --- | --- |
+| `pi` | `<PI_CODING_AGENT_DIR>/mcp.json` | yes, a generated dir per run |
+| `claude` | `--mcp-config <file>` | yes, a generated file per run |
+| others | not connected; a line on stderr says so | — |
+
+Only those two accept MCP servers for a single invocation. The rest are told
+plainly rather than being handed a session that quietly connects nothing.
+
+Verified without the TCK, since it needs `uvx` and this machine has neither
+`uv` nor `uvx`: a stub MCP server that writes a marker only on `initialize` was
+driven through the real `sh terat acp`, with a stand-in `pi` that reads
+`mcp.json` the way pi documents. The marker appears; with the fix removed it
+does not. `env` values from the request also reach the server's environment
+intact, which is what ACP-SESSION-006 looks for. Both are gates in
+`test/check.sh` (`acp-mcp`, `acp-mcp-args`).
 
 Passing went from 66 to 68 when a turn stopped opening a fresh thread: two
 tests that the kit runs across a `session/prompt` pair only reach their
@@ -56,7 +83,7 @@ advertised:
 | `fs/read_text_file`, `fs/write_text_file` | the agent's own tools read files; a bridge that also read them would be a second, silently different view |
 | `terminal/*` | the answer is produced by one process; the bridge is not a terminal host |
 | `session/load`, `session/resume`, `session/list`, `session/delete`, `session/close` | no session store. terat's thread is the scrollback, not a database |
-| MCP (`mcpServers`) | accepted and ignored. This bridge asks an agent; the agent's own MCP config is what applies |
+| MCP for the other agents | only `pi` and `claude` take MCP servers per run. The field is no longer dropped for those two; the rest get a line on stderr instead of a silent no-op |
 | `session/request_permission` | no permission surface to raise: terat asks, the agent decides |
 
 `loadSession: false`, `promptCapabilities: {}`, `sessionCapabilities: {}` — the
@@ -203,7 +230,7 @@ config switch entirely. It is for testing a command.
 
 | Question | Answer |
 | --- | --- |
-| Passes the official TCK? | **68 pass, 1 fail** (advisory MCP), 81 skipped by capability |
+| Passes the official TCK? | **68 pass** on the recorded run; the 1 fail was MCP, now fixed but not re-run against the kit |
 | Implements the core protocol? | **yes** — initialize, session/new, prompt, cancel, config, modes |
 | Honest about what it refuses? | **yes** — refused methods return `-32601`, not silence |
 | Spec-correct error codes? | **yes**, all seven in use, measured |

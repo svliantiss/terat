@@ -427,6 +427,179 @@ mode == "id" {
 	next
 }
 
+# The `mcpServers` array, one server per line, as name TAB type TAB command TAB
+# args...  ACP sends it on session/new and expects the agent to connect to each
+# one; ignoring it meant a client configured an MCP server, got a session back,
+# and the agent never saw it (ACP-SESSION-004).
+#
+# This is the one place the bridge cannot use `scalar`: the entries are objects
+# inside an array, and a field named `name` also occurs in the sibling
+# `mcpServers` of other requests. So the array is found, bracket-matched to its
+# closing `]`, and then walked one balanced `{...}` at a time. Strings are
+# skipped as units, which is why a `]` or `}` inside a path cannot end the walk.
+function balanced(s, openc, closec,   depth, i, c, n) {
+	depth = 0
+	n = length(s)
+	for (i = 1; i <= n; i++) {
+		c = substr(s, i, 1)
+		if (c == "\"") {
+			i++
+			while (i <= n) {
+				c = substr(s, i, 1)
+				if (c == "\\") i++
+				else if (c == "\"") break
+				i++
+			}
+			continue
+		}
+		if (c == openc) depth++
+		else if (c == closec) {
+			depth--
+			if (depth == 0) return i
+		}
+	}
+	return 0
+}
+
+# Walk a string array (`["a","b c"]`) and return its members joined by \001.
+# Written as a scan rather than a `match()` loop: a regex that can match the
+# empty string makes `while (match(...))` spin forever, which it did.
+function strlist(s,   out, i, c, n, v, open) {
+	out = ""
+	n = length(s)
+	i = 1
+	while (i <= n) {
+		c = substr(s, i, 1)
+		if (c == "\"") {
+			v = ""
+			i++
+			while (i <= n) {
+				c = substr(s, i, 1)
+				if (c == "\\") {
+					v = v c substr(s, i + 1, 1)
+					i += 2
+					continue
+				}
+				if (c == "\"") break
+				v = v c
+				i++
+			}
+			out = out (out == "" ? "" : "\001") unesc(v)
+		}
+		i++
+	}
+	return out
+}
+
+# A JSON string literal. Paths are the input, so `\\` and `"` are the only
+# characters that must change; the rest of the protocol's escapes cannot occur
+# in a command line and are left alone rather than risking a wrong rewrite.
+function jstr(v) {
+	gsub(/\\/, "\\\\", v)
+	gsub(/"/, "\\\"", v)
+	return "\"" v "\""
+}
+
+# One stdio/HTTP/SSE server object -> one {"name":{...}} entry.
+function mcp_entry(obj,   nm, cmd, url, args, env, k, v, arr, t, p, seg) {
+	nm = bare(obj, "name")
+	cmd = bare(obj, "command")
+	url = bare(obj, "url")
+	# args: a JSON array of strings, read as units so a comma inside one survives.
+	args = ""
+	p = index(obj, "\"args\"")
+	if (p > 0) {
+		arr = substr(obj, p + 6)
+		# Skip to the '[' itself: balanced() counts from the opener, so handing it
+		# the text *after* the bracket left depth at zero and returned 0.
+		p = index(arr, "[")
+		if (p > 0) {
+			arr = substr(arr, p)
+			t = balanced(arr, "[", "]")
+			if (t > 0) args = strlist(substr(arr, 2, t - 2))
+		}
+	}
+	# env arrives as [{"name":..,"value":..}] for ACP, and both agents want an
+	# object. ACP-SESSION-006 also requires these values reach the server only
+	# through the server's own environment, so they are carried as pairs.
+	env = ""
+	p = index(obj, "\"env\"")
+	if (p > 0) {
+		arr = substr(obj, p + 5)
+		p = index(arr, "[")
+		if (p == 0) arr = ""
+		else {
+			arr = substr(arr, p)
+			t = balanced(arr, "[", "]")
+			if (t > 0) arr = substr(arr, 2, t - 2)
+		}
+		# Each element is one {...}; take them in order, skipping any brace that
+		# does not close, so a malformed tail cannot spin.
+		while ((p = index(arr, "{")) > 0) {
+			seg = substr(arr, p)
+			t = balanced(seg, "{", "}")
+			if (t == 0) break
+			v = substr(seg, 1, t)
+			k = bare(v, "name")
+			v = bare(v, "value")
+			if (k != "") env = env (env == "" ? "" : "\001") k "=" v
+			arr = substr(seg, t + 1)
+		}
+	}
+	if (nm == "" && cmd == "" && url == "") return
+	# Emit the finished {"name":{...}} entry, so a path with a space in it is
+	# never re-split by a later stage. `args` and `env` are still \001-joined
+	# here and are turned into JSON below.
+	body = ""
+	if (url != "") {
+		body = "\"type\":\"http\",\"url\":" jstr(url)
+	} else {
+		body = "\"type\":\"stdio\",\"command\":" jstr(cmd)
+		if (args != "") {
+			body = body ",\"args\":["
+			n = split(args, av, "\001")
+			for (i = 1; i <= n; i++) body = body (i > 1 ? "," : "") jstr(av[i])
+			body = body "]"
+		}
+		if (env != "") {
+			body = body ",\"env\":{"
+			n = split(env, ev, "\001")
+			for (i = 1; i <= n; i++) {
+				k = ev[i]
+				sub(/=.*/, "", k)
+				v = substr(ev[i], length(k) + 2)
+				body = body (i > 1 ? "," : "") jstr(k) ":" jstr(v)
+			}
+			body = body "}"
+		}
+	}
+	entry = jstr(nm) ":" "{" body "}"
+	all = all (all == "" ? "" : ",") entry
+}
+
+mode == "mcp" {
+	txt = $0
+	p = index(txt, "\"mcpServers\"")
+	if (p == 0) next
+	txt = substr(txt, p + 12)
+	end = balanced("[" txt, "[", "]")
+	if (end > 0) txt = substr(txt, 1, end - 1)
+	# One balanced {...} per server, in order. Entries are \001-joined, so an
+	# empty array prints `{"mcpServers":{}}` rather than an invalid object.
+	while ((p = index(txt, "{")) > 0) {
+		txt = substr(txt, p)
+		end = balanced(txt, "{", "}")
+		if (end == 0) break
+		mcp_entry(substr(txt, 1, end))
+		txt = substr(txt, end + 1)
+	}
+	next
+}
+
+END {
+	if (mode == "mcp") printf "{\"mcpServers\":{%s}}\n", all
+}
+
 # A client sends a file mention as resource_link rather than as text -- Zed's
 # @src/lib.rs, and every editor that follows the spec. Reading only text blocks
 # dropped the mention silently: the prompt still had text, so no error was raised
@@ -560,6 +733,11 @@ __TERAT_ACP_AWK__
 			acp_sessions="$acp_sessions $acp_sid"
 			eval "acp_dir_$acp_sid=\$acp_where"
 			eval "acp_thread_$acp_sid=\$acp_tmp/thread.$acp_sid"
+			# The MCP servers this client configured for this session. ACP says the
+			# agent connects to them; ignoring the field was ACP-SESSION-004, where a
+			# client set up a server, got a session, and the agent never launched it.
+			acp_mcp=$(printf '%s' "$acp_line" | awk -v mode=mcp -f "$acp_awk")
+			eval "acp_mcp_json_$acp_sid=\$acp_mcp"
 			acp_m=$(cfg_get model)
 			acp_opts=''
 			acp_vals=''
@@ -678,16 +856,20 @@ __TERAT_ACP_AWK__
 			acp_pidf=$acp_tmp/pid.$$
 			acp_thr=$(acp_var thread "$acp_sid")
 			[ -n "$acp_thr" ] || acp_thr=$acp_tmp/thread.$acp_sid
+			# The MCP servers this session was created with travel as an env var, in
+			# the same one-line-per-server form the awk mode emits, so the child
+			# process does not have to parse ACP to find them.
+			acp_thr_mcp=$(acp_var mcp_json "$acp_sid")
 			(
 				cd "$acp_where" 2>/dev/null || cd .
 				if [ -n "$acp_agn" ] && [ -n "$acp_mdl" ]; then
-					printf '%s\n' "$acp_q" | TERAT_THREAD=$acp_thr TERAT_ACP_AGENT=$acp_agn TERAT_ACP_MODEL=$acp_mdl "$acp_self" -- "$@"
+					printf '%s\n' "$acp_q" | TERAT_MCP_JSON=$acp_thr_mcp TERAT_THREAD=$acp_thr TERAT_ACP_AGENT=$acp_agn TERAT_ACP_MODEL=$acp_mdl "$acp_self" -- "$@"
 				elif [ -n "$acp_agn" ]; then
-					printf '%s\n' "$acp_q" | TERAT_THREAD=$acp_thr TERAT_ACP_AGENT=$acp_agn "$acp_self" -- "$@"
+					printf '%s\n' "$acp_q" | TERAT_MCP_JSON=$acp_thr_mcp TERAT_THREAD=$acp_thr TERAT_ACP_AGENT=$acp_agn "$acp_self" -- "$@"
 				elif [ -n "$acp_mdl" ]; then
-					printf '%s\n' "$acp_q" | TERAT_THREAD=$acp_thr TERAT_ACP_MODEL=$acp_mdl "$acp_self" -- "$@"
+					printf '%s\n' "$acp_q" | TERAT_MCP_JSON=$acp_thr_mcp TERAT_THREAD=$acp_thr TERAT_ACP_MODEL=$acp_mdl "$acp_self" -- "$@"
 				else
-					printf '%s\n' "$acp_q" | TERAT_THREAD=$acp_thr "$acp_self" -- "$@"
+					printf '%s\n' "$acp_q" | TERAT_MCP_JSON=$acp_thr_mcp TERAT_THREAD=$acp_thr "$acp_self" -- "$@"
 				fi
 			) >"$acp_outf" 2>"$acp_errf" &
 			acp_child=$!
@@ -912,13 +1094,50 @@ if [ -n "$cfg_url$cfg_key$cfg_model" ]; then
 	esac
 fi
 
+# MCP servers the ACP client handed us on session/new (TERAT_MCP_JSON, built by
+# the bridge). ACP says the agent connects to them; terat used to drop the field,
+# which is ACP-SESSION-004. The JSON is finished in the bridge so the escaping
+# happens once, next to the parser that already knows the field layout.
+if [ -n "${TERAT_MCP_JSON:-}" ] && [ -z "${TERAT_CMD:-}" ]; then
+	case $agent in
+	pi)
+		# pi reads <PI_CODING_AGENT_DIR>/mcp.json. That directory is normally made
+		# by the config branch above, which only runs when an endpoint is set, so
+		# it may not exist here: make it, and remember it for cleanup.
+		if [ -z "${PI_CODING_AGENT_DIR:-}" ]; then
+			pdir=${TMPDIR:-/tmp}/terat.$agent.$$
+			umask 077
+			mkdir -p "$pdir" 2>/dev/null
+			PI_CODING_AGENT_DIR=$pdir
+			export PI_CODING_AGENT_DIR
+			terat_generated=$pdir
+		fi
+		printf '%s\n' "$TERAT_MCP_JSON" >"$PI_CODING_AGENT_DIR/mcp.json" 2>/dev/null ;;
+	claude)
+		# claude takes the same object shape, but through a flag, so the file is
+		# per run and removed with the rest of the generated state.
+		mcp_file=${TMPDIR:-/tmp}/terat.mcp.$$
+		umask 077
+		printf '%s\n' "$TERAT_MCP_JSON" >"$mcp_file" 2>/dev/null
+		[ -s "$mcp_file" ] && {
+			mcp_arg="--mcp-config $mcp_file"
+			terat_mcp_file=$mcp_file
+		} ;;
+	*)
+		# Only these two can be handed MCP servers for a single run. Saying so is
+		# better than accepting the field and quietly connecting nothing.
+		printf 'terat: %s cannot take MCP servers per run, so none were connected\n' \
+			"$agent" >&2 ;;
+	esac
+fi
+
 TERAT_NAME=${TERAT_NAME:-$(agent_name "$agent")}
 TERAT_AGENT=$agent
 export TERAT_NAME TERAT_AGENT
 if [ -n "${TERAT_CMD:-}" ]; then
 	pi_cmd=$TERAT_CMD
 else
-	pi_cmd="$(agent_cmd "$agent")${model_arg:+ $model_arg}${codex_extra:-}"
+	pi_cmd="$(agent_cmd "$agent")${model_arg:+ $model_arg}${codex_extra:-}${mcp_arg:+ $mcp_arg}"
 fi
 
 case $pi_cmd in
@@ -1064,6 +1283,7 @@ tmp_files() {
 	rm -f "$tmp" "$tmp.err" "$tmp.to" "$tmp.stop" "$tmp.stopped" "$tmp.attach" \
 		"$tmp.files" "$tmp.uniq"
 	[ -n "${terat_generated:-}" ] && rm -rf "$terat_generated" 2>/dev/null
+	[ -n "${terat_mcp_file:-}" ] && rm -f "$terat_mcp_file" 2>/dev/null
 	return 0
 }
 

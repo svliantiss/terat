@@ -118,11 +118,12 @@ matters is the one the conformance kit prints today:
 1 failed, 68 passed, 81 skipped
 ```
 
-The failure is `ACP-SESSION-004`, the advisory MCP test. The 81 skips are not
-passes — 55 of them are the kit declining to test a capability terat never
-advertised. Read the pass count as "correct where it claims to work", not "does
-what OpenCode does". OpenCode's `acp` serves session store, fork, resume, MCP,
-permissions, compaction, usage and child sessions; terat serves six methods:
+That run predates the MCP fix below; `ACP-SESSION-004`, the advisory MCP test,
+was the one failure. The 81 skips are not passes — 55 of them are the kit
+declining to test a capability terat never advertised. Read the pass count as
+"correct where it claims to work", not "does what OpenCode does". OpenCode's
+`acp` serves session store, fork, resume, permissions, compaction, usage and
+child sessions; terat serves six methods:
 
 | Implemented | |
 | --- | --- |
@@ -134,7 +135,14 @@ permissions, compaction, usage and child sessions; terat serves six methods:
 | `session/set_mode` | `ask` |
 
 Everything else is refused with `-32601` rather than faked: no session store
-(`load`, `resume`, `list`, `delete`, `close`), no `fs/*`, no `terminal/*`, no MCP.
+(`load`, `resume`, `list`, `delete`, `close`), no `fs/*`, no `terminal/*`.
+
+`mcpServers` is no longer one of those. It used to be read and dropped, so a
+client configured an MCP server, got a valid session, and the agent never
+launched it. It now reaches `pi` (through `mcp.json` in a generated
+`PI_CODING_AGENT_DIR`) and `claude` (`--mcp-config`); those are the only two of
+the six that accept MCP servers for a single run, and the others get a line on
+stderr rather than a silent no-op.
 
 Two limits worth knowing before pointing a client at it:
 
@@ -377,9 +385,11 @@ It is checked against the official conformance suite, which says **68 passed,
 1 failed, 81 skipped**. Those skips are the part to read carefully: 55 of them
 are the kit declining to test a capability terat does not advertise, so the
 suite proves terat is *correct where it claims to work*, not that it is as
-complete as `opencode acp` or `claude-agent-acp`. The one failure is
+complete as `opencode acp` or `claude-agent-acp`. The one failure was
 `ACP-SESSION-004`: an agent *should* connect to MCP servers the client names,
-and terat has no MCP. Six methods, a text-only prompt, one turn at a time — see
+and terat used to read that field and drop it. It is connected now for `pi` and
+`claude`, the two that accept MCP servers for a single run. Six methods, a
+text-only prompt, one turn at a time — see
 [`docs/acp-compatibility.md`](docs/acp-compatibility.md) for what is refused
 and why.
 

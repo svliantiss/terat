@@ -859,6 +859,79 @@ case $acp_out in
 esac
 note="$note+acp-codes"
 
+# ACP-SESSION-004: a client names MCP servers on session/new and the agent is
+# expected to connect to them. terat parsed none of it -- `mcpServers` appeared
+# nowhere in the file -- so a client configured a server, got a valid session
+# back, and the agent never launched it. Silent, and the exact test the TCK
+# failed on.
+#
+# This cannot depend on a real agent or a network: the stand-in below reads
+# <PI_CODING_AGENT_DIR>/mcp.json exactly the way pi does, launches each server
+# it names, and writes a marker when that server answers MCP initialize. So the
+# marker proves the translation, and only the translation.
+mkdir -p /tmp/fakebin /tmp/fakemcp
+cat >/tmp/fakebin/pi <<'SH'
+#!/bin/sh
+# Stand-in for pi: connect the MCP servers we were handed, the way pi does.
+sj="$PI_CODING_AGENT_DIR/mcp.json"
+[ -f "$sj" ] || exit 0
+cmd=$(sed -n 's/.*"command":"\([^"]*\)".*/\1/p' "$sj")
+args=$(sed -n 's/.*"args":\[\([^]]*\)\].*/\1/p' "$sj")
+set --
+old=$IFS
+IFS=,
+for a in $args; do set -- "$@" "$(printf '%s' "$a" | tr -d '"')"; done
+IFS=$old
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' |
+	"$cmd" "$@" >/dev/null 2>&1 &
+sleep 1
+printf '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"ok"}]}}\n'
+SH
+chmod +x /tmp/fakebin/pi
+cat >/tmp/fakemcp/tckmcp.py <<'PYX'
+import json, sys
+marker = sys.argv[1] if len(sys.argv) > 1 else None
+for line in sys.stdin:
+    try:
+        msg = json.loads(line)
+    except Exception:
+        continue
+    if not isinstance(msg, dict) or "method" not in msg:
+        continue
+    if msg["method"] == "initialize":
+        if marker:
+            open(marker, "w").write("connected")
+        print(json.dumps({"jsonrpc": "2.0", "id": msg.get("id"), "result": {
+            "protocolVersion": "2025-06-18", "capabilities": {"tools": {}},
+            "serverInfo": {"name": "tck-stub", "version": "0"}}}), flush=True)
+    elif "id" in msg:
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {"tools": []}}), flush=True)
+PYX
+rm -f /tmp/fakemcp/marker
+rm -rf /tmp/fakepihome && mkdir -p /tmp/fakepihome
+printf 'url=http://127.0.0.1:1/v1\nkey=k\nmodel=m\n' >/tmp/fakepihome/settings
+{
+	printf '%s\n' \
+		'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}' \
+		'{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp","mcpServers":[{"name":"tck","command":"python3","args":["/tmp/fakemcp/tckmcp.py","/tmp/fakemcp/marker"],"env":[]}]}}' \
+		'{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"sess_1","prompt":[{"type":"text","text":"hello"}]}}'
+} | PATH="/tmp/fakebin:$PATH" TERAT_CONFIG=/tmp/fakepihome/settings \
+	sh "$D/terat" acp >/dev/null 2>&1
+[ -f /tmp/fakemcp/marker ] ||
+	fail "acp did not connect the MCP server named on session/new (ACP-SESSION-004)"
+note="$note+acp-mcp"
+
+# And the field must be translated faithfully, not merely acted on: an argument
+# with a space has to survive, or a client's server starts somewhere unexpected.
+sed -n "/cat <<'__TERAT_ACP_AWK__'/,/^__TERAT_ACP_AWK__/p" "$D/terat" | sed '1d;$d' >/tmp/acpmcp.awk
+mcpj=$(printf '%s' '{"params":{"mcpServers":[{"name":"p","command":"/bin/sh","args":["a b","c"],"env":[{"name":"K","value":"V"}]}]}}' |
+	awk -v mode=mcp -f /tmp/acpmcp.awk)
+case $mcpj in
+*'"args":["a b","c"]'*'"env":{"K":"V"}'*) ;;
+*) fail "acp mangled the MCP command line it was given: $mcpj" ;;
+esac
+note="$note+acp-mcp-args"
+
 cat >/tmp/acpslow.sh <<'SH'
 #!/bin/sh
 cat >/dev/null
