@@ -1151,25 +1151,60 @@ source "$1"
 _terat_apply() { : }
 _terat_ask() { print -r -- "ASKED[$1]" }
 zle() { : }
-for buf in '@@' '@@ hello world' '@screenshot.png what is this'; do
+: >"$PWD/present.txt"
+for buf in '@' '@@' '@ hello world' '@@ hello world' '@hello' '@screenshot.png what is this'; do
 	TERAT_MODE=0
 	BUFFER=$buf
 	_terat_accept
 	print -r -- "MODE=$TERAT_MODE BUFFER=$buf"
 done
+# Inside the mode the gesture is already on, so the words are all there is: this
+# is where #file lives, and it is what Tab completes after a #.
+for buf in '#present.txt what is this' '@present.txt what is this'; do
+	TERAT_MODE=1
+	BUFFER=$buf
+	_terat_accept
+	print -r -- "INMODE BUFFER=$buf"
+done
+for buf in '@' '@@' '   @   '; do
+	TERAT_MODE=0
+	BUFFER=$buf
+	_terat_accept
+	print -r -- "BARE=[$buf] MODE=$TERAT_MODE"
+done
+rm -f "$PWD/present.txt"
 ZSH
 	atout=$(TERAT_CMD='printf x' zsh "$D/atdrive.zsh" "$D/terat.zsh" 2>&1)
+	# One @ is the gesture now. It used to take two, and a lone one fell through
+	# to the shell as a command named "@" -- which is the bug this encodes.
 	case $atout in
-	*'MODE=1 BUFFER=@@'*) ;;
-	*) fail "a bare @@ did not enter the mode: $atout" ;;
+	*'MODE=1 BUFFER=@'*'ASKED[hello world]'*) ;;
+	*) fail "a single @ did not enter the mode and ask: $atout" ;;
 	esac
+	# @@ still the documented spelling, and it must not ask about a stray "@".
 	case $atout in
 	*'ASKED[hello world]'*) ;;
 	*) fail "@@ did not ask the question after the marker: $atout" ;;
 	esac
+	# The gesture never swallows the text after it: just the at signs are dropped.
 	case $atout in
-	*'ASKED[hello world]'*'MODE=0 BUFFER=@screenshot.png'*|*'MODE=0 BUFFER=@screenshot.png'*) ;;
-	*) fail "a single @ stopped being a file reference: $atout" ;;
+	*'ASKED[hello]'*) ;;
+	*) fail "the gesture did not leave the question alone: $atout" ;;
+	esac
+	# #file inside the mode is an attachment, and it reaches the agent with its
+	# sigil so the attachment parser can see it.
+	case $atout in
+	*'ASKED[#present.txt what is this]'*) ;;
+	*) fail "#present.txt stopped being an attachment inside the mode: $atout" ;;
+	esac
+	# A line of nothing but at signs and spaces is a way in, never a question.
+	case $atout in
+	*'BARE=[   @   ] MODE=1'*) ;;
+	*) fail "a line of at signs and spaces did not just enter the mode: $atout" ;;
+	esac
+	# A bare @ is a way in only: it must never reach the agent as the question "@".
+	case $atout in
+	*'ASKED[@]'*) fail "a bare @ reached the agent as a question: $atout" ;;
 	esac
 	note="$note+at-at-entry"
 

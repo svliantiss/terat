@@ -2,22 +2,22 @@
 
 > **Terminal At** (`ter` + `@`) · **Terminal Rat** (`te` + `rat`)
 
-Zero-fluff, native `@@` shell shortcuts. One gesture, every machine: macOS,
+Zero-fluff, native `@` shell shortcuts. One gesture, every machine: macOS,
 Linux, SSH, Docker, plain `sh`.
 
 ```text
    (\_/)
   ( •_•)   te(r)at — Terminal At / Terminal Rat
-  / > @    Type @@ -> it fires immediately (no Enter, no daemon)
+  / > @    Type @ -> it fires immediately (no Enter, no daemon)
 ```
 
 **The agent client protocol compatible native terminal experience.**
 
 Your prompt stays exactly as it is — same starship, same path, same colours — and
-one character changes: `❯` becomes `🟅`. Type `@@`, and the prompt has already
-changed: the mode opens on the second at sign, with no Return to remember. Then
-type a question instead of a command, read the answer, type another. Your
-terminal is the thread.
+one character changes: `❯` becomes `🟅`. Type `@`, and the prompt has already
+changed: the mode opens as you press it, with no Return to remember. Then type a
+question instead of a command, read the answer, type another. Your terminal is
+the thread.
 
 This is real output, not a mock-up:
 
@@ -45,19 +45,19 @@ terat 'why did that build fail?'      # one question, answer on stdout
 terat @screenshot.png 'what is this?' # one question with a file attached
 ```
 
-Then type `@@` at any prompt. It fires on the second at sign, and you are in the
-mode:
+Then type `@` at any prompt, and you are in the mode — one character, on the
+key press. `@@` does the same thing and is still perfectly fine:
 
 ```
-~/src/api ❯ @@                        ← fires on the second @: mode is on
+~/src/api ❯ @                         ← the prompt becomes the glyph
 ~/src/api 🟅 why did that build fail?  ← typed, then Return asks it
 Pi: Missing semicolon on line 42 of main.c.
 ~/src/api 🟅 and how do I fix it?        ← next question, same mode
 ```
 
-## The `@@` shortcut, in your shell's own editor
+## Ask mode, in your shell's own editor
 
-`@@` is a binding in the line editor you already have. Nothing is installed
+`@` is a binding in the line editor you already have. Nothing is installed
 beside it, no daemon is started, and the key is not stolen from the terminal.
 
 zsh, where the rest of ask mode lives:
@@ -85,10 +85,10 @@ bash, 0.4 s while the binding exists and 0.01 s without it. Typing an address
 costs that once, at the `@`.
 
 *A `@@` in the middle of a word still fires.* `echo a@@b` becomes `echo a` in
-both shells. readline macros and `bindkey` sequences match bytes, not words, and
-neither knows what a word is. `me@example.com` is safe — one `@` never matches —
-but `terat.zsh` binds the single `@` instead of the pair and checks that the pair
-begins a word, which is why ask mode's version does not have this hole.
+bash, whose readline macros match bytes and know nothing about words.
+`me@example.com` is safe there — one `@` never matches. `terat.zsh` binds the
+single `@` and only acts when it begins a word, so an address is never touched,
+and the same check is what makes `@ Hello` a question rather than a typo.
 
 *Binding extra triggers makes addresses dangerous.* `bindkey '@a'` makes
 `me@apple.com` fire and mangle the address. The measured result: `fired=true,
@@ -494,21 +494,27 @@ The prefix is the whole interface:
 
 | Type | What happens |
 | --- | --- |
-| `@@` | fires on the second `@`: prompt becomes `🟅`, nothing is asked |
-| `@@why is this slow` | fires into the mode as you type; Return asks it |
-| `@shot.png what is this?` | inside the mode: attaches the file and asks |
-| `@shot.png` on its own | still a file, not the mode: one `@` is a reference |
-| `!ls` | runs the command, stays in the mode |
+| `@` | fires on the key press: prompt becomes `🟅`, nothing is asked |
+| `@@` | the same gesture, still supported: typing it twice costs nothing |
+| `@why is this slow` | fires into the mode as you type; Return asks it |
+| `#shot.png what is this?` | inside the mode: attaches the file and asks |
 | `#src` | attaches that folder's files |
+| `!ls` | runs the command, stays in the mode |
 | `terat` | flips in place, either direction |
 | `Ctrl+C` / empty Return | leaves the mode |
 
 Everything else is the shell you had: same prompt, same path, same scrollback.
 
-**`@@` is the gesture, and it is two characters because one is taken.** A single
-`@` already means "this file", so it cannot also mean "start asking". Two is the
-whole cost, and unlike a key binding it works in every shell, container and SSH
-session the line editor runs in — which is the promise this project makes.
+**`@` is the gesture, and it is one character because two was never necessary.**
+The second `@` existed for one reason: a lone `@` used to fall through to the
+shell, which ran it as a command called `@` and answered `command not found`. The
+mode never needed two; the shell needed the second one to stay out of the way.
+Ask mode now reads a leading `@` on Return, so `@ Hello` is a question and `@@`
+still works for anyone with the habit.
+
+Files are attached with `#`, never with `@`: `#shot.png what is this?` inside
+the mode, or `terat #shot.png 'what is this?'` from the command line. Tab after a
+`#` completes the file name.
 
 `Shift+Enter` starts a second line, so a question can be a paragraph; that needs a
 terminal that reports it (kitty keyboard protocol, xterm modifyOtherKeys, or

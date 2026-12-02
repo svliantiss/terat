@@ -235,12 +235,34 @@ zle -N _terat_key
 
 _terat_at() {
 	emulate -L zsh
+	# At the start of a line the @ is the gesture, not text. Entering here, on the
+	# first key press, is what keeps the line reading `🟅 Hello?` -- waiting for
+	# Return would leave `❯ @Hello?` on screen, which is the ugly version.
+	if (( ! TERAT_MODE )) && [[ -z $LBUFFER || $LBUFFER == *[[:space:]] ]]; then
+		unsetopt localoptions
+		TERAT_MODE=1
+		_terat_apply
+		BUFFER=''
+		LBUFFER=''
+		CURSOR=0
+		# A second @ right after this one is still the same gesture: typing @@
+		# should behave exactly as it always did, and show nothing extra.
+		_terat_fresh=1
+		zle reset-prompt
+		return
+	fi
+	if (( _terat_fresh )) && [[ -z $LBUFFER ]]; then
+		_terat_fresh=0
+		return
+	fi
+	_terat_fresh=0
 	LBUFFER+='@'
 	if [[ $LBUFFER == '@@' || $LBUFFER == *[[:space:]]'@@' ]]; then
 		BUFFER='@@'
 		_terat_accept
 	fi
 }
+typeset -g _terat_fresh=0
 zle -N _terat_at
 bindkey '@' _terat_at
 
@@ -336,21 +358,39 @@ _terat_accept() {
 		return
 	fi
 
-	if (( ! TERAT_MODE )) && [[ $q == '@@'* ]]; then
+	# A leading @ is the gesture: one character, the way you would say it out
+	# loud. It used to take two, because a lone @ fell through to the shell as a
+	# command called "@" and zsh answered "command not found". @@ still works and
+	# is still what the README teaches; it just is not required any more.
+	#
+	# Files are attached with #name, which is what Tab completes after a # and
+	# what the CLI has always read. @name is not an attachment: it is a question
+	# about name, because the @ is the gesture and nothing else.
+	local lead=$q
+	while [[ $lead == [[:space:]]* ]]; do
+		lead=${lead#?}
+	done
+	if (( ! TERAT_MODE )) && [[ $lead == '@'* ]]; then
 		unsetopt localoptions
 		TERAT_MODE=1
 		_terat_apply
 		BUFFER=
-		if [[ -z ${${q#@@}//[[:space:]]/} ]]; then
+		local body=$lead
+		while [[ $body == '@'* ]]; do
+			body=${body#?}
+		done
+		while [[ $body == [[:space:]]* ]]; do
+			body=${body#?}
+		done
+		# @, @@, and a line of nothing but at signs and spaces are a way in, not a
+		# question: strip every @ and space, and if nothing is left there is
+		# nothing to ask.
+		if [[ -z ${${body//@/}//[[:space:]]/} ]]; then
 			zle reset-prompt
 			return
 		fi
-		_terat_words "${q#@@}"
-		if _terat_named "$_terat_out[1]"; then
-			_terat_ask "${q#@}"
-		else
-			_terat_ask "${${q#@@}# }"
-		fi
+		_terat_words "$body"
+		_terat_ask "$body"
 		return
 	fi
 
@@ -369,6 +409,20 @@ _terat_accept() {
 		BUFFER=
 		zle reset-prompt
 		return
+	fi
+	# Inside the mode a leading @ is still the gesture that opened it, never part
+	# of the question: @@hello? and @hello? must both reach the agent as "hello?".
+	# The @ is dropped together with the space after it, so `@ hello?` does not
+	# arrive with a leading blank. This only strips; it never asks, because
+	# `!cmd` below has to see the line first.
+	if [[ $q == '@'* ]]; then
+		while [[ $q == '@'* ]]; do
+			q=${q#?}
+		done
+		while [[ $q == [[:space:]]* ]]; do
+			q=${q#?}
+		done
+		[[ -n $q ]] || { zle reset-prompt; return }
 	fi
 	BUFFER=
 	if [[ -z ${q//[[:space:]]/} ]]; then

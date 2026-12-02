@@ -929,9 +929,10 @@ esac
 terat_sys='You answer one question per run inside a terminal. The message is the
 question first, then context that has already happened: the working directory,
 shell history whose commands were already run, and files the user attached.
-Lines beginning "cmd:" are history. Never re-run them. Do not run commands,
-read files, or use tools unless the question itself asks for that. Answer the
-question in as few lines as it needs and stop.'
+Lines beginning "cmd:" are history. Never re-run them. You have a shell: if
+checking something is quicker than asking the user to check it, check it, and
+say what you ran. Ask only when the answer genuinely is not on this machine.
+Answer the question in as few lines as it needs and stop.'
 sys_ok=''
 if [ -z "${TERAT_CMD:-}" ] && [ -z "$q_in_argv" ]; then
 	case $agent in
