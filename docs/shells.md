@@ -94,9 +94,7 @@ running it is told:
 
 ```
 ask mode added to /tmp/fishu/.zshrc
-
-ask mode is on after one line in this shell, no restart:
-  source /tmp/fishu/.local/bin/terat.zsh
+ask mode is live in your NEXT shell, not this one: run  exec zsh
 ```
 
 Both lines are zsh instructions shown to someone who does not run zsh.

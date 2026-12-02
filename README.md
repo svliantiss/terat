@@ -398,20 +398,19 @@ and why.
 Nothing to build.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/svliantiss/terat/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/svliantiss/terat/main/install.sh | sh && exec zsh
 ```
 
-Then, in the shell you are already in:
+One line, nothing to remember afterwards. The `&& exec zsh` is the whole
+post-install step: the installer appends a `source` line to `~/.zshrc`, which
+the shell running it has already read, so ask mode would not be live until that
+shell started again. `exec zsh` replaces it in place, and because `&&` is
+evaluated by the parent shell, it replaces *this* tab rather than opening a
+shell inside it.
 
-```sh
-source ~/.local/bin/terat.zsh
-```
-
-That second line is the whole post-install step. The installer appends it to
-`~/.zshrc` for every shell after this one, but the shell running the installer
-had already read that file, so ask mode is not live there yet. Sourcing it binds
-`@` straight away and keeps your scrollback and your working directory — no
-restart, and no `exec zsh`.
+Your working directory, your exported variables and the scrollback all survive
+it — measured, not assumed. Drop the `&& exec zsh` and the install still works;
+`@` just answers "command not found" until you start a new shell yourself.
 
 That writes `terat` and `terat.zsh` to `~/.local/bin`, adds one `source` line to
 `~/.zshrc`, and tells you if `~/.local/bin` is not on your `PATH`. It prints the
