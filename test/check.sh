@@ -1529,7 +1529,7 @@ HOME=/tmp/ihm_nogh TERAT_SRC_DIR="$D" sh "$D/install.sh" >/dev/null 2>&1
 	fail "install.sh invented a Ghostty config where none existed"
 grep -q 'no key to set' /tmp/ihm.log ||
 	fail "install.sh did not say that no key is needed"
-grep -q 'agents found:' /tmp/ihm.log ||
+grep -q 'agents:' /tmp/ihm.log ||
 	fail "install.sh did not check for an installed agent"
 mkdir -p /tmp/ihm_noagent
 PATH=/usr/bin:/bin HOME=/tmp/ihm_noagent TERAT_BIN=/tmp/ihm_noagent/bin \
@@ -1537,10 +1537,12 @@ PATH=/usr/bin:/bin HOME=/tmp/ihm_noagent TERAT_BIN=/tmp/ihm_noagent/bin \
 	fail "install.sh failed with no agents present"
 grep -q 'no agent found' /tmp/ihm_noagent.log ||
 	fail "install.sh claimed an agent on a machine with none"
-grep -q 'no key to set' /tmp/ihm_noagent.log &&
-	fail "install.sh said no key is set while also saying no agent was found"
+# `no key to set` belongs to the branch that found one. Printing it while also
+# saying none was found is the contradiction this guards.
+grep -q 'each agent holds its own' /tmp/ihm_noagent.log &&
+	fail "install.sh said the agent holds its own key while also saying no agent was found"
 grep -qF 'export PATH="$HOME/bin:$PATH"' /tmp/ihm_noagent.log ||
-	fail "install.sh did not name the real install dir in its PATH hint; log was [$(grep -A1 'not on PATH' /tmp/ihm_noagent.log | tr '\n' '|')]"
+	fail "install.sh did not name the real install dir in its PATH hint; log was [$(grep 'not on PATH' /tmp/ihm_noagent.log | tr '\n' '|')]"
 grep -qF 'export PATH="$HOME/.local/bin:$PATH"' /tmp/ihm_noagent.log &&
 	fail "install.sh printed the default bindir instead of the one it used"
 # An agent in ~/.local/bin must be found even when PATH does not list it.
@@ -1554,7 +1556,7 @@ chmod +x /tmp/ihm_path/.local/bin/pi
 PATH=/usr/bin:/bin HOME=/tmp/ihm_path TERAT_BIN=/tmp/ihm_path/bin \
 	TERAT_SRC_DIR="$D" sh "$D/install.sh" >/tmp/ihm_path.log 2>&1 ||
 	fail "install.sh failed when an agent was only reachable via ~/.local/bin"
-grep -q 'agents found:.* pi' /tmp/ihm_path.log ||
+grep -q 'agents:.* pi' /tmp/ihm_path.log ||
 	fail "install.sh did not find pi in ~/.local/bin when PATH omitted it; log said [$(grep -E 'agents found:|no agent found' /tmp/ihm_path.log | tr '\n' '|')]"
 grep -q 'no agent found' /tmp/ihm_path.log &&
 	fail "install.sh said no agent was found while pi was in ~/.local/bin"
@@ -1634,6 +1636,59 @@ HOME=/tmp/ihm sh -c "$(cat "$D/install.sh")" --uninstall >/dev/null 2>&1 ||
 [ -e /tmp/ihm/.local/bin/terat ] &&
 	fail "sh -c ... --uninstall left the binary: the flag arrives in \$0, not \$1"
 note="$note+uninstall"
+
+# The install command in the README ends in `&& exec zsh`, and it has to work:
+# the installer appends a source line to ~/.zshrc that the shell running it has
+# already read, so without the restart ask mode is dead until the user does it
+# by hand -- which is exactly the papercut the command exists to remove.
+#
+# A child cannot do it: `sh -c 'exec zsh'` starts a shell inside a shell and
+# drops back to the old one. `&&` is evaluated by the parent, so it replaces
+# this shell. That distinction is the whole reason the restart lives in the
+# command, and it is invisible in the installer's own output -- hence a pty.
+rm -rf /tmp/irs && mkdir -p /tmp/irs
+cat >/tmp/irs.py <<'IRSPY'
+import os, pty, fcntl, termios, struct, time, select, sys
+home = sys.argv[1]
+os.environ.update({"TERM": "xterm-256color", "HOME": home,
+                   "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+                   "TERAT_SRC_DIR": sys.argv[2],
+                   "TERAT_BIN": home + "/.local/bin"})
+pid, fd = pty.fork()
+if pid == 0:
+    os.execv("/bin/zsh", ["zsh", "-i"])
+fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 110, 0, 0))
+buf = b""
+def drain(t):
+    global buf
+    end = time.time() + t
+    while time.time() < end:
+        r, _, _ = select.select([fd], [], [], 0.05)
+        if r:
+            try:
+                x = os.read(fd, 65536)
+            except OSError:
+                return
+            if not x:
+                return
+            buf += x
+drain(2.5)
+os.write(fd, b"sh $TERAT_SRC_DIR/install.sh && exec zsh\n")
+drain(9.0)
+mark = len(buf)
+# The marker must be printed, never typed: a pty echoes the command line back,
+# so a literal sentinel in the command would "pass" even with ask mode dead.
+# printf assembles it from two pieces so it appears only in the output.
+os.write(fd, b"functions _terat_at >/dev/null && printf 'BOUND%s-RESTART\\n' -AFTER\n")
+drain(2.5)
+print("RESTART-OK" if b"BOUND-AFTER-RESTART" in buf[mark:] else "RESTART-DEAD")
+os.write(fd, b"exit\n")
+drain(0.5)
+IRSPY
+irs=$(cd /tmp && python3 /tmp/irs.py /tmp/irs "$D" 2>&1 | tail -1)
+[ "$irs" = RESTART-OK ] ||
+	fail "the documented install command did not leave ask mode live: $irs"
+note="$note+install-restarts-shell"
 
 # Uninstall must not leave a Rex dofile pointing at a file it just deleted: a
 # dofile on a missing path is fatal, stops init.lua where it failed, and takes

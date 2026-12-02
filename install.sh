@@ -84,7 +84,7 @@ rat() {
 	cat <<'ART'
    (\_/)
   ( •_•)   te(r)at — Terminal At / Terminal Rat
-  / > @    Type @@ -> it fires immediately (no Enter, no daemon)
+  / > @    Type @ -> it fires immediately (no Enter, no daemon)
 
 ART
 }
@@ -273,13 +273,17 @@ rat
 
 # This installer runs as a child of the shell that started it, so it cannot
 # bind a key in that shell: the new line in .zshrc is only read at startup.
-# Typing @@ there answers "command not found" and looks broken. Say so, and
-# name the one command that fixes it, rather than leaving people to guess.
+# Typing @ there lands on the shell as a command called "@" and looks like a
+# broken install, so say the one thing that fixes it and nothing else.
+#
+# Measured, because it decides what can be promised: a child cannot replace its
+# parent. `sh -c 'exec zsh'` starts a shell inside a shell and drops back to the
+# old one. `install.sh && exec zsh` does replace it, because the && runs in the
+# parent -- ZSH_SUBSHELL=0 afterwards. That is why the restart lives in the
+# install command in the README and not in here.
 if [ -n "$at_added" ]; then
 	say ""
-	say "ask mode is not live in THIS shell yet; it is read at startup."
-	say "to use @@ right now, run:  exec zsh"
-	say "or open a new tab."
+	say "ask mode is live in your NEXT shell, not this one: run  exec zsh"
 fi
 
 # Look for agents the way terat does, not the way this shell happens to see them.
@@ -308,15 +312,13 @@ PATH=$_terat_path
 export PATH
 unset _p _terat_path
 if [ -n "$found" ]; then
-	say "agents found:$found"
-	say "no key to set: each agent holds its own"
+	say "agents:$found  (no key to set: each agent holds its own)"
 	case " $found " in
 	*' pi '*) ;;
-	*) say "note: pi answers by default and is not installed; use terat claude 'q' or set one with terat set agent" ;;
+	*) say "pi is the default and is not installed: use terat claude 'q', or pick one with terat set agent" ;;
 	esac
 else
-	say "no agent found. terat wraps one of: pi claude codex opencode grok dsh"
-	say "install one and it answers; terat has no key of its own"
+	say "no agent found: install one of pi claude codex opencode grok dsh; terat has no key of its own"
 fi
 
 # Reflect the shell the user will actually get, not this child process: a
@@ -330,14 +332,12 @@ if [ -z "$on_path" ] && [ -f "$zshrc" ] && grep -qF "$bindir" "$zshrc" &&
 	on_path=1
 fi
 if [ -z "$on_path" ]; then
-	say "note: $bindir is not on PATH; add it with"
 	case $bindir in
-	"$HOME"/*) say "  echo 'export PATH=\"\$HOME/${bindir#"$HOME"/}:\$PATH\"' >> ~/.zshrc" ;;
-	*) say "  echo 'export PATH=\"$bindir:\$PATH\"' >> ~/.zshrc" ;;
+	"$HOME"/*) say "not on PATH; add it:  echo 'export PATH=\"\$HOME/${bindir#"$HOME"/}:\$PATH\"' >> ~/.zshrc" ;;
+	*) say "not on PATH; add it:  echo 'export PATH=\"$bindir:\$PATH\"' >> ~/.zshrc" ;;
 	esac
 fi
 
 if [ -d "${XDG_CONFIG_HOME:-$HOME/.config}/rex" ]; then
-	say "Rex is installed. For Cmd+Shift+I there, add to its init.lua:"
-	say "  dofile(\"$bindir/terat.lua\")"
+	say "Rex: for Cmd+Shift+I there, add to its init.lua: dofile(\"$bindir/terat.lua\")"
 fi
