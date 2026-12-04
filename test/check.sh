@@ -1545,6 +1545,100 @@ PY
 	[ "$bang" = "DUPS=1 DBL=False BACK=True" ] ||
 		fail "!cmd in ask mode duplicates its line, double-spaces its output, or loses the prompt: $bang"
 	note="$note+bang-clean"
+	# `!cmd` must not lose output that ends without a newline. The prompt was
+	# repainted with `zle reset-prompt`, which erases from the cursor to the end
+	# of the screen before repainting, so whatever the command had left on that
+	# line was deleted: a command ending mid-line lost its last line entirely.
+	# This drives a real pty and replays the terminal grid, because the bytes are
+	# emitted either way -- the text is written and then erased, so grepping the
+	# stream would pass on the broken version too.
+	cat >"$D/bangkeep.py" <<'PY'
+import os, pty, fcntl, termios, struct, time, select, sys, re
+COLS, ROWS = 70, 24
+pid, fd = pty.fork()
+if pid == 0:
+    os.environ.update({"TERM": "xterm-256color"})
+    os.execv("/bin/zsh", ["zsh", "-f", "-i"])
+fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLS, 0, 0))
+buf = b""
+def drain(t):
+    global buf
+    end = time.time() + t
+    while time.time() < end:
+        r, _, _ = select.select([fd], [], [], 0.05)
+        if r:
+            try:
+                x = os.read(fd, 65536)
+            except OSError:
+                return
+            if not x:
+                return
+            buf += x
+def screen():
+    grid = [[" "] * COLS for _ in range(ROWS)]
+    r = c = 0
+    text = buf.decode("utf-8", "replace")
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if ch == "\x1b":
+            m = re.match(r"\x1b\[([0-9;?]*)([a-zA-Z])", text[i:])
+            if m:
+                args, cmd = m.group(1), m.group(2)
+                n = int(args) if args.isdigit() else 1
+                if cmd == "A":
+                    r = max(0, r - n)
+                elif cmd == "B":
+                    r = min(ROWS - 1, r + n)
+                elif cmd == "C":
+                    c = min(COLS - 1, c + n)
+                elif cmd == "D":
+                    c = max(0, c - n)
+                elif cmd == "K":
+                    if args in ("", "0"):
+                        for x in range(c, COLS):
+                            grid[r][x] = " "
+                elif cmd == "J":
+                    if args in ("", "0"):
+                        for x in range(c, COLS):
+                            grid[r][x] = " "
+                        for y in range(r + 1, ROWS):
+                            grid[y] = [" "] * COLS
+                i += m.end()
+                continue
+            m = re.match(r"\x1b\][^\x07\x1b]*(\x07|\x1b\\)", text[i:])
+            if m:
+                i += m.end()
+                continue
+            i += 1
+            continue
+        if ch == "\r":
+            c = 0
+        elif ch == "\n":
+            r = min(ROWS - 1, r + 1)
+        else:
+            if 0 <= r < ROWS and 0 <= c < COLS:
+                grid[r][c] = ch
+            c += 1
+        i += 1
+    return ["".join(row).rstrip() for row in grid]
+drain(1.0)
+os.write(fd, b"PROMPT='<<P>> '; source " + sys.argv[1].encode() + b" 2>/dev/null\n")
+drain(1.2)
+os.write(fd, b"@@")
+drain(1.2)
+# printf without a trailing newline leaves the cursor on the text, which is the
+# case the repaint deleted. The witness is assembled so the typed line cannot
+# contain it; only the command's own output can put it on screen.
+os.write(fd, b"!printf 'BANGWITNESS''_QQ'\n")
+drain(3.5)
+rows = screen()
+print("KEPT" if any("BANGWITNESS_QQ" in row for row in rows) else "LOST")
+PY
+	bangkeep=$(cd /tmp && python3 "$D/bangkeep.py" "$D/terat.zsh" 2>&1 | tail -1)
+	[ "$bangkeep" = KEPT ] ||
+		fail "!cmd erased the command's line when its output had no trailing newline: $bangkeep"
+	note="$note+bang-keeps-output"
 fi
 
 cat >/tmp/acpcfgpeek.sh <<'SH'

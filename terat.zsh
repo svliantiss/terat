@@ -508,6 +508,19 @@ _terat_accept() {
 			# was simply gone: the next line started at column 0 with no `🟅`, and
 			# the session read as if it had hung. The TUI branch above already does
 			# this for the same reason.
+			#
+			# The newline before it is what keeps the output. reset-prompt repaints
+			# from the start of the edited line and emits "erase to end of screen"
+			# to do it, so whatever the command had left on the current line went
+			# with it: `!ls` printed its listing and lost the last row. Printing the
+			# newline first moves the prompt off that line, so the repaint has
+			# nothing of the command's left to erase.
+			#
+			# `zle .accept-line` also fixes the erasing, but it makes zsh treat the
+			# command as a partial line: it emits an extra CRLF and a `%` marker,
+			# which the `bang-clean` gate catches as double spacing. A newline plus
+			# reset-prompt does neither.
+			print -r -- ""
 			zle reset-prompt 2>/dev/null
 		else
 			zle reset-prompt
