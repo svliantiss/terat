@@ -62,7 +62,13 @@ _terat_pty() {
 	[[ -n ${commands[script]-} ]] || return 1
 	local slv=$TERAT_RAW.slv pidf=$TERAT_RAW.pid
 	rm -f "$slv" "$pidf"
-	local body="echo \$PPID >$pidf; tty >$slv; stty -echo; exec sleep 2147483647"
+	# -onlcr matters. This pty exists so the trace can record what a command
+	# wrote, and it is fed the same bytes the real terminal gets. With onlcr on,
+	# the kernel turns every \n into \r\n *here* as well, and the user's terminal
+	# then turns that \r\n into a second line break -- so `! ls` printed every
+	# line twice as tall (a blank line between each). The outer terminal already
+	# does the newline expansion, so this one must not.
+	local body="echo \$PPID >$pidf; tty >$slv; stty -echo -onlcr; exec sleep 2147483647"
 	local -a cmd=(script -q /dev/null /bin/sh -c "$body")
 	local i
 	for i in 1 2; do
@@ -340,9 +346,11 @@ bindkey '^Xt' _terat_trace
 # What must never come back is the cursor arithmetic this used to do: stepping
 # up over the prompt and reprinting it. Any miscount moved or resized the prompt
 # and could erase it, and a prompt that wraps cannot be counted at all.
-_terat_line() {
-	print -r -- "$1"
-}
+#
+# There used to be a `_terat_line` helper here that printed a line for the `!cmd`
+# path. It was the duplicate: `!cmd` printed the command a second time under the
+# line zle was still displaying. The fix is to clear BUFFER and let the newline
+# close the line, so the helper had no callers left and is gone.
 
 
 _terat_accept() {
@@ -436,8 +444,15 @@ _terat_accept() {
 	if [[ $q == '!'* ]]; then
 		local cmd=${q#!}
 		if [[ -n ${cmd//[[:space:]]/} ]]; then
+			# BUFFER still holds `! ls` and zle is still showing it, so printing
+			# the line the way a real shell would duplicated it on screen:
+			# `🟅 ! ls! ls`. Clearing BUFFER drops zle's copy without erasing what
+			# is already on screen, and the newline closes the line so the command's
+			# own output starts cleanly underneath. This is the same shape
+			# _terat_run uses for a question, and for the same reason.
+			BUFFER=
 			print -s -- "$cmd"
-			_terat_line "$q"
+			print -r -- ""
 			print -r -- "cmd: $cmd" >>"$TERAT_THREAD"
 			local out=$TERAT_THREAD.out
 			: >"$out"
@@ -479,6 +494,12 @@ _terat_accept() {
 			rm -f "$out"
 			(( rc )) && print -r -- "exit: $rc" >>"$TERAT_THREAD"
 			_terat_pending=0 _terat_off=''
+			# The command's output went straight to the terminal, so the prompt
+			# line has to be painted again underneath it. Without this the prompt
+			# was simply gone: the next line started at column 0 with no `🟅`, and
+			# the session read as if it had hung. The TUI branch above already does
+			# this for the same reason.
+			zle reset-prompt 2>/dev/null
 		else
 			zle reset-prompt
 		fi

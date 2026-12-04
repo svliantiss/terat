@@ -1381,6 +1381,61 @@ PYX
 		esac
 	fi
 	note="$note+askui-colour"
+	# !cmd inside ask mode printed the command twice and did not repaint the
+	# prompt, and every line of its output was doubled in height. None of that is
+	# visible in the widget's own variables: it is what the terminal does after
+	# zle hands over. So this drives a real pty and reads the bytes back. It uses
+	# no pyte: the suite sets HOME to a scratch dir, where a user's site-packages
+	# are gone, and a gate that silently skips is not a gate.
+	cat >"$D/bangpty.py" <<'PY'
+import os, pty, fcntl, termios, struct, time, select, sys
+pid, fd = pty.fork()
+if pid == 0:
+    os.environ.update({"TERM": "xterm-256color"})
+    os.execv("/bin/zsh", ["zsh", "-f", "-i"])
+fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
+buf = b""
+def drain(t):
+    global buf
+    end = time.time() + t
+    while time.time() < end:
+        r, _, _ = select.select([fd], [], [], 0.05)
+        if r:
+            try:
+                x = os.read(fd, 65536)
+            except OSError:
+                return
+            if not x:
+                return
+            buf += x
+drain(1.2)
+os.write(fd, b"PROMPT='<<P>> '; source " + sys.argv[1].encode() + b"\n")
+drain(1.0)
+# The capture pty is what records the trace, and it is also what used to
+# double-space the output. Ask for it explicitly so both are exercised.
+os.write(fd, b"_terat_raw; TERAT_MODE=1; _terat_apply; BUFFER=\n")
+drain(1.5)
+# Everything before this point is setup and must not be measured.
+mark = len(buf)
+os.write(fd, b"! printf 'DUP\\n'\n")
+drain(3.0)
+seg = buf[mark:].decode("utf-8", "replace")
+glyph = "\U0001F7C5"
+# 1. the typed command appears once. Twice is the duplicate, where zle was
+#    still showing BUFFER as the widget printed the same line again.
+dups = seg.count("! printf 'DUP")
+# 2. no \r\r\n: the capture pty must not add its own newline expansion on top
+#    of the terminal's, which put a blank line between every output line.
+dbl = "\r\r\n" in seg
+# 3. the prompt is painted again underneath, or the session looks hung.
+tail = seg.rsplit("\n", 1)[-1]
+back = glyph in tail[-120:]
+print("DUPS=%d DBL=%s BACK=%s" % (dups, dbl, back))
+PY
+	bang=$(cd /tmp && python3 "$D/bangpty.py" "$D/terat.zsh" 2>&1 | tail -1)
+	[ "$bang" = "DUPS=1 DBL=False BACK=True" ] ||
+		fail "!cmd in ask mode duplicates its line, double-spaces its output, or loses the prompt: $bang"
+	note="$note+bang-clean"
 fi
 
 cat >/tmp/acpcfgpeek.sh <<'SH'
