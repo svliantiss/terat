@@ -1222,62 +1222,80 @@ if command -v zsh >/dev/null 2>&1; then
 	cat >"$D/atdrive.zsh" <<'ZSH'
 source "$1"
 _terat_apply() { : }
-_terat_ask() { print -r -- "ASKED[$1]" }
+_terat_ask() { _terat_asked=$1 }
+_terat_words() { : }
 zle() { : }
 : >"$PWD/present.txt"
-for buf in '@' '@@' '@ hello world' '@@ hello world' '@hello' '@screenshot.png what is this'; do
+# Outside the mode. `@@` is the way in; one `@` is a one-shot question and the
+# shell stays a shell, which is what makes `@ {prompt}` pasteable.
+for buf in '@@' '@@ hello world' '@@hello' '@ hello world' '@hello' '@screenshot.png what is this' '@ ?'; do
 	TERAT_MODE=0
+	_terat_asked=''
 	BUFFER=$buf
 	_terat_accept
-	print -r -- "MODE=$TERAT_MODE BUFFER=$buf"
+	print -r -- "OUT=[$buf] MODE=$TERAT_MODE ASK=[$_terat_asked]"
 done
 # Inside the mode the gesture is already on, so the words are all there is: this
 # is where #file lives, and it is what Tab completes after a #.
 for buf in '#present.txt what is this' '@present.txt what is this'; do
 	TERAT_MODE=1
+	_terat_asked=''
 	BUFFER=$buf
 	_terat_accept
-	print -r -- "INMODE BUFFER=$buf"
+	print -r -- "INMODE BUFFER=$buf ASK=[$_terat_asked]"
 done
 for buf in '@' '@@' '   @   '; do
 	TERAT_MODE=0
+	_terat_asked=''
 	BUFFER=$buf
 	_terat_accept
-	print -r -- "BARE=[$buf] MODE=$TERAT_MODE"
+	print -r -- "BARE=[$buf] MODE=$TERAT_MODE ASK=[$_terat_asked]"
 done
 rm -f "$PWD/present.txt"
 ZSH
 	atout=$(TERAT_CMD='printf x' zsh "$D/atdrive.zsh" "$D/terat.zsh" 2>&1)
-	# One @ is the gesture now. It used to take two, and a lone one fell through
-	# to the shell as a command named "@" -- which is the bug this encodes.
+	# @@ is the way in. It must switch the mode on and ask nothing itself.
 	case $atout in
-	*'MODE=1 BUFFER=@'*'ASKED[hello world]'*) ;;
-	*) fail "a single @ did not enter the mode and ask: $atout" ;;
+	*'OUT=[@@] MODE=1 ASK=[]'*) ;;
+	*) fail "@@ did not enter ask mode without asking: $atout" ;;
 	esac
-	# @@ still the documented spelling, and it must not ask about a stray "@".
+	# @@ with a question enters the mode and asks it.
 	case $atout in
-	*'ASKED[hello world]'*) ;;
-	*) fail "@@ did not ask the question after the marker: $atout" ;;
+	*'OUT=[@@ hello world] MODE=1 ASK=[hello world]'*) ;;
+	*) fail "@@ with a question did not enter the mode and ask it: $atout" ;;
 	esac
-	# The gesture never swallows the text after it: just the at signs are dropped.
+	# One @ is a one-shot: it asks, and the mode stays off. This is the contract
+	# that makes `@ {prompt}` work, and typing `@` alone must not hijack the line.
 	case $atout in
-	*'ASKED[hello]'*) ;;
-	*) fail "the gesture did not leave the question alone: $atout" ;;
+	*'OUT=[@ hello world] MODE=0 ASK=[hello world]'*) ;;
+	*) fail "a single @ did not ask one question and stay a shell: $atout" ;;
+	esac
+	# `@ ?` is the repro: asking about a question mark must reach the agent as
+	# "?", not switch the mode on and swallow the character.
+	case $atout in
+	*'OUT=[@ ?] MODE=0 ASK=[?]'*) ;;
+	*) fail "@ ? did not reach the agent as the question '?': $atout" ;;
+	esac
+	# A bare @ and a line of at signs and spaces are stray keystrokes: clear the
+	# line, never enter the mode, never ask. A lone @ used to fall through to the
+	# shell as a command named "@" and print "command not found".
+	case $atout in
+	*'BARE=[@] MODE=0 ASK=[]'*) ;;
+	*) fail "a lone @ entered the mode or asked: $atout" ;;
+	esac
+	case $atout in
+	*'BARE=[   @   ] MODE=0 ASK=[]'*) ;;
+	*) fail "a line of at signs and spaces entered the mode or asked: $atout" ;;
 	esac
 	# #file inside the mode is an attachment, and it reaches the agent with its
 	# sigil so the attachment parser can see it.
 	case $atout in
-	*'ASKED[#present.txt what is this]'*) ;;
+	*'INMODE BUFFER=#present.txt what is this ASK=[#present.txt what is this]'*) ;;
 	*) fail "#present.txt stopped being an attachment inside the mode: $atout" ;;
 	esac
-	# A line of nothing but at signs and spaces is a way in, never a question.
+	# A bare @ is never a question.
 	case $atout in
-	*'BARE=[   @   ] MODE=1'*) ;;
-	*) fail "a line of at signs and spaces did not just enter the mode: $atout" ;;
-	esac
-	# A bare @ is a way in only: it must never reach the agent as the question "@".
-	case $atout in
-	*'ASKED[@]'*) fail "a bare @ reached the agent as a question: $atout" ;;
+	*'ASK=[@]'*) fail "a bare @ reached the agent as a question: $atout" ;;
 	esac
 	note="$note+at-at-entry"
 
@@ -1319,6 +1337,46 @@ PY
 	[ "$atfire" = FIRED-CLEAN ] ||
 		fail "typing @@ did not fire without Return, or fired mid-word: $atfire"
 	note="$note+at-fires-instantly"
+	# A single @ must NOT fire the mode. The typed line is the contract: `@@`
+	# enters, one `@` is the first character of a question that is about to be
+	# pasted. Firing on the first @ cleared the line before its text arrived,
+	# which is the regression this encodes: `@ ?` answered nothing, and a paste
+	# of `@ why did the build fail?` lost its question.
+	cat >"$D/atone.py" <<'PY'
+import os, pty, fcntl, termios, struct, time, select, sys
+pid, fd = pty.fork()
+if pid == 0:
+    os.environ.update({"TERM": "xterm-256color"})
+    os.execv("/bin/zsh", ["zsh", "-f", "-i"])
+fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 60, 0, 0))
+buf = b""
+def drain(t):
+    global buf
+    end = time.time() + t
+    while time.time() < end:
+        r, _, _ = select.select([fd], [], [], 0.05)
+        if r:
+            try:
+                x = os.read(fd, 65536)
+            except OSError:
+                return
+            if not x:
+                return
+            buf += x
+drain(1.0)
+os.write(fd, b"PROMPT='<<P>> '; source " + sys.argv[1].encode() + b" 2>/dev/null\n")
+drain(0.8)
+glyph = "\U0001F7C5"
+# One @, no Return. The prompt must stay a shell prompt.
+os.write(fd, b"@")
+drain(1.0)
+fired = glyph in buf.decode("utf-8", "replace").rsplit("\n", 1)[-1]
+print("ONEFIRE" if fired else "CLEAN")
+PY
+	atone=$(cd /tmp && python3 "$D/atone.py" "$D/terat.zsh" 2>&1 | tail -1)
+	[ "$atone" = CLEAN ] ||
+		fail "a single @ fired ask mode, so @ {prompt} cannot be typed or pasted: $atone"
+	note="$note+at-one-holds"
 
 	# Typing @@ again while already asking must leave the mode, not post "@@" to
 	# the agent as a question. It reached the agent before, because the test

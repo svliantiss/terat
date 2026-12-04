@@ -241,34 +241,20 @@ zle -N _terat_key
 
 _terat_at() {
 	emulate -L zsh
-	# At the start of a line the @ is the gesture, not text. Entering here, on the
-	# first key press, is what keeps the line reading `🟅 Hello?` -- waiting for
-	# Return would leave `❯ @Hello?` on screen, which is the ugly version.
-	if (( ! TERAT_MODE )) && [[ -z $LBUFFER || $LBUFFER == *[[:space:]] ]]; then
-		unsetopt localoptions
-		TERAT_MODE=1
-		_terat_apply
-		BUFFER=''
-		LBUFFER=''
-		CURSOR=0
-		# A second @ right after this one is still the same gesture: typing @@
-		# should behave exactly as it always did, and show nothing extra.
-		_terat_fresh=1
-		zle reset-prompt
-		return
-	fi
-	if (( _terat_fresh )) && [[ -z $LBUFFER ]]; then
-		_terat_fresh=0
-		return
-	fi
-	_terat_fresh=0
+	# Two at signs are the way in. One @ is not a gesture at all: it is the
+	# first character of `@ {prompt}`, which asks one question and leaves the
+	# shell alone. Firing on the first @ made that impossible -- the line was
+	# cleared and the mode switched on before the prompt could be typed or
+	# pasted, so a paste of `@ why did the build fail?` lost its question.
+	#
+	# This is also the shape the README teaches and what other shells can do
+	# with a two-byte sequence, so it stays the contract.
 	LBUFFER+='@'
 	if [[ $LBUFFER == '@@' || $LBUFFER == *[[:space:]]'@@' ]]; then
 		BUFFER='@@'
 		_terat_accept
 	fi
 }
-typeset -g _terat_fresh=0
 zle -N _terat_at
 bindkey '@' _terat_at
 
@@ -366,38 +352,61 @@ _terat_accept() {
 		return
 	fi
 
-	# A leading @ is the gesture: one character, the way you would say it out
-	# loud. It used to take two, because a lone @ fell through to the shell as a
-	# command called "@" and zsh answered "command not found". @@ still works and
-	# is still what the README teaches; it just is not required any more.
+	# Outside the mode, a leading @ does one of three things, and which one is
+	# decided by the line the user actually typed:
+	#
+	#   @@            enter the mode, ask nothing
+	#   @@ {prompt}   enter the mode, then ask -- the mode persists afterwards
+	#   @ {prompt}    ask this one question and stay a shell
+	#
+	# The single-at form is the one that makes copy and paste work: a line of
+	# `@ why did the build fail?` can be pasted and Returned without the line
+	# being cleared out from under it. Firing the mode on the first @ made that
+	# impossible, and `@ ?` answered nothing because the question was gone
+	# before the @ was even finished.
+	#
+	# A line of at signs and nothing else is not a question and not an error:
+	# it clears. It used to fall through to the shell, which ran a command
+	# called "@" and printed "command not found".
 	#
 	# Files are attached with #name, which is what Tab completes after a # and
-	# what the CLI has always read. @name is not an attachment: it is a question
-	# about name, because the @ is the gesture and nothing else.
+	# what the CLI has always read.
 	local lead=$q
 	while [[ $lead == [[:space:]]* ]]; do
 		lead=${lead#?}
 	done
 	if (( ! TERAT_MODE )) && [[ $lead == '@'* ]]; then
-		unsetopt localoptions
-		TERAT_MODE=1
-		_terat_apply
-		BUFFER=
-		local body=$lead
+		local body=$lead ats=0
 		while [[ $body == '@'* ]]; do
 			body=${body#?}
+			(( ats++ ))
 		done
 		while [[ $body == [[:space:]]* ]]; do
 			body=${body#?}
 		done
-		# @, @@, and a line of nothing but at signs and spaces are a way in, not a
-		# question: strip every @ and space, and if nothing is left there is
-		# nothing to ask.
 		if [[ -z ${${body//@/}//[[:space:]]/} ]]; then
+			BUFFER=
+			# `@@` and nothing else is the way in. A lone `@` is a stray
+			# keystroke: clear it and leave the shell alone rather than
+			# switching the prompt out from under the user.
+			if (( ats >= 2 )); then
+				unsetopt localoptions
+				TERAT_MODE=1
+				_terat_apply
+			fi
 			zle reset-prompt
 			return
 		fi
-		_terat_words "$body"
+		if (( ats >= 2 )); then
+			unsetopt localoptions
+			TERAT_MODE=1
+			_terat_apply
+			BUFFER=
+			_terat_ask "$body"
+			return
+		fi
+		# One @: one question, and the shell stays a shell.
+		BUFFER=
 		_terat_ask "$body"
 		return
 	fi
@@ -578,10 +587,20 @@ _terat_run() {
 	# newline, which is already printed above.
 	TERAT_TTY=1 "$bin" -- "${_terat_out[@]}"
 
-	# Accepting an empty line is what makes zsh close the command and paint the
-	# next prompt at its normal size and place -- and it re-runs _terat_accept,
-	# which is where ask mode is switched back off for the empty buffer.
-	zle .accept-line
+	# In ask mode, accepting the empty line is what makes zsh close the command
+	# and paint the next prompt at its normal size and place -- and it re-runs
+	# _terat_accept, which is where the mode is switched back off for the empty
+	# buffer.
+	#
+	# A one-shot `@ {prompt}` is not in the mode, so it must not take that path:
+	# accept-line there re-entered _terat_accept with an empty buffer in a plain
+	# shell and left zle unable to run another command, so the shell looked dead
+	# after the first one-shot question. Reset the prompt instead.
+	if (( TERAT_MODE )); then
+		zle .accept-line
+	else
+		zle reset-prompt 2>/dev/null
+	fi
 	return 0
 }
 

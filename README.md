@@ -14,10 +14,11 @@ Linux, SSH, Docker, plain `sh`.
 **The agent client protocol compatible native terminal experience.**
 
 Your prompt stays exactly as it is — same starship, same path, same colours — and
-one character changes: `❯` becomes `✦`. Type `@`, and the prompt has already
-changed: the mode opens as you press it, with no Return to remember. Then type a
-question instead of a command, read the answer, type another. Your terminal is
-the thread.
+one character changes: `❯` becomes `✦`. Type `@@`, and the prompt has already
+changed: the mode opens on the second at sign, with no Return to remember. Then
+type a question instead of a command, read the answer, type another. Your
+terminal is the thread. For a single question without entering the mode at all,
+type `@ why did that fail?` and Return.
 
 This is real output, not a mock-up. One substitution: the prompt star below is
 `✦` (U+2726), because the character terat actually prints, `🟅` (U+1F7C5), only
@@ -48,14 +49,23 @@ terat 'why did that build fail?'      # one question, answer on stdout
 terat @screenshot.png 'what is this?' # one question with a file attached
 ```
 
-Then type `@` at any prompt, and you are in the mode — one character, on the
-key press. `@@` does the same thing and is still perfectly fine:
+Then type `@@` at any prompt, and you are in the mode. It fires on the second at
+sign, so nothing is needed after it:
 
 ```
-~/src/api ❯ @                        ← the prompt becomes the glyph
+~/src/api ❯ @@                       ← fires on the second @: mode is on
 ~/src/api ✦ why did that build fail? ← typed, then Return asks it
 Pi: Missing semicolon on line 42 of main.c.
 ~/src/api ✦ and how do I fix it?     ← next question, same mode
+```
+
+A single `@` with a question after it asks that one question and leaves you in
+your shell. It is the form to paste:
+
+```
+~/src/api ❯ @ why did that build fail?
+Pi: Missing semicolon on line 42 of main.c.
+~/src/api ❯                          ← still a shell: no mode entered
 ```
 
 ## Ask mode, in your shell's own editor
@@ -398,7 +408,7 @@ and why.
 Nothing to build.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/svliantiss/terat/main/install.sh | sh && exec zsh
+curl -fsSL https://terat.abslm.nl/install.sh | sh && exec zsh
 ```
 
 One line, nothing to remember afterwards. The `&& exec zsh` is the whole
@@ -483,7 +493,7 @@ safe: a line already removed is left alone rather than commented a second time.
 The installer still accepts the flag too, for when the files are already gone:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/svliantiss/terat/main/install.sh | sh -s -- --uninstall
+curl -fsSL https://terat.abslm.nl/install.sh | sh -s -- --uninstall
 ```
 
 That form matters: `... | sh --uninstall` passes the flag to `sh` itself, which
@@ -518,9 +528,9 @@ The prefix is the whole interface:
 
 | Type | What happens |
 | --- | --- |
-| `@` | fires on the key press: prompt becomes `✦`, nothing is asked |
-| `@@` | the same gesture, still supported: typing it twice costs nothing |
-| `@why is this slow` | fires into the mode as you type; Return asks it |
+| `@@` | fires on the second at sign: prompt becomes `✦`, nothing is asked |
+| `@@why is this slow` | enters the mode and asks it; the mode stays on |
+| `@why is this slow` | asks one question and stays a shell |
 | `#shot.png what is this?` | inside the mode: attaches the file and asks |
 | `#src` | attaches that folder's files |
 | `!ls` | runs the command, stays in the mode |
@@ -529,12 +539,17 @@ The prefix is the whole interface:
 
 Everything else is the shell you had: same prompt, same path, same scrollback.
 
-**`@` is the gesture, and it is one character because two was never necessary.**
-The second `@` existed for one reason: a lone `@` used to fall through to the
-shell, which ran it as a command called `@` and answered `command not found`. The
-mode never needed two; the shell needed the second one to stay out of the way.
-Ask mode now reads a leading `@` on Return, so `@ Hello` is a question and `@@`
-still works for anyone with the habit.
+**Two `@` enter the mode. One `@` asks a question.**
+
+The pair is the entering gesture because it fires the moment the second `@` is
+typed, before any text — which is what makes `@@` a keystroke rather than a
+Return. A single `@` is deliberately not that: it is the first character of
+`@ {prompt}`, the form you paste. Firing on the first `@` cleared the line before
+its question arrived, so a pasted `@ why did the build fail?` lost everything
+after the `@`, and `@ ?` asked nothing at all.
+
+A lone `@` on its own line is harmless: it clears the line and never reaches the
+shell as a command called `@`.
 
 Files are attached with `#`, never with `@`: `#shot.png what is this?` inside
 the mode, or `terat #shot.png 'what is this?'` from the command line. Tab after a
