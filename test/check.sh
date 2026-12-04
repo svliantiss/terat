@@ -1377,6 +1377,57 @@ PY
 	[ "$atone" = CLEAN ] ||
 		fail "a single @ fired ask mode, so @ {prompt} cannot be typed or pasted: $atone"
 	note="$note+at-one-holds"
+	# The answer must still be on screen after it is printed. `zle reset-prompt`
+	# repaints the edited line from the start, and under a real multi-line prompt
+	# (starship, which is what ask mode is built on) that repaint covers the
+	# answer: it flashed up and vanished, so the ask looked lost. This runs under
+	# TERAT_CMD so it costs nothing and needs no agent.
+	cat >"$D/atkeep.py" <<'PY'
+import os, pty, fcntl, termios, struct, time, select, sys, re
+pid, fd = pty.fork()
+if pid == 0:
+    os.environ.update({"TERM": "xterm-256color"})
+    os.execv("/bin/zsh", ["zsh", "-f", "-i"])
+fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 90, 0, 0))
+buf = b""
+def drain(t):
+    global buf
+    end = time.time() + t
+    while time.time() < end:
+        r, _, _ = select.select([fd], [], [], 0.05)
+        if r:
+            try:
+                x = os.read(fd, 65536)
+            except OSError:
+                return
+            if not x:
+                return
+            buf += x
+def screen():
+    # Count the answer as visible only where the terminal leaves it: raw bytes
+    # still contain it after the repaint has already wiped the screen.
+    rows = {}
+    for part in re.split(r"\r\n|\n|\r", buf.decode("utf-8", "replace")):
+        text = re.sub(r"\x1b\[[0-9;?]*[a-zA-Z]", "", part).strip()
+        if text:
+            rows[len(rows)] = text
+    return rows
+drain(1.0)
+# A two-line prompt, like starship's, is what exposes the repaint: the answer is
+# pushed above a prompt that is taller than one line, and reset-prompt repaints
+# from the start of the edited line, which covers it.
+os.write(fd, b"PS1='top-line$\\n<<P>> '; source " + sys.argv[1].encode() + b" 2>/dev/null\n")
+drain(1.2)
+os.write(fd, b"@ say ANSWERMARK_OK\r")
+drain(12.0)
+rows = screen()
+visible = any("ANSWERMARK_OK" in v and "say" not in v for v in rows.values())
+print("KEPT" if visible else "LOST")
+PY
+	atkeep=$(cd /tmp && TERAT_CMD='printf "ANSWERMARK_OK\n"' python3 "$D/atkeep.py" "$D/terat.zsh" 2>&1 | tail -1)
+	[ "$atkeep" = KEPT ] ||
+		fail "the answer was erased after it printed, so the ask looks lost: $atkeep"
+	note="$note+at-answer-kept"
 
 	# Typing @@ again while already asking must leave the mode, not post "@@" to
 	# the agent as a question. It reached the agent before, because the test

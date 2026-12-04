@@ -587,20 +587,22 @@ _terat_run() {
 	# newline, which is already printed above.
 	TERAT_TTY=1 "$bin" -- "${_terat_out[@]}"
 
-	# In ask mode, accepting the empty line is what makes zsh close the command
-	# and paint the next prompt at its normal size and place -- and it re-runs
-	# _terat_accept, which is where the mode is switched back off for the empty
-	# buffer.
+	# Accepting the empty line is what makes zsh close the command and paint the
+	# next prompt at its normal size and place. It is required on both paths.
 	#
-	# A one-shot `@ {prompt}` is not in the mode, so it must not take that path:
-	# accept-line there re-entered _terat_accept with an empty buffer in a plain
-	# shell and left zle unable to run another command, so the shell looked dead
-	# after the first one-shot question. Reset the prompt instead.
-	if (( TERAT_MODE )); then
-		zle .accept-line
-	else
-		zle reset-prompt 2>/dev/null
-	fi
+	# A one-shot `@ {prompt}` used to take `zle reset-prompt` here instead, and
+	# that erased the answer: reset-prompt repaints the edited line from the
+	# start, and with a real prompt -- starship's two-line prompt, which is what
+	# people actually run -- the repaint covers the lines the answer was printed
+	# on. The answer appeared and vanished within a second, which read as the ask
+	# being lost. With a bare one-line prompt the repaint happened to land below
+	# the answer, so it only showed up under the real prompt.
+	#
+	# accept-line is safe on the one-shot path too: it re-enters _terat_accept
+	# with an empty buffer, and a non-mode shell takes the `zle .accept-line`
+	# branch there and closes the line, which is what we want. In the mode it
+	# takes the mode-off branch and repaints.
+	zle .accept-line
 	return 0
 }
 
