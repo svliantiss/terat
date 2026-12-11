@@ -2198,6 +2198,22 @@ grep -q 'removed 2 saved conversation' /tmp/ud2.log ||
 	fail "terat uninstall deleted conversations without saying how many"
 note="$note+uninstall-state-cmd"
 
+# A shell that was already open when terat was uninstalled used to print
+# "_terat_cmd:5: no such file or directory: ~/.terat/thread.<pid>" on every
+# command it ran afterwards, because the hook appends to a file in ~/.terat and
+# nothing recreated the directory. Closing the terminal was the only cure, and
+# until then it looked like terat was still installed and broken.
+rm -rf /tmp/thr && mkdir -p /tmp/thr
+_thr=$(HOME=/tmp/thr zsh -f -c 'source "$0"; rm -rf "$HOME/.terat"; _terat_cmd "ls /tmp"; print rc=$?' \
+	"$D/terat.zsh" 2>&1)
+case $_thr in
+*'no such file'* | *'No such file'*)
+	fail "terat.zsh reported an error after its thread dir was deleted: $(printf '%s' "$_thr" | tr '\n' '|')" ;;
+esac
+[ -d /tmp/thr/.terat ] ||
+	fail "terat.zsh did not recreate the thread dir it appends to"
+note="$note+thread-dir"
+
 # The install command in the README ends in `&& exec zsh`, and it has to work:
 # the installer appends a source line to ~/.zshrc that the shell running it has
 # already read, so without the restart ask mode is dead until the user does it

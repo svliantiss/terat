@@ -34,7 +34,13 @@ _terat_cmd() {
 	[[ -n $TERAT_RAW && ! -e $TERAT_RAW ]] && _terat_raw
 	_terat_off=$(_terat_bytes)
 	[[ $1 == terat* || $1 == _terat* ]] && return
-	print -r -- "cmd: $1" >>"$TERAT_THREAD"
+	# The directory can vanish under a running shell: `terat uninstall` removes
+	# ~/.terat, and so does anything that clears it. Without this, every command
+	# after that printed "_terat_cmd:5: no such file or directory" until the
+	# terminal was closed, which reads as terat still being installed. The test
+	# is a builtin, so it costs nothing when the directory is there.
+	[[ -d ${TERAT_THREAD:h} ]] || command mkdir -p "${TERAT_THREAD:h}" 2>/dev/null
+	print -r -- "cmd: $1" >>"$TERAT_THREAD" 2>/dev/null
 	_terat_pending=1
 	_terat_last=$1
 	if _terat_tui "$1"; then
@@ -152,9 +158,10 @@ _terat_grab() {
 	out=$REPLY
 	[[ -n $out ]] || return 0
 	local cap=${TERAT_OUT:-40} n=$(builtin print -r -- "$out" | command wc -l | command tr -d ' ')
-	print -r -- "out:" >>"$TERAT_THREAD"
-	(( n > cap )) && print -r -- "  (last $cap of $n lines)" >>"$TERAT_THREAD"
-	builtin print -r -- "$out" | command tail -n "$cap" | command sed 's/^/  /' >>"$TERAT_THREAD"
+	[[ -d ${TERAT_THREAD:h} ]] || command mkdir -p "${TERAT_THREAD:h}" 2>/dev/null
+	print -r -- "out:" >>"$TERAT_THREAD" 2>/dev/null
+	(( n > cap )) && print -r -- "  (last $cap of $n lines)" >>"$TERAT_THREAD" 2>/dev/null
+	builtin print -r -- "$out" | command tail -n "$cap" | command sed 's/^/  /' >>"$TERAT_THREAD" 2>/dev/null
 }
 typeset -g _terat_pending=0 _terat_off='' _terat_last=''
 typeset -g _terat_out_fd=${_terat_out_fd:-0} _terat_err_fd=${_terat_err_fd:-0} _terat_tee_fd=${_terat_tee_fd:-0}
