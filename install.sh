@@ -84,31 +84,50 @@ rat() {
 	cat <<'ART'
    (\_/)
   ( •_•)   te(r)at — Terminal At / Terminal Rat
-  / > @    Type @ to add AI to your terminal
+  / > @    Type @@ to add AI to your terminal
 
 ART
 }
 
 die() { printf 'terat: %s\n' "$*" >&2; exit 1; }
 
-get() {
+get() { # <path relative to the release root>
 	if [ -n "${TERAT_SRC_DIR:-}" ]; then
-		cat "$TERAT_SRC_DIR/$2" 2>/dev/null || die "no $2 in $TERAT_SRC_DIR"
+		cat "$TERAT_SRC_DIR/$1" 2>/dev/null || die "no $1 in $TERAT_SRC_DIR"
 	elif command -v curl >/dev/null 2>&1; then
-		curl -fsSL "$1/$2" || die "could not download $2"
+		curl -fsSL "$base/$1" || die "could not download $1"
 	elif command -v wget >/dev/null 2>&1; then
-		wget -qO- "$1/$2" || die "could not download $2"
+		wget -qO- "$base/$1" || die "could not download $1"
 	else
 		die "needs curl or wget"
 	fi
 }
 
+# The same fetch, but a missing file is not fatal. Used for the bundled
+# extension, so installing from a release that predates it still installs terat
+# instead of dying on a 404.
+try_get() { # <path relative to the release root>
+	if [ -n "${TERAT_SRC_DIR:-}" ]; then
+		cat "$TERAT_SRC_DIR/$1" 2>/dev/null
+	elif command -v curl >/dev/null 2>&1; then
+		curl -fsSL "$base/$1" 2>/dev/null
+	elif command -v wget >/dev/null 2>&1; then
+		wget -qO- "$base/$1" 2>/dev/null
+	else
+		return 1
+	fi
+}
+
 drop_rc() {
 	[ -f "$zshrc" ] || return 0
-	if grep -qF "source $bindir/terat.zsh" "$zshrc"; then
-		grep -vF "source $bindir/terat.zsh" "$zshrc" >"$zshrc.terat.tmp" || :
+	# Both lines, and each one exactly: "source .../terat.zsh" is not a
+	# substring of "source .../terat-correct.zsh", so the two removals are
+	# independent and neither can leave the other behind.
+	for _drop in "source $bindir/terat.zsh" "source $bindir/terat-correct.zsh"; do
+		grep -qF "$_drop" "$zshrc" || continue
+		grep -vF "$_drop" "$zshrc" >"$zshrc.terat.tmp" || :
 		mv "$zshrc.terat.tmp" "$zshrc"
-	fi
+	done
 }
 
 ghostty_conf=${XDG_CONFIG_HOME:-$HOME/.config}/ghostty/config
@@ -218,7 +237,8 @@ for arg in "${1:-}" "${0:-}"; do
 		drop_rc
 		drop_keybind
 		rm -f "$bindir/terat" "$bindir/terat.zsh" "$bindir/terat.lua" \
-			"$bindir/terat-trace.awk" "$bindir/terat-trace.js"
+			"$bindir/terat-trace.awk" "$bindir/terat-trace.js" \
+			"$bindir/terat-correct.zsh"
 		drop_rex
 		# The conversations are the user's, not the program's: say how many were
 		# there rather than deleting them silently, and keep the directory itself
@@ -244,15 +264,34 @@ trap 'rm -rf "$tmp"' EXIT
 trap 'spin_stop; rm -rf "$tmp"; exit 130' INT TERM
 
 spin_start 'downloading terat'
-get "$base" terat >"$tmp/terat" || exit 1
+get terat >"$tmp/terat" || exit 1
 spin_start 'downloading terat.zsh'
-get "$base" terat.zsh >"$tmp/terat.zsh" || exit 1
+get terat.zsh >"$tmp/terat.zsh" || exit 1
 spin_start 'downloading terat.lua'
-get "$base" terat.lua >"$tmp/terat.lua" || exit 1
+get terat.lua >"$tmp/terat.lua" || exit 1
 spin_start 'downloading tracers'
-get "$base" terat-trace.awk >"$tmp/terat-trace.awk" 2>/dev/null || :
-get "$base" terat-trace.js >"$tmp/terat-trace.js" 2>/dev/null || :
+get terat-trace.awk >"$tmp/terat-trace.awk" 2>/dev/null || :
+get terat-trace.js >"$tmp/terat-trace.js" 2>/dev/null || :
 spin_stop
+
+# The correction hints extension ships by default: after a failed command it
+# leaves a one-Tab hint on the prompt line, which is the part of terat people
+# ask about before they have seen it work. TERAT_NO_CORRECT=1 leaves it out for
+# anyone who does not want another line in their .zshrc.
+want_correct=1
+[ -n "${TERAT_NO_CORRECT:-}" ] && want_correct=''
+if [ -n "$want_correct" ]; then
+	spin_start 'downloading correction hints'
+	try_get extras/terat-correct.zsh >"$tmp/terat-correct.zsh" 2>/dev/null || want_correct=''
+	if [ -n "$want_correct" ]; then
+		# A truncated or error page must not be installed and then sourced.
+		grep -q '_terat_correct_precmd' "$tmp/terat-correct.zsh" 2>/dev/null || want_correct=''
+	fi
+	spin_stop
+	# Say so rather than skipping in silence: this is on by default, so a
+	# release without it should not look like a normal install.
+	[ -n "$want_correct" ] || say "correction hints are not in this release; skipping them"
+fi
 
 spin_start 'checking the download'
 head -n 1 "$tmp/terat" | grep -q '^#!/bin/sh' ||
@@ -277,6 +316,10 @@ if [ -s "$tmp/terat-trace.js" ]; then
 	chmod 644 "$tmp/terat-trace.js"
 	mv "$tmp/terat-trace.js" "$bindir/terat-trace.js"
 fi
+if [ -n "$want_correct" ] && [ -s "$tmp/terat-correct.zsh" ]; then
+	chmod 644 "$tmp/terat-correct.zsh"
+	mv "$tmp/terat-correct.zsh" "$bindir/terat-correct.zsh"
+fi
 
 spin_stop
 "$bindir/terat" --version >/dev/null 2>&1 ||
@@ -290,6 +333,18 @@ if command -v zsh >/dev/null 2>&1; then
 		printf 'source %s\n' "$bindir/terat.zsh" >>"$zshrc"
 		at_added=1
 		say "ask mode added to $zshrc"
+	fi
+	# Loaded after terat.zsh, and therefore after any autosuggestions line that
+	# was already in the file. That order is required: the extension paints its
+	# hint over the same prompt region, so loading it first lets
+	# zsh-autosuggestions paint over it and the hint never appears.
+	if [ -s "$bindir/terat-correct.zsh" ]; then
+		if [ -f "$zshrc" ] && grep -qF "source $bindir/terat-correct.zsh" "$zshrc"; then
+			:
+		else
+			printf 'source %s\n' "$bindir/terat-correct.zsh" >>"$zshrc"
+			say "correction hints added to $zshrc"
+		fi
 	fi
 else
 	say "zsh is not installed: terat works, but ask mode needs it"
@@ -342,7 +397,7 @@ PATH=$_terat_path
 export PATH
 unset _p _terat_path
 if [ -n "$found" ]; then
-	say "agents:$found  (no key to set: each agent holds its own)"
+	say "agents:$found  (one key, six agents: terat set key)"
 	case " $found " in
 	*' pi '*) ;;
 	*) say "pi is the default and is not installed: use terat claude 'q', or pick one with terat set agent" ;;

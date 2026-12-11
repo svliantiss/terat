@@ -1,0 +1,427 @@
+# terat-correct.zsh -- an extension, not part of the terat base.
+#
+# After a command fails, offer a correction in the prompt as ghost text. Tab
+# accepts it. The mechanism is the same one zsh-autosuggestions uses
+# (POSTDISPLAY plus a Tab widget), and the design is the same one Warp's
+# command-corrections crate uses: a table of hand written rules, no model call,
+# no popup, no new conversation. The prompt stays in normal mode.
+#
+#   source ~/.local/bin/terat.zsh
+#   source /path/to/terat-correct.zsh
+#
+# Requires terat.zsh first: it reads the failed command and its exit status from
+# the thread terat already writes, and reuses _terat_strip.
+#
+# Debugging: set TERAT_CORRECT_LOG to a path and every decision is appended.
+
+# --- what failed ---------------------------------------------------------
+# terat already records both halves of what is needed, in $TERAT_THREAD:
+#
+#     cmd: mkdir foo/bar      written by preexec (terat.zsh:37)
+#     exit: 1                 written by _terat_rc, and ONLY when rc != 0
+#                             (terat.zsh:130)
+#     out:                    captured output
+#       mkdir: foo: No such file or directory
+#     cmd: mkdir -p foo/bar   the retry, so no exit line follows it
+#
+# Two things follow, and both cost real time to learn by measurement:
+#
+#   1. The last "cmd:" line is normally the command the user is about to type,
+#      because preexec runs before precmd. So it cannot be taken on its own.
+#   2. A successful command writes no exit line at all, so "the last nonzero
+#      exit" keeps returning a failure that has already been fixed, and the hint
+#      sticks on screen forever. Measured with `mkdir foo/bar`, Tab, Enter.
+#
+# The rule that satisfies both: take the most recent cmd line, and report it
+# only if an exit line follows it with a nonzero status.
+_terat_correct_failed() {
+	[[ -s ${TERAT_THREAD:-} ]] || return 1
+	tail -n 40 "$TERAT_THREAD" 2>/dev/null | awk '
+		/^cmd: /  { cmd = substr($0, 6); rc = ""; next }
+		/^exit: / { rc = substr($0, 7); next }
+		END {
+			if (cmd == "" || rc == "") exit 1
+			if (rc + 0 == 0) exit 1
+			print rc "\t" cmd
+		}
+	'
+}
+
+# The output a failed command printed, with escapes removed. Reimplemented
+# rather than calling _terat_grab, which also writes to the ask-mode thread.
+_terat_correct_output() {
+	local out
+	[[ -s $TERAT_RAW && -n $_terat_off ]] || return 1
+	local now=$(_terat_bytes 2>/dev/null)
+	[[ -n $now ]] && (( now > _terat_off )) || return 1
+	out=$(
+		tail -c +$((_terat_off + 1)) "$TERAT_RAW" 2>/dev/null |
+			grep -avxF -- "$_terat_last" 2>/dev/null
+	)
+	_terat_strip "$out"
+	print -r -- "$REPLY"
+}
+
+# --- matching a mistyped command -----------------------------------------
+# Warp uses difflib's ratio at a cutoff of 0.6. I tried that shape first, a
+# longest-common-subsequence ratio, and measured that it is wrong here:
+#
+#     gti vs git   = 66
+#     gti vs gtail = 75
+#
+# `gtail` is a real binary on this machine, one of the GNU coreutils aliases
+# alongside gtac, gtimeout and gtouch, so a ratio reliably prefers it over the
+# command the user obviously meant. Edit distance does not make that mistake,
+# because gti to git is a single transposition while gti to gtail inserts twice.
+# Measured: 1 against 2.
+_terat_editdist() {
+	emulate -L zsh
+	local a=$1 b=$2
+	local la=${#a} lb=${#b}
+	local i j cost best
+	# Keyed "i,j". Associative because zsh arrays are 1-based and this needs a
+	# real row 0 and column 0.
+	local -A d=()
+	for (( i = 0; i <= la; i++ )); do d[$i,0]=$i; done
+	for (( j = 0; j <= lb; j++ )); do d[0,$j]=$j; done
+	for (( i = 1; i <= la; i++ )); do
+		for (( j = 1; j <= lb; j++ )); do
+			if [[ $a[i] == $b[j] ]]; then
+				cost=0
+			else
+				cost=1
+			fi
+			best=$(( ${d[$((i-1)),$j]} + 1 ))
+			cost=$(( ${d[$i,$((j-1))]} + 1 ))
+			(( cost < best )) && best=$cost
+			if [[ $a[i] == $b[j] ]]; then
+				cost=${d[$((i-1)),$((j-1))]}
+			else
+				cost=$(( ${d[$((i-1)),$((j-1))]} + 1 ))
+			fi
+			(( cost < best )) && best=$cost
+			if (( i > 1 && j > 1 )) && [[ $a[i] == $b[j-1] && $a[i-1] == $b[j] ]]; then
+				cost=$(( ${d[$((i-2)),$((j-2))]} + 1 ))
+				(( cost < best )) && best=$cost
+			fi
+			d[$i,$j]=$best
+		done
+	done
+	print -r -- "${d[$la,$lb]}"
+}
+
+# True when two words are anagrams, which is the signature of a transposition
+# typo: sl against ls. Used only to break ties, never to match.
+_terat_is_anagram() {
+	local a=$1 b=$2
+	(( ${#a} == ${#b} )) || return 1
+	# split into characters, sort, rejoin with no separator
+	local sa sb
+	sa=$(print -r -- "$a" | fold -w1 | sort | tr -d '\n')
+	sb=$(print -r -- "$b" | fold -w1 | sort | tr -d '\n')
+	[[ $sa == $sb ]]
+}
+
+# Prints the cheapest candidate within _TERAT_TYPO_MAX edits, or nothing.
+_terat_correct_closest() {
+	setopt localoptions extendedglob
+	local want=$1 w dist best='' bestd=99
+	local -a words
+	words=(${(f)2})
+	local minlen=$(( ${#want} - _TERAT_TYPO_MAX ))
+	local maxlen=$(( ${#want} + _TERAT_TYPO_MAX ))
+	for w in "${words[@]}"; do
+		[[ -n $w && $w != "$want" ]] || continue
+		# A one letter candidate is never a useful repair of a typed command:
+		# `sl` was being "corrected" to `l`, which merely satisfied the edit
+		# budget. Measured, and it is the kind of suggestion that teaches the
+		# user to stop trusting the feature.
+		(( ${#w} >= 2 )) || continue
+		(( ${#w} >= minlen && ${#w} <= maxlen )) || continue
+		dist=$(_terat_editdist "$want" "$w")
+		if (( dist < bestd )); then
+			bestd=$dist
+			best=$w
+		elif (( dist == bestd )) && [[ -n $best ]]; then
+			# Tie break, in order, so the answer never depends on hash order.
+			# An anagram wins first: `sl` is one transposition from `ls` and
+			# also one substitution from `gl`, and alphabetical order picked
+			# `gl`, which is useless. Measured.
+			local w_an=0 b_an=0
+			_terat_is_anagram "$want" "$w" && w_an=1
+			_terat_is_anagram "$want" "$best" && b_an=1
+			if (( w_an > b_an )); then
+				best=$w
+			elif (( w_an == b_an )); then
+				if (( ${#w} < ${#best} )) || { (( ${#w} == ${#best} )) && [[ $w < $best ]]; }; then
+					best=$w
+				fi
+			fi
+		fi
+	done
+	(( bestd <= _TERAT_TYPO_MAX )) && print -r -- "$best"
+	return 0
+}
+
+# --- the rules -----------------------------------------------------------
+# Each rule reads four globals and prints a replacement command line, or
+# nothing:
+#   _tc_cmd   the failed command line, as typed
+#   _tc_head  its first word, with any directory stripped, so ./x becomes x
+#   _tc_rc    its exit status
+#   _tc_out   its output, lowercased
+# Rules are tried in order and the first non-empty answer wins. Command-specific
+# rules come before generic ones, which is also Warp's ordering.
+
+_terat_rule_no_such_dir_mkdir() {
+	[[ $_tc_head == mkdir ]] || return 1
+	[[ $_tc_cmd == *' -p'* || $_tc_cmd == -p* ]] && return 1
+	print -r -- "${_tc_cmd/mkdir/mkdir -p}"
+}
+
+_terat_rule_no_such_dir_cd() {
+	[[ $_tc_head == cd ]] || return 1
+	print -r -- "mkdir -p ${_tc_cmd#cd } && $_tc_cmd"
+}
+
+_terat_rule_grep_needs_r() {
+	[[ $_tc_head == grep ]] || return 1
+	[[ $_tc_cmd == *' -r'* || $_tc_cmd == *' -R'* || $_tc_cmd == *--recursive* ]] && return 1
+	[[ $_tc_out == *"is a directory"* ]] || return 1
+	print -r -- "${_tc_cmd/grep/grep -r}"
+}
+
+_terat_rule_cat_is_dir() {
+	[[ $_tc_head == cat ]] || return 1
+	[[ $_tc_out == *"is a directory"* ]] || return 1
+	print -r -- "ls ${_tc_cmd#cat }"
+}
+
+_terat_rule_chmod_x() {
+	[[ $_tc_cmd == "chmod "* ]] && return 1
+	[[ $_tc_out == *"permission denied"* ]] || return 1
+	print -r -- "chmod +x ${_tc_cmd%% *}"
+}
+
+_terat_rule_git_push_upstream() {
+	[[ $_tc_cmd == "git push" ]] || return 1
+	[[ $_tc_out == *"no upstream branch"* ]] || return 1
+	local br
+	br=$(command git rev-parse --abbrev-ref HEAD 2>/dev/null) || return 1
+	[[ -n $br && $br != HEAD ]] || return 1
+	print -r -- "git push --set-upstream origin $br"
+}
+
+_terat_rule_git_status_typo() {
+	(( _tc_rc == 1 )) || return 1
+	[[ $_tc_head == git ]] || return 1
+	case $_tc_cmd in
+		"git stat"|"git stauts"|"git stats"|"git sta") ;;
+		*) return 1 ;;
+	esac
+	print -r -- "git status"
+}
+
+_terat_rule_command_not_found() {
+	# Keyed on the exit code alone. Measured: `gti status` puts nothing useful
+	# into $TERAT_RAW, because zsh sends "command not found" to stderr, so the
+	# typed name is what identifies the typo.
+	(( _tc_rc == 127 )) || return 1
+	local known want
+	known=$(print -l -- ${(k)commands} ${(k)aliases} ${(k)functions} ${(k)builtins} 2>/dev/null | sort -u)
+	want=$(_terat_correct_closest "$_tc_head" "$known")
+	[[ -n $want ]] || return 1
+	print -r -- "${_tc_cmd/#${_tc_head}/$want}"
+}
+
+_terat_rules=(
+	_terat_rule_no_such_dir_mkdir
+	_terat_rule_no_such_dir_cd
+	_terat_rule_grep_needs_r
+	_terat_rule_cat_is_dir
+	_terat_rule_chmod_x
+	_terat_rule_git_push_upstream
+	_terat_rule_git_status_typo
+	_terat_rule_command_not_found
+)
+
+# --- showing and accepting it --------------------------------------------
+# POSTDISPLAY set from precmd is thrown away by the prompt repaint that follows,
+# and `zle reset-prompt` inside precmd does not save it either. Both were
+# measured. A zle-line-init widget sets it from inside ZLE, before the first
+# paint, and that survives. So precmd decides, zle-line-init shows.
+_terat_correct_dbg() {
+	[[ -n ${TERAT_CORRECT_LOG:-} ]] || return 0
+	print -r -- "$*" >>"$TERAT_CORRECT_LOG"
+}
+
+_terat_correct_clear() {
+	POSTDISPLAY=
+	_terat_fix=''
+}
+
+# How the ghost looks. Same mechanism zsh-autosuggestions uses: POSTDISPLAY is
+# drawn in the normal foreground unless a region_highlight range covers it, so
+# without this the hint looks exactly like text already in the buffer.
+#
+# The default follows the user's own autosuggestions colour when it is set, so
+# the two ghosts are indistinguishable instead of two different greys. On this
+# machine ~/.zshrc:225 sets fg=#6c7086, so that is what gets used here too.
+typeset -g _TERAT_CORRECT_HINT_STYLE=${_TERAT_CORRECT_HINT_STYLE:-${ZSH_AUTOSUGGEST_HIGHLIGHT_STYLE:-fg=8}}
+
+# region_highlight entries this file owns, so it never removes someone else's.
+typeset -ga _terat_correct_region
+
+_terat_correct_unpaint() {
+	local r
+	for r in "${_terat_correct_region[@]}"; do
+		region_highlight=("${(@)region_highlight:#$r}")
+	done
+	_terat_correct_region=()
+}
+
+# Paints "$1" after the cursor as dimmed ghost text and marks it as ours.
+_terat_correct_paint() {
+	_terat_correct_unpaint
+	POSTDISPLAY=$1
+	[[ -n $1 ]] || return 0
+	local span="$#BUFFER $(($#BUFFER + $#POSTDISPLAY)) $_TERAT_CORRECT_HINT_STYLE"
+	region_highlight+=("$span")
+	_terat_correct_region+=("$span")
+}
+
+_terat_correct_line_init() {
+	if (( $+functions[_terat_correct_orig_line_init] )); then
+		_terat_correct_orig_line_init
+	fi
+	if [[ -n $_terat_fix ]]; then
+		_terat_correct_paint "  [tab] $_terat_fix"
+	else
+		_terat_correct_unpaint
+		POSTDISPLAY=
+	fi
+	zle -R
+}
+
+_terat_correct_tab() {
+	if [[ -n $_terat_fix ]]; then
+		BUFFER=$_terat_fix
+		CURSOR=${#BUFFER}
+		_terat_fix=''
+		_terat_correct_unpaint
+		POSTDISPLAY=
+		zle -R
+		return 0
+	fi
+	zle expand-or-complete
+}
+
+_terat_correct_pre_redraw() {
+	# Any edit invalidates the suggestion, so it never sits in front of text it
+	# no longer matches. Same rule zsh-autosuggestions applies.
+	[[ -n $_terat_fix ]] || return 0
+	_terat_fix=''
+	_terat_correct_unpaint
+	POSTDISPLAY=
+	zle -R
+}
+
+_terat_correct_install() {
+	# zsh-autosuggestions also uses POSTDISPLAY and Tab. It is loaded from
+	# ~/.zshrc:216 on this machine, so coexistence is not hypothetical and was
+	# measured: the hint still appears and Tab still accepts it, because this
+	# file is sourced after it and rebinds '^I' afterwards. Both can be loaded.
+	# The one visible effect is that a correction replaces a history suggestion
+	# on the empty line, which is the intent: a fresh failure is more useful
+	# than a repeated command. Nothing is refused here; the check only warns if
+	# the load order is reversed, which would leave Tab bound to autosuggest.
+	if (( $+functions[_zsh_autosuggest_start] )); then
+		typeset -g _terat_correct_saw_autosuggest=1
+	fi
+
+	zle -N _terat_correct_tab
+	bindkey '^I' _terat_correct_tab
+
+	# Chain to an existing line-init rather than replacing it, so another plugin
+	# using the same widget keeps working.
+	if (( $+functions[zle-line-init] )); then
+		functions[_terat_correct_orig_line_init]="$functions[zle-line-init]"
+	fi
+	zle -N _terat_correct_line_init
+	zle -N zle-line-init _terat_correct_line_init
+
+	zle -N _terat_correct_pre_redraw
+	zle -N zle-line-pre-redraw _terat_correct_pre_redraw
+}
+
+# --- the hook ------------------------------------------------------------
+# Decides only. Painting is zle-line-init's job, for the reason above.
+_terat_correct_precmd() {
+	_terat_fix=''
+	(( TERAT_MODE )) && { _terat_correct_dbg "skip: ask mode"; return 0; }
+	(( _terat_busy )) && { _terat_correct_dbg "skip: busy"; return 0; }
+
+	local line rc cmd
+	line=$(_terat_correct_failed) || { _terat_correct_dbg "skip: no failure"; return 0; }
+	rc=${line%%$'\t'*}
+	cmd=${line#*$'\t'}
+	[[ -n $cmd ]] || return 0
+
+	# 130 is Ctrl-C and 141 is SIGPIPE, which is what a closed pager gives you.
+	# Warp counts both as success (refs.local/warp/crates/warp_core/src/
+	# command.rs SUCCESSFUL_EXIT_CODES), so neither raises a hint here.
+	(( rc == 130 || rc == 141 )) && { _terat_correct_dbg "skip: rc=$rc counts as success"; return 0; }
+
+	local -a parts
+	parts=(${(z)cmd})
+	_tc_cmd=$cmd
+	_tc_head=${parts[1]:t}
+	_tc_rc=$rc
+	local raw
+	raw=$(_terat_correct_output 2>/dev/null)
+	_tc_out=${(L)raw}
+
+	_terat_correct_dbg "failed rc=$rc cmd=[$cmd] head=[$_tc_head]"
+
+	local fix rule
+	for rule in "${_terat_rules[@]}"; do
+		fix=$($rule 2>/dev/null)
+		if [[ -n $fix ]]; then
+			_terat_correct_dbg "  $rule -> [$fix]"
+			break
+		fi
+		fix=''
+	done
+
+	if [[ -n $fix && $fix != "$cmd" ]]; then
+		_terat_fix=$fix
+		_terat_correct_dbg "fix=[$fix]"
+	else
+		_terat_correct_dbg "no rule matched"
+	fi
+	return 0
+}
+
+# Removes the extension from the running shell. Clearing _terat_fix or unsetting
+# TERAT_CORRECT_LOG is not enough: precmd rebuilds the flag on the very next
+# prompt. The hook, the flag and the Tab binding have to go together. Measured.
+_terat_correct_uninstall() {
+	precmd_functions=(${precmd_functions:#_terat_correct_precmd})
+	_terat_fix=''
+	_terat_correct_unpaint
+	POSTDISPLAY=
+	bindkey '^I' expand-or-complete
+	zle -D _terat_correct_tab 2>/dev/null
+	zle -D _terat_correct_line_init 2>/dev/null
+	zle -D _terat_correct_pre_redraw 2>/dev/null
+	print -r -- "terat-correct: removed from this shell"
+}
+
+# How many edits away a typed command may be from a real one. Two catches a
+# transposition (gti), a single typo (lsit), and one extra or missing letter.
+typeset -g _TERAT_TYPO_MAX=2
+
+typeset -g _terat_fix=''
+typeset -g _tc_cmd='' _tc_head='' _tc_rc=0 _tc_out=''
+precmd_functions+=(_terat_correct_precmd)
+[[ -o interactive ]] && _terat_correct_install

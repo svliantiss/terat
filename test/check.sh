@@ -281,6 +281,21 @@ case $out in
 *) fail "a slow harness was cut off: [$out]" ;;
 esac
 
+# The loop is also the supervisor. A harness that prints agent_end and then
+# hangs must still be stopped; "[ -t 1 ] && spin" would wait for it in full.
+cat > $D/lingh <<'SH'
+#!/bin/sh
+cat >/dev/null
+printf '{"type":"agent_end"}\n'
+sleep 5
+SH
+chmod +x $D/lingh
+t0=$(date +%s%N)
+(cd /tmp && TERAT_CMD=lingh terat 'q' </dev/null >/dev/null 2>&1)
+t1=$(date +%s%N)
+ling_ms=$(( (t1 - t0) / 1000000 ))
+[ "$ling_ms" -lt 3000 ] || fail "a harness that hangs after agent_end took ${ling_ms}ms; the spin loop is not supervising"
+
 err=$(cd /tmp && PATH=/usr/bin:/bin TERAT_CMD= ~/Projects/terat/terat q </dev/null 2>&1)
 case $err in
 *"pi is not installed"*) ;;
@@ -505,6 +520,35 @@ text	bare/model'
 	terat models sees >/tmp/mfilt.txt 2>&1
 	[ "$(cat /tmp/mfilt.txt)" = "vision	sees/model" ] ||
 		fail "terat models filter is wrong: [$(cat /tmp/mfilt.txt)]"
+	# --list is the endpoint's own JSON, whole. It must not be the formatted
+	# list wrapped differently, or "what fields does the endpoint actually
+	# return" cannot be answered from it.
+	terat models --list >/tmp/mraw.txt 2>&1
+	[ "$(head -c 1 /tmp/mraw.txt)" = '{' ] ||
+		fail "terat models --list did not return the raw JSON: [$(head -c 120 /tmp/mraw.txt)]"
+	grep -q '"object":"list"' /tmp/mraw.txt ||
+		fail "terat models --list dropped part of the endpoint JSON"
+	grep -q 'sees/model' /tmp/mraw.txt ||
+		fail "terat models --list lost the model ids"
+	if grep -q 'vision	' /tmp/mraw.txt; then
+		fail "terat models --list printed the formatted list instead of the JSON"
+	fi
+	# The key has to reach the endpoint. An open test server cannot show that,
+	# so record what the client was about to send. Before this, /models was
+	# requested with no header at all and any authenticating router answered 401.
+	mkdir -p "$D/netlog"
+	cat >"$D/netlog/curl" <<CSH
+#!/bin/sh
+printf '%s\n' "\$*" >>"$D/netlog/args.txt"
+exec /usr/bin/curl "\$@"
+CSH
+	chmod +x "$D/netlog/curl"
+	: >"$D/netlog/args.txt"
+	terat set key sk-probe-key >/dev/null 2>&1
+	PATH="$D/netlog:$PATH" terat models --list >/dev/null 2>&1
+	grep -q 'Authorization: Bearer sk-probe-key' "$D/netlog/args.txt" ||
+		fail "terat models did not send the configured key: [$(cat "$D/netlog/args.txt" 2>/dev/null)]"
+	note="$note+models-list"
 	kill $srvpid 2>/dev/null
 	wait $srvpid 2>/dev/null
 	XDG_CONFIG_HOME=$(mktemp -d)
@@ -1148,6 +1192,45 @@ case $acp_out in
 esac
 note="$note+acp-session-context"
 
+# session/new must refuse a cwd it cannot use. Before this check, a numeric
+# cwd, a relative path, and a directory that did not exist all returned a
+# sessionId, and the turn then ran in terat's own directory because
+# `cd "$acp_where" 2>/dev/null || cd .` swallows the failure.
+mkdir -p /tmp/terat-cwdok.$$
+for probe in \
+	'12345:cwd must be a string' \
+	'true:session/new needs a cwd' \
+	'"12345":cwd must be an absolute path' \
+	'"relative/path":cwd must be an absolute path' \
+	'"/nonexistent-xyz.$$":cwd must name an existing directory'
+do
+	raw=${probe%:*}
+	want=${probe#*:}
+	acp_out=$(printf '%s\n%s\n' \
+		'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}' \
+		"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{\"cwd\":$raw}}" |
+		TERAT_CMD=/usr/bin/true XDG_CONFIG_HOME="$D/home" sh "$D/terat" acp 2>/dev/null)
+	case $acp_out in
+	*'"sessionId"'*) fail "session/new accepted cwd=$raw" ;;
+	*"$want"*) ;;
+	*) fail "cwd=$raw was refused with the wrong message: $(printf '%s' "$acp_out" | sed -n 's/.*"message":"\([^"]*\)".*/\1/p' | tail -1)" ;;
+	esac
+done
+# And a real directory must still work, or the check above would pass by
+# refusing everything. The path is interpolated, which is why this line is in
+# double quotes: inside single quotes `$$` is literal and the directory named
+# above would not be the one requested.
+acp_out=$(printf '%s\n%s\n' \
+	'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}' \
+	"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{\"cwd\":\"/tmp/terat-cwdok.$$\"}}" |
+	TERAT_CMD=/usr/bin/true XDG_CONFIG_HOME="$D/home" sh "$D/terat" acp 2>/dev/null)
+case $acp_out in
+*'"sessionId"'*) ;;
+*) fail "session/new refused a real directory: $(printf '%s' "$acp_out" | tail -1)" ;;
+esac
+rm -rf /tmp/terat-cwdok.$$
+note="$note+acp-cwd-check"
+
 nodir=/tmp/terat-nohome-ro.$$
 mkdir -p "$nodir" && chmod 555 "$nodir"
 out=$(cd "$nodir" && env -u HOME TERAT_CMD='printf "ANSWERED\n"' \
@@ -1253,6 +1336,30 @@ for buf in '@' '@@' '   @   '; do
 done
 rm -f "$PWD/present.txt"
 ZSH
+	# An alias in the user's rc is expanded into terat.zsh's function bodies at
+	# definition time, the same hazard fx's capture script avoids with a
+	# backslash and `builtin`. With `alias tail='tail -r'` the last lines of an
+	# answer came out reversed (measured: a6,a5,a4 instead of a4,a5,a6).
+	#
+	# Driving the real _terat_grab needs a working TERAT_RAW and a thread file,
+	# and it appends through the user's own rc hooks, which made a behavioural
+	# test depend on the machine's shell setup. So this asserts the guard is
+	# present on the calls that read and slice the raw output, which is the
+	# thing that regressed and is stable to check.
+	cat > "$D/aliasprobe.zsh" <<'ZSH'
+alias tail='tail -r'
+alias sed='sed -u'
+alias wc='wc -l'
+source $1
+n=$(functions _terat_grab _terat_strip _terat_capture 2>/dev/null | command grep -c 'command tail\|command sed\|command wc\|command tr\|command grep')
+builtin print -r -- "GUARDED=[$n]"
+ZSH
+	aliasout=$(zsh "$D/aliasprobe.zsh" "$D/terat.zsh" 2>&1)
+	guardn=$(printf '%s' "$aliasout" | sed -n 's/.*GUARDED=\[\([0-9]*\)\].*/\1/p')
+	# 4 guarded calls across those three functions (measured). A drop to 0 means
+	# every one of them went back to a bare name an alias can rewrite.
+	[ "${guardn:-0}" -ge 4 ] 2>/dev/null ||
+		fail "terat.zsh's output helpers are not alias-proof: ${aliasout:-no output}"
 	atout=$(TERAT_CMD='printf x' zsh "$D/atdrive.zsh" "$D/terat.zsh" 2>&1)
 	# @@ is the way in. It must switch the mode on and ask nothing itself.
 	case $atout in
@@ -1685,6 +1792,22 @@ case $ver in
 "terat "[0-9]*) ;;
 *) fail "--version gave [$ver]" ;;
 esac
+# --version must not pay for the thread directory or a `date` call. Both used
+# to run before the flag was read. An uncreatable TERAT_THREAD proves the mkdir
+# is gone; the timing proves the `date` is gone.
+vdir=/tmp/terat_vprobe.$$
+rm -rf "$vdir"
+TERAT_THREAD=$vdir/.terat/thread.1 sh "$D/terat" --version >/dev/null 2>&1
+[ -e "$vdir" ] && fail "--version created the thread directory"
+t0=$(date +%s%N)
+sh "$D/terat" --version >/dev/null 2>&1
+t1=$(date +%s%N)
+v_ms=$(( (t1 - t0) / 1000000 ))
+# Measured over 10 runs each: 7-9ms with the fast path, 18-21ms with the
+# `date` and `mkdir` back in front of it. No overlap, so 15ms separates them
+# with room for a slow machine. A deliberately loose bound would pass both and
+# test nothing.
+[ "$v_ms" -lt 15 ] || fail "--version took ${v_ms}ms; it is doing startup work it does not need"
 acpv=$(printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}}' |
 	TERAT_CMD=/bin/cat sh "$D/terat" acp 2>&1 |
 	awk 'match($0, /"version":"[^"]*"/) { print substr($0, RSTART + 11, RLENGTH - 12); exit }')
@@ -1858,8 +1981,74 @@ rm -rf /tmp/ihm_nogh && mkdir -p /tmp/ihm_nogh
 HOME=/tmp/ihm_nogh TERAT_SRC_DIR="$D" sh "$D/install.sh" >/dev/null 2>&1
 [ -e /tmp/ihm_nogh/.config/ghostty/config ] &&
 	fail "install.sh invented a Ghostty config where none existed"
-grep -q 'no key to set' /tmp/ihm.log ||
-	fail "install.sh did not say that no key is needed"
+grep -q 'one key, six agents' /tmp/ihm.log ||
+	fail "install.sh did not say that one key covers every agent"
+# The correction hints extension ships by default. It has to be installed, and
+# sourced AFTER terat.zsh, because it paints over the same prompt region that
+# zsh-autosuggestions paints, so loading it first means the hint never shows.
+# The staging copy is built from `git ls-files`, so it only contains tracked
+# files. extras/terat-correct.zsh is not tracked yet, so it has to be staged
+# here or this would test the repository's git state instead of install.sh.
+# NOTE: until extras/ is committed, a GitHub-based install will not ship it.
+mkdir -p "$D/extras"
+[ -f "$D/extras/terat-correct.zsh" ] ||
+	cp "$src/extras/terat-correct.zsh" "$D/extras/terat-correct.zsh" 2>/dev/null ||
+	fail "cannot find extras/terat-correct.zsh to stage"
+HOME=/tmp/ihm TERAT_SRC_DIR="$D" sh "$D/install.sh" >/dev/null 2>&1
+[ -f /tmp/ihm/.local/bin/terat-correct.zsh ] ||
+	fail "install.sh did not install the correction hints extension"
+grep -qxF "source /tmp/ihm/.local/bin/terat-correct.zsh" /tmp/ihm/.zshrc ||
+	fail "install.sh installed terat-correct.zsh but never sourced it"
+[ "$(grep -cF 'source /tmp/ihm/.local/bin/terat-correct.zsh' /tmp/ihm/.zshrc)" -eq 1 ] ||
+	fail "install.sh duplicated the terat-correct .zshrc line on a second run"
+# Order has to be checked on a first install, from an empty .zshrc: on a repeat
+# install the terat.zsh line is already there, so appending the extension would
+# look correctly ordered no matter where the installer put it.
+rm -rf /tmp/ihm_ord && mkdir -p /tmp/ihm_ord
+printf '# mine\n' >/tmp/ihm_ord/.zshrc
+HOME=/tmp/ihm_ord TERAT_SRC_DIR="$D" sh "$D/install.sh" >/dev/null 2>&1
+_as=$(grep -nF "source /tmp/ihm_ord/.local/bin/terat.zsh" /tmp/ihm_ord/.zshrc | cut -d: -f1)
+_ac=$(grep -nF "source /tmp/ihm_ord/.local/bin/terat-correct.zsh" /tmp/ihm_ord/.zshrc | cut -d: -f1)
+[ -n "$_as" ] && [ -n "$_ac" ] ||
+	fail "a first install did not add both source lines: $(tr '\n' '|' </tmp/ihm_ord/.zshrc)"
+[ "$_ac" -gt "$_as" ] ||
+	fail "terat-correct.zsh is sourced before terat.zsh, so it cannot hook the prompt"
+# It only pays for itself if zsh can load it without error.
+zsh -n /tmp/ihm/.local/bin/terat-correct.zsh ||
+	fail "the installed terat-correct.zsh does not parse"
+# Opting out has to work, or "by default" is not a choice.
+rm -rf /tmp/ihm_noc && mkdir -p /tmp/ihm_noc
+HOME=/tmp/ihm_noc TERAT_NO_CORRECT=1 TERAT_SRC_DIR="$D" sh "$D/install.sh" >/dev/null 2>&1
+[ -e /tmp/ihm_noc/.local/bin/terat-correct.zsh ] &&
+	fail "TERAT_NO_CORRECT=1 still installed the extension"
+grep -qF 'terat-correct' /tmp/ihm_noc/.zshrc 2>/dev/null &&
+	fail "TERAT_NO_CORRECT=1 still sourced the extension"
+[ -x /tmp/ihm_noc/.local/bin/terat ] ||
+	fail "TERAT_NO_CORRECT=1 broke the rest of the install"
+# A release that predates extras/ must still install terat. try_get exists for
+# exactly this: a 404 on the extension cannot be fatal.
+rm -rf /tmp/ihm_old && mkdir -p /tmp/ihm_old/src
+for _f in terat terat.zsh terat.lua terat-trace.awk terat-trace.js install.sh; do
+	cp "$D/$_f" /tmp/ihm_old/src/ 2>/dev/null
+done
+HOME=/tmp/ihm_old TERAT_SRC_DIR=/tmp/ihm_old/src sh /tmp/ihm_old/src/install.sh >/tmp/ihm_old.log 2>&1 ||
+	fail "install.sh died when the release had no extras/: $(tail -2 /tmp/ihm_old.log | tr '\n' '|')"
+[ -x /tmp/ihm_old/.local/bin/terat ] ||
+	fail "a release without extras/ installed no terat"
+[ -e /tmp/ihm_old/.local/bin/terat-correct.zsh ] &&
+	fail "install.sh invented an extension that was not in the release"
+# Uninstall has to take both lines and the file, or the extension is orphaned.
+rm -rf /tmp/ihu && mkdir -p /tmp/ihu
+printf '# mine\nsource /opt/homebrew/share/zsh-autosuggestions/zsh-autosuggestions.zsh\n' >/tmp/ihu/.zshrc
+HOME=/tmp/ihu TERAT_SRC_DIR="$D" sh "$D/install.sh" >/dev/null 2>&1
+HOME=/tmp/ihu sh /tmp/ihu/.local/bin/terat uninstall >/dev/null 2>&1
+[ -e /tmp/ihu/.local/bin/terat-correct.zsh ] &&
+	fail "uninstall left terat-correct.zsh behind"
+grep -qF 'terat-correct' /tmp/ihu/.zshrc && fail "uninstall left the terat-correct source line behind"
+grep -qF 'terat.zsh' /tmp/ihu/.zshrc && fail "uninstall left the terat.zsh source line behind"
+grep -qF 'zsh-autosuggestions' /tmp/ihu/.zshrc ||
+	fail "uninstall removed the user's own autosuggestions line"
+note="$note+install-correct"
 grep -q 'agents:' /tmp/ihm.log ||
 	fail "install.sh did not check for an installed agent"
 mkdir -p /tmp/ihm_noagent
@@ -1868,10 +2057,10 @@ PATH=/usr/bin:/bin HOME=/tmp/ihm_noagent TERAT_BIN=/tmp/ihm_noagent/bin \
 	fail "install.sh failed with no agents present"
 grep -q 'no agent found' /tmp/ihm_noagent.log ||
 	fail "install.sh claimed an agent on a machine with none"
-# `no key to set` belongs to the branch that found one. Printing it while also
-# saying none was found is the contradiction this guards.
-grep -q 'each agent holds its own' /tmp/ihm_noagent.log &&
-	fail "install.sh said the agent holds its own key while also saying no agent was found"
+# `one key, six agents` belongs to the branch that found an agent. Printing it
+# while also saying none was found is the contradiction this guards.
+grep -q 'one key, six agents' /tmp/ihm_noagent.log &&
+	fail "install.sh advertised one key for six agents while also saying no agent was found"
 grep -qF 'export PATH="$HOME/bin:$PATH"' /tmp/ihm_noagent.log ||
 	fail "install.sh did not name the real install dir in its PATH hint; log was [$(grep 'not on PATH' /tmp/ihm_noagent.log | tr '\n' '|')]"
 grep -qF 'export PATH="$HOME/.local/bin:$PATH"' /tmp/ihm_noagent.log &&
@@ -1986,6 +2175,28 @@ HOME=/tmp/ud TERAT_SRC_DIR="$D" sh "$D/install.sh" --uninstall >/dev/null 2>&1
 [ -d /tmp/ud/.terat ] &&
 	fail "uninstall left saved conversations in ~/.terat"
 note="$note+uninstall-state"
+
+# The same has to hold for `terat uninstall`, which is a second implementation of
+# the same job. It did not: install.sh --uninstall removed the settings and the
+# conversations, the command inside terat did not, so the user's key survived a
+# `terat uninstall` that had just told them terat was gone.
+rm -rf /tmp/ud2
+mkdir -p /tmp/ud2/.config/terat /tmp/ud2/.terat
+printf '' >/tmp/ud2/.zshrc
+printf 'agent=pi\nurl=https://example.invalid/v1\nkey=sk-probe-not-a-real-key\n' \
+	>/tmp/ud2/.config/terat/settings
+printf 'user: hello\n' >/tmp/ud2/.terat/thread.1
+printf 'user: again\n' >/tmp/ud2/.terat/thread.2
+HOME=/tmp/ud2 TERAT_SRC_DIR="$D" sh "$D/install.sh" >/dev/null 2>&1
+HOME=/tmp/ud2 sh /tmp/ud2/.local/bin/terat uninstall >/tmp/ud2.log 2>&1 ||
+	fail "terat uninstall failed: $(tail -2 /tmp/ud2.log | tr '\n' '|')"
+[ -e /tmp/ud2/.config/terat/settings ] &&
+	fail "terat uninstall left the settings file, which holds the user's key"
+[ -d /tmp/ud2/.terat ] &&
+	fail "terat uninstall left saved conversations in ~/.terat"
+grep -q 'removed 2 saved conversation' /tmp/ud2.log ||
+	fail "terat uninstall deleted conversations without saying how many"
+note="$note+uninstall-state-cmd"
 
 # The install command in the README ends in `&& exec zsh`, and it has to work:
 # the installer appends a source line to ~/.zshrc that the shell running it has
@@ -2189,6 +2400,32 @@ PYX
 	[ "$nw" -ge 10 ] ||
 		fail "the narrow-pane check measured nothing ($nw), so it proves nothing"
 	note="$note+spin-fits"
+
+	# A finished harness must not be charged a whole animation frame before
+	# anything looks at it. The loop used to sleep first and check second, so
+	# every answer paid one frame, ~100ms here. Median of five, after a warmup,
+	# because a cold first run costs several hundred ms in page cache alone.
+	# Measured bands over six independent trials: pre-fix 160-173ms, fixed
+	# 97-120ms, floor with no spinner at all 75ms. 140ms sits between them.
+	cat >"$D/quick.sh" <<'QSH'
+#!/bin/sh
+cat >/dev/null
+printf 'QUICK\n'
+QSH
+	chmod +x "$D/quick.sh"
+	(cd /tmp && TERAT_CMD=quick.sh terat q </dev/null >/dev/null 2>&1)
+	qt=""
+	for _q in 1 2 3 4 5; do
+		_t0=$(date +%s%N)
+		(cd /tmp && TERAT_CMD=quick.sh terat q </dev/null >/dev/null 2>&1)
+		_t1=$(date +%s%N)
+		qt="$qt $(( (_t1 - _t0) / 1000000 ))"
+	done
+	# shellcheck disable=SC2086
+	qmed=$(printf '%s\n' $qt | sort -n | sed -n '3p')
+	[ "${qmed:-99999}" -lt 140 ] ||
+		fail "an instant answer took ${qmed}ms; the spinner is sleeping before it checks"
+	note="$note+spin-latency"
 
 rm -rf /tmp/ihm && mkdir -p /tmp/ihm
 HOME=/tmp/ihm TERAT_SRC_DIR="$D" sh "$D/install.sh" >/dev/null 2>&1

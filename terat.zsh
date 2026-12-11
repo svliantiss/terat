@@ -25,7 +25,7 @@ typeset -g _terat_ask_bin=${_terat_ask_bin:-${${(%):-%x}:A:h}/terat}
 
 typeset -g TERAT_THREAD=${TERAT_THREAD:-$HOME/.terat/thread.$$}
 export TERAT_THREAD
-mkdir -p "${TERAT_THREAD:h}" 2>/dev/null
+command mkdir -p "${TERAT_THREAD:h}" 2>/dev/null
 find "${TERAT_THREAD:h}" -name 'thread.[0-9]*' -mtime +1 -delete 2>/dev/null
 
 
@@ -61,7 +61,7 @@ _terat_pty() {
 	setopt localoptions
 	[[ -n ${commands[script]-} ]] || return 1
 	local slv=$TERAT_RAW.slv pidf=$TERAT_RAW.pid
-	rm -f "$slv" "$pidf"
+	command rm -f "$slv" "$pidf"
 	# -onlcr matters. This pty exists so the trace can record what a command
 	# wrote, and it is fed the same bytes the real terminal gets. With onlcr on,
 	# the kernel turns every \n into \r\n *here* as well, and the user's terminal
@@ -121,7 +121,7 @@ _terat_capture_on() {
 _terat_capture_off() { (( _terat_out_fd )) && exec 1>&$_terat_out_fd 2>&$_terat_err_fd }
 
 _terat_bytes() {
-	[[ -n $TERAT_RAW && -e $TERAT_RAW ]] && wc -c <"$TERAT_RAW" 2>/dev/null | tr -d ' '
+	[[ -n $TERAT_RAW && -e $TERAT_RAW ]] && command wc -c <"$TERAT_RAW" 2>/dev/null | command tr -d ' '
 }
 
 _terat_rc() {
@@ -145,16 +145,16 @@ _terat_grab() {
 	local now=$(_terat_bytes)
 	(( now > _terat_off )) || return 0
 	local out=$(
-		tail -c +$((_terat_off + 1)) "$TERAT_RAW" 2>/dev/null |
-			grep -avxF -- "$_terat_last" | sed '/^[[:space:]]*$/d'
+		command tail -c +$((_terat_off + 1)) "$TERAT_RAW" 2>/dev/null |
+			command grep -avxF -- "$_terat_last" | command sed '/^[[:space:]]*$/d'
 	)
 	_terat_strip "$out"
 	out=$REPLY
 	[[ -n $out ]] || return 0
-	local cap=${TERAT_OUT:-40} n=$(print -r -- "$out" | wc -l | tr -d ' ')
+	local cap=${TERAT_OUT:-40} n=$(builtin print -r -- "$out" | command wc -l | command tr -d ' ')
 	print -r -- "out:" >>"$TERAT_THREAD"
 	(( n > cap )) && print -r -- "  (last $cap of $n lines)" >>"$TERAT_THREAD"
-	print -r -- "$out" | tail -n "$cap" | sed 's/^/  /' >>"$TERAT_THREAD"
+	builtin print -r -- "$out" | command tail -n "$cap" | command sed 's/^/  /' >>"$TERAT_THREAD"
 }
 typeset -g _terat_pending=0 _terat_off='' _terat_last=''
 typeset -g _terat_out_fd=${_terat_out_fd:-0} _terat_err_fd=${_terat_err_fd:-0} _terat_tee_fd=${_terat_tee_fd:-0}
@@ -470,7 +470,7 @@ _terat_accept() {
 				eval -- "$cmd"
 				local rc=$?
 				[ -n "$tio" ] && stty "$tio" </dev/tty 2>/dev/null
-				rm -f "$out"
+				command rm -f "$out"
 				_terat_pending=0 _terat_off=''
 				_terat_apply
 				zle reset-prompt 2>/dev/null
@@ -490,17 +490,17 @@ _terat_accept() {
 				sleep 0.02
 			done
 			if [[ -n $TERAT_RAW && -s $TERAT_RAW && $now -gt $off ]]; then
-				tail -c +$((off + 1)) "$TERAT_RAW" >"$out" 2>/dev/null
+				command tail -c +$((off + 1)) "$TERAT_RAW" >"$out" 2>/dev/null
 				_terat_strip "$(<$out)"
 				print -r -- "$REPLY" >"$out"
 			fi
 			if [[ -s $out ]]; then
-				local cap=${TERAT_OUT:-40} n=$(wc -l <"$out" | tr -d ' ')
+				local cap=${TERAT_OUT:-40} n=$(command wc -l <"$out" | command tr -d ' ')
 				(( n > cap )) && print -r -- "out: (last $cap of $n lines)" \
 					>>"$TERAT_THREAD" || print -r -- "out:" >>"$TERAT_THREAD"
-				tail -n "$cap" "$out" | sed 's/^/  /' >>"$TERAT_THREAD"
+				command tail -n "$cap" "$out" | command sed 's/^/  /' >>"$TERAT_THREAD"
 			fi
-			rm -f "$out"
+			command rm -f "$out"
 			(( rc )) && print -r -- "exit: $rc" >>"$TERAT_THREAD"
 			_terat_pending=0 _terat_off=''
 			# The command's output went straight to the terminal, so the prompt
@@ -649,7 +649,7 @@ _terat_owner=${_terat_owner:-$$}
 _terat_clean() {
 	(( $$ == _terat_owner )) || return 0
 	_terat_shutdown
-	[[ -n $TERAT_RAW ]] && rm -f "$TERAT_RAW" "$TERAT_RAW.slv" "$TERAT_RAW.pid"
+	[[ -n $TERAT_RAW ]] && command rm -f "$TERAT_RAW" "$TERAT_RAW.slv" "$TERAT_RAW.pid"
 }
 add-zsh-hook zshexit _terat_clean
 

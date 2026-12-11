@@ -56,6 +56,12 @@ keeps their own shell under bare `terat`. It is documented in
 | Open Interpreter — installer and ACP server lessons | `docs/openinterpreter-review.md` |
 | ACP conformance and protocol behaviour | `docs/acp-compatibility.md` |
 | Automation, exit codes, headless use | `docs/automation.md` |
+| Remote prompting, and why there is no daemon | `docs/remote.md` |
+| The tunnel wrapper, and the kill-it-by-name trap | `docs/tunnel.md` |
+| Extensions, and what to borrow from Pi | `docs/extensions.md` |
+| Trying the correction extension, step by step | `docs/trying-corrections.md`, `extras/README.md` |
+| fx (Vercel Labs, Zig) and what to take from it | `docs/fx-review.md` |
+| fx against terat, measured overhead and speed | `docs/fx-performance.md` |
 | Agent harness quirks | `docs/harnesses.md` |
 | Tracing | `docs/tracing.md` |
 
@@ -96,14 +102,23 @@ These were all verified on this machine and cost real time to establish. Do not
 - **Ask mode is a starship prompt, not a terat prompt.** `terat on  main ❯` is
   starship's `$directory` (a folder literally named `terat`) plus `$git_branch`
   defaults. `TERAT_ON` only picks `❯` vs `🟅`.
-- **A frame with no trailing newline is dropped** (`terat:429`, `IFS= read -r`
+- **A frame with no trailing newline is dropped** (`terat:698`, `IFS= read -r`
   returns non-zero at EOF). acpx does the same thing *deliberately*.
 - **`session/cancel` emits invalid JSON** — `acp_reply` formats `"id":%s`
   unconditionally, producing `"id":,`. A notification must not be answered.
-- **A numeric `cwd` is silently accepted** and the turn runs in terat's own
-  directory, via `cd "$acp_where" 2>/dev/null || cd .` (`terat:586`).
-- **`cwd` validation ignores type but not shape:** `cwd: 12345` is accepted,
-  `cwd: {"a":1}` is correctly rejected.
+- **`cwd` in `session/new` is now checked**, because a session bound to a
+  workspace it does not have used to be accepted and then quietly run in
+  terat's own directory via `cd "$acp_where" 2>/dev/null || cd .`. Three
+  refusals: not a string, not absolute, not an existing directory. Type is
+  decided from the raw JSON token (`acp_raw`), not from the value, so the
+  string `"12345"` is treated as a relative path and the number `12345` as a
+  type error. `scalar()` matches only strings and numbers, so `true`, `null`
+  and objects still fall to the older "needs a cwd" message.
+- **The spinner sleeps before it checks** unless the answer arrives inside the
+  first 1.2s, where it polls at 20ms instead of 100ms. `done_yet` counts
+  `TERAT_GRACE_MS` (default 4000) of quiet time, not a number of polls, so
+  changing the interval cannot silently shorten the grace. A poll count would
+  have made the 2s-gap test in `test/check.sh` flaky, and did.
 
 ## Tooling gotchas on this machine
 

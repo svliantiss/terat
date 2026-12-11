@@ -1,7 +1,18 @@
 #!/bin/sh
 
-thread=${TERAT_THREAD:-${HOME:-.}/.terat/thread.$PPID}
 terat_version=1.0.0
+
+# `--version` is answered before the thread directory is created and before
+# `now_ms` shells out to `date`, both of which used to run on every invocation
+# including this one. Nothing below this point is needed to print a version.
+# Measured: 17.3ms before, 5.4ms after, against a 5.2ms `sh` floor.
+case ${1:-} in
+--version | -V)
+	printf 'terat %s\n' "$terat_version"
+	exit 0 ;;
+esac
+
+thread=${TERAT_THREAD:-${HOME:-.}/.terat/thread.$PPID}
 max=${TERAT_MAX:-180}
 tmp_base=${TMPDIR:-/tmp}
 [ -d "$tmp_base" ] && [ -w "$tmp_base" ] || tmp_base=/tmp
@@ -115,12 +126,18 @@ uninstall | --uninstall)
 	_ghostty=${XDG_CONFIG_HOME:-$HOME/.config}/ghostty/config
 	_rex=${XDG_CONFIG_HOME:-$HOME/.config}/rex/init.lua
 
-	if [ -f "$_zshrc" ] && grep -q 'source .*terat\.zsh' "$_zshrc" 2>/dev/null; then
-		grep -v 'source .*terat\.zsh' "$_zshrc" >"$_zshrc.terat.tmp" 2>/dev/null &&
-			mv "$_zshrc.terat.tmp" "$_zshrc" &&
-			printf 'removed the terat line from %s\n' "$_zshrc"
+	# Two lines now, and each removed exactly. The pattern for terat.zsh is
+	# anchored on the dot so it does not also match terat-correct.zsh, which
+	# would leave a source line pointing at a file the loop below deletes.
+	_dropped_rc=''
+	for _pat in 'source .*terat\.zsh$' 'source .*terat-correct\.zsh$'; do
+		[ -f "$_zshrc" ] || break
+		grep -q "$_pat" "$_zshrc" 2>/dev/null || continue
+		grep -v "$_pat" "$_zshrc" >"$_zshrc.terat.tmp" 2>/dev/null &&
+			mv "$_zshrc.terat.tmp" "$_zshrc" && _dropped_rc=1
 		rm -f "$_zshrc.terat.tmp" 2>/dev/null
-	fi
+	done
+	[ -n "$_dropped_rc" ] && printf 'removed the terat line from %s\n' "$_zshrc"
 
 	if [ -f "$_ghostty" ] && grep -qF 'keybind = ctrl+shift+i=text:' "$_ghostty" 2>/dev/null; then
 		# Match the meaning, not one exact sentence: the comment wording has
@@ -144,10 +161,32 @@ uninstall | --uninstall)
 	# Files first, then the Rex dofile: the dofile is only commented out once its
 	# target is genuinely gone, because a dofile on a missing path stops all of
 	# Rex, and a live checkout's dofile should be left alone.
-	for _f in terat terat.zsh terat.lua terat-trace.awk terat-trace.js; do
+	for _f in terat terat.zsh terat.lua terat-trace.awk terat-trace.js terat-correct.zsh; do
 		rm -f "$_bindir/$_f" 2>/dev/null
 	done
 	printf 'removed terat from %s\n' "$_bindir"
+
+	# The settings file holds the user's endpoint and key, and every run leaves a
+	# thread.<pid> in ~/.terat. install.sh --uninstall removed both; this path
+	# never did, so `terat uninstall` left the key on disk and the conversations
+	# behind. Count the threads instead of deleting them silently: they are the
+	# user's own transcripts.
+	_terat_state=${TERAT_STATE:-${HOME:-.}/.terat}
+	_terat_cfgdir=${terat_cfg%/*}
+	_terat_threads=0
+	if [ -d "$_terat_state" ]; then
+		for _f in "$_terat_state"/thread.*; do
+			[ -f "$_f" ] && _terat_threads=$((_terat_threads + 1))
+		done
+	fi
+	# Only ever remove a path that actually contains a separator. A bare name
+	# would mean a relative TERAT_STATE or TERAT_CONFIG, and `rm -rf` on a bare
+	# name deletes a directory in whatever the user's cwd happens to be.
+	case $_terat_state in */*) rm -rf "$_terat_state" 2>/dev/null ;; esac
+	case $_terat_cfgdir in */*) rm -rf "$_terat_cfgdir" 2>/dev/null ;; esac
+	if [ "$_terat_threads" -gt 0 ]; then
+		printf 'removed %s saved conversation(s) from %s\n' "$_terat_threads" "$_terat_state"
+	fi
 
 	if [ -f "$_rex" ] && grep -q 'terat\.lua' "$_rex" 2>/dev/null; then
 		: >"$_rex.terat.tmp"
@@ -268,15 +307,35 @@ agents)
 	exit 0 ;;
 models)
 	shift
+	want=${1:-}
 	url=$(cfg_get url)
 	[ -n "$url" ] || { printf 'terat: no endpoint yet; terat set url <url>\n' >&2; exit 2; }
-	json=$(curl -s -m 20 "$url/models" 2>/dev/null) ||
-		wget -q -T 20 -O - "$url/models" 2>/dev/null || {
+	# Send the key when one is set. A router that authenticates answers 401 to
+	# an anonymous request, so without this neither the list nor --list works
+	# against anything but a totally open endpoint.
+	key=$(cfg_get key)
+	set -- "$url/models"
+	[ -n "$key" ] && set -- -H "Authorization: Bearer $key" "$@"
+	# -f so a 401 or 404 is a failure rather than a body to print: a router
+	# answering {"error":"no auth"} used to be reported as a model list.
+	# Both branches assign to json. The wget branch used to only run the
+	# download, so its output went straight to the terminal and $json stayed
+	# empty, meaning `terat models` without curl printed the JSON and then said
+	# the endpoint had returned nothing.
+	json=$(curl -sf -m 20 "$@" 2>/dev/null) ||
+		json=$(wget -q -T 20 ${key:+--header="Authorization: Bearer $key"} -O - "$url/models" 2>/dev/null) || {
 		printf 'terat: could not read %s/models\n' "${url%/}" >&2
 		exit 1
 	}
 	[ -n "$json" ] || { printf 'terat: %s/models returned nothing\n' "${url%/}" >&2; exit 1; }
-	printf '%s' "$json" | tr -d '\n\r' | awk -v filter="${1:-}" '
+	# --list: the endpoint's own JSON, whole and untouched. Minimal on purpose:
+	# it is for reading what the endpoint offers and what the field names are.
+	case $want in
+	--list)
+		printf '%s\n' "$json"
+		exit 0 ;;
+	esac
+	printf '%s' "$json" | tr -d '\n\r' | awk -v filter="$want" '
 	{
 		s = $0
 		while ((i = index(s, "\"id\":")) > 0) {
@@ -424,6 +483,13 @@ mode == "get" {
 # the reply is not JSON at all - and a numeric id must not gain quotes either.
 mode == "id" {
 	printf "%s", scalar($0, "id")
+	next
+}
+# The same raw token for any key, so a value's JSON type can be decided. A
+# quoted string keeps its quotes, so `"12345"` and `12345` stay distinguishable
+# and only the quoted one can be a relative path.
+mode == "raw" {
+	printf "%s", scalar($0, k)
 	next
 }
 
@@ -658,6 +724,13 @@ __TERAT_ACP_AWK__
 	acp_get() {
 		printf '%s' "$2" | awk -v mode=get -v k="$1" -f "$acp_awk"
 	}
+	# The raw JSON token of a field, quotes included, so its type can be decided
+	# before any unescaping. `acp_get` strips the quotes, which makes the string
+	# "12345" and the number 12345 indistinguishable, and only one of those is a
+	# path. Same reason `mode == "id"` exists for ids.
+	acp_raw() {
+		printf '%s' "$2" | awk -v mode=raw -v k="$1" -f "$acp_awk"
+	}
 	acp_paths() {
 		printf '%s' "$1" | awk -v mode=paths -f "$acp_awk"
 	}
@@ -726,6 +799,34 @@ __TERAT_ACP_AWK__
 			acp_where=$(acp_get cwd "$acp_line")
 			if [ -z "$acp_where" ]; then
 				acp_error "$acp_id" -32602 'session/new needs a cwd'
+				continue
+			fi
+			# A session bound to a workspace it does not have is worse than a
+			# refused session: the client believes the turn runs there, while
+			# `cd "$acp_where" 2>/dev/null || cd .` quietly runs it in terat's
+			# own directory. Measured before this check existed: a numeric cwd,
+			# a relative path, and a path that does not exist all produced a
+			# sessionId. Each refusal has its own message so a client can tell
+			# them apart.
+			#
+			# Type is decided from the raw JSON token, not from the value:
+			# `acp_get` has already stripped quotes, so `"12345"` and `12345`
+			# would look identical and a genuinely relative path named 12345
+			# would be refused as a number. The raw token keeps the quotes.
+			case $(acp_raw cwd "$acp_line") in
+			'"'*) ;;
+			*)
+				acp_error "$acp_id" -32602 'cwd must be a string'
+				continue ;;
+			esac
+			case $acp_where in
+			/*) ;;
+			*)
+				acp_error "$acp_id" -32602 'cwd must be an absolute path'
+				continue ;;
+			esac
+			if [ ! -d "$acp_where" ]; then
+				acp_error "$acp_id" -32602 'cwd must name an existing directory'
 				continue
 			fi
 			acp_n=$((acp_n + 1))
@@ -1328,10 +1429,27 @@ spin() {
 	*[Uu][Tt][Ff]*8*) frames='⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏' ;;
 	*) frames='- \ | /' ;;
 	esac
+	elapsed=0
+	nap_ms=100
 	spin_draw '\033[?25l'
 	while kill -0 "$pid" 2>/dev/null; do
 		for f in $frames; do
-			sleep 0.1 2>/dev/null || sleep 1
+			# A short answer arrives well inside a second, and at the draw rate
+			# the loop slept a whole frame before anything looked at it, which
+			# added that frame to every answer. Poll at 20ms while an answer is
+			# still likely imminent, then return to 100ms so a long turn does
+			# not spend its time spawning sleeps. Measured on this machine: an
+			# instant answer went from 160ms to 78ms, against a 75ms floor with
+			# no spinner at all, and a 10s turn cost 1.2s of CPU instead of 0.7s.
+			# The loop still supervises: done_yet runs once per frame either way.
+			if [ "$elapsed" -lt 1200 ]; then
+				nap_ms=20
+				sleep 0.02 2>/dev/null || sleep 1
+			else
+				nap_ms=100
+				sleep 0.1 2>/dev/null || sleep 1
+			fi
+			elapsed=$((elapsed + nap_ms))
 			kill -0 "$pid" 2>/dev/null || return 0
 			spin_draw "\r\033[K$f "
 			if done_yet; then
@@ -1354,8 +1472,11 @@ done_yet() {
 	size=$(arrived)
 	[ "$size" -gt 0 ] || { last=0; g=0; return 1; }
 	[ "$size" = "$last" ] || { last=$size; g=0; return 1; }
-	g=$((g + 1))
-	[ "$g" -ge "${TERAT_GRACE:-40}" ]
+	# Counted in milliseconds, not polls: the poll interval now changes during a
+	# run, and a poll count would silently mean a shorter grace for a faster
+	# loop. 4000ms is what 40 polls of 0.1s used to be.
+	g=$((g + ${nap_ms:-100}))
+	[ "$g" -ge "${TERAT_GRACE_MS:-4000}" ]
 }
 
 tool_busy() {

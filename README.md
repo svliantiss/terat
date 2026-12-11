@@ -8,7 +8,7 @@ Linux, SSH, Docker, plain `sh`.
 ```text
    (\_/)
   ( •_•)   te(r)at — Terminal At / Terminal Rat
-  / > @    Type @ to add AI to your terminal
+  / > @    Type @@ to add AI to your terminal
 ```
 
 **The agent client protocol compatible native terminal experience.**
@@ -273,9 +273,9 @@ docker build -t terat . && docker run -i --rm \
   terat acp
 ```
 
-The three `-e` lines are there because a container has no logged-in agent to
-borrow a key from. On your own machine they are unnecessary — see
-[there is nothing to configure](#there-is-nothing-to-configure).
+The three `-e` lines are there because a container has no endpoint configured.
+On your own machine you would run `terat set url` and `terat set key` once
+instead — see [one key, six agents](#one-key-six-agents).
 
 That is the whole image. There is nothing to install and no entrypoint script.
 
@@ -422,28 +422,44 @@ Your working directory, your exported variables and the scrollback all survive
 it — measured, not assumed. Drop the `&& exec zsh` and the install still works;
 `@` just answers "command not found" until you start a new shell yourself.
 
-That writes `terat` and `terat.zsh` to `~/.local/bin`, adds one `source` line to
+That writes `terat` and `terat.zsh` to `~/.local/bin`, adds the `source` lines to
 `~/.zshrc`, and tells you if `~/.local/bin` is not on your `PATH`. It prints the
 version it installed, so a failed download is visible rather than silent. It also
 lists the agents it found — see below.
 
-### There is nothing to configure
-
-terat is a wrapper. The agent it drives already has its own key, its own login
-and its own config, and terat borrows all of it. Nothing to export, no key to
-paste, no first-run wizard. Install it and ask:
+It also installs the correction hints extension and sources it after everything
+else, so tab-to-fix works in the next shell with nothing further to do. If you
+would rather not have it:
 
 ```sh
-terat 'why did that build fail?'
+curl -fsSL https://terat.abslm.nl/install.sh | TERAT_NO_CORRECT=1 sh
 ```
 
-The installer reports which of the six agents it found, because an install that
-asks for nothing looks unfinished:
+### One key, six agents
+
+terat is a wrapper with one credential store. Point it at an endpoint once and it
+speaks every agent's native dialect, so you can try six harnesses, switch between
+them mid-investigation, or add a seventh, while managing a single url, key and
+model instead of six config files. Nothing to export per agent, no first-run
+wizard:
+
+```sh
+terat set url https://router.example/v1
+terat set key sk-...
+terat set model some/model
+
+terat 'why did that build fail?'      # pi
+terat claude 'review this diff'       # same key, Claude's spelling
+terat codex  'review this diff'       # same key, Codex's spelling
+```
+
+Install it and ask. The installer reports which of the six agents it found,
+because an install that asks for nothing looks unfinished:
 
 ```
 terat 1.0.0
 agents found: pi claude codex opencode grok dsh
-no key to set: each agent holds its own
+one key, six agents: set it once with terat set key
 ```
 
 `pi` answers by default. If `pi` is not the one you installed, name another once
@@ -451,11 +467,15 @@ no key to set: each agent holds its own
 agent is found it says so, and `terat` with no arguments still gives you a shell
 to install one in.
 
-Setting an endpoint is optional but useful: one `url`/`key`/`model` is translated
-into each agent's native form, so six harnesses stay pointed the same way without
-you editing six configs. See [Endpoint, key, model](#endpoint-key-model). If you
-never run `terat set`, each agent keeps using its own credentials and nothing is
-written.
+Setting an endpoint is what turns six agents into one setup: the same
+`url`/`key`/`model` is translated into each agent's native form, so six harnesses
+stay pointed the same way without you editing six configs. See
+[Endpoint, key, model](#endpoint-key-model).
+
+Until you run `terat set`, each agent falls back to its own login, so a fresh
+install works immediately. That fallback is a convenience, not the design: the
+moment you set a key, that key wins for every agent, and adding a new ACP agent
+needs no new credential anywhere but terat.
 
 Prefer to see it first, and to keep the checkout:
 
@@ -714,6 +734,7 @@ credentials and terat writes nothing, which is why a fresh install just works.
 ```sh
 terat --version             # the release, for a bug report
 terat models                # what it serves, one per line, vision or text
+terat models --list         # the endpoint's own JSON, whole and unedited
 terat config                # url, model, and key=(set)
 ```
 
@@ -727,6 +748,11 @@ terat: no settings yet; ~/.config/terat/settings does not exist
 guessed. The first column is not decoration: a text-only model drops an attached
 image before the request is sent, so knowing which ids can see a screenshot is what
 makes `terat @shot.png "what is this?"` worth typing.
+
+`terat models --list` prints the response exactly as the endpoint sent it, with no
+parsing, so the field names are visible before you pick an id. It is the answer to
+"what does this endpoint actually return", which the one-per-line view cannot
+answer.
 
 Settings live in `~/.config/terat/settings` (mode `600`), one `key=value` per line.
 `terat set key` never echoes the key back. `terat set` writes a file and exits, so
@@ -803,7 +829,8 @@ the code is wrong** — see [the rule](CONTRIBUTING.md#the-rule).
 | --- | --- |
 | `terat` | the whole thing: asks, prints, remembers, and speaks ACP |
 | `terat.zsh` | the ask mode: glyph, Enter, `!`, queueing, Ctrl-C, plugins off |
-| `install.sh` | the one-liner: fetches both into `~/.local/bin`, edits `.zshrc` |
+| `install.sh` | the one-liner: fetches the files into `~/.local/bin`, edits `.zshrc` |
+| `extras/terat-correct.zsh` | the tab-to-fix hints; `install.sh` ships it by default |
 | `terat-trace.awk` | optional: builds OTLP spans; without it, tracing says so |
 | `terat.lua` | the Rex half: Cmd+Shift+I toggles ask mode in the pane |
 
@@ -825,6 +852,25 @@ the code is wrong** — see [the rule](CONTRIBUTING.md#the-rule).
   mentions attach, and which client callbacks terat never makes
 - [`docs/tracing.md`](docs/tracing.md) — OTLP, why a cost panel can read `$0.00`,
   and joining a trace to the router's ledger
+- [`docs/trying-corrections.md`](docs/trying-corrections.md): a step by step
+  walkthrough of the correction extension, with the measured transcripts and the
+  silent cases that must stay silent
+- [`docs/extensions.md`](docs/extensions.md): the six things built on top of terat,
+  the four different ways they install, and the three ideas from Pi's extension
+  system that survive the no-new-runtime rule
+- [`docs/fx-review.md`](docs/fx-review.md): what a 1.3 million line agent gets
+  right, the 27 line zsh capture script it loads its shell state with, and the
+  four ideas terat can take without taking any of the code
+- [`docs/fx-performance.md`](docs/fx-performance.md): measured startup, the 360ms
+  shell startup fx amortises and terat never pays, and the 102ms spinner poll
+  that terat does pay
+- [`docs/tunnel.md`](docs/tunnel.md): one command that turns a local port into a
+  public HTTPS URL, the 5.6s against 8.6s warm-up that makes a dead link look
+  alive, and why it must never kill a tunnel it did not start
+- [`docs/remote.md`](docs/remote.md): asking a machine other than this one, why
+  the transport is `ssh` and not a listening daemon, what `terat acp` already
+  provides, and the two measured facts (any `cwd` is accepted, `authenticate`
+  returns success without checking) that rule a socket out
 
 ## Rules
 
