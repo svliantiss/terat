@@ -2232,6 +2232,34 @@ _nawk=$(grep -c '^awk$' /tmp/lb/log)
 	fail "one answer spawned $_nawk awk processes; reading the settings file must not need one per key"
 note="$note+lean-spawns"
 
+# zerostack has no --base-url flag: a custom endpoint means a config.toml handed
+# to it through ZS_CONFIG_DIR, a variable that is in the binary but not in
+# --help. A stub stands in so this costs no network and needs no key.
+rm -rf /tmp/zs && mkdir -p /tmp/zs/bin
+cat >/tmp/zs/bin/zerostack <<'SH'
+#!/bin/sh
+[ -n "$ZS_CONFIG_DIR" ] && cp "$ZS_CONFIG_DIR/config.toml" /tmp/zs/cfg 2>/dev/null
+cat >/dev/null 2>&1
+echo ZSTACK_OK
+SH
+chmod +x /tmp/zs/bin/zerostack
+PATH="/tmp/zs/bin:$PATH" XDG_CONFIG_HOME=/tmp/zs/home \
+	TERAT_URL=http://127.0.0.1:1/v1 TERAT_KEY=sk-probe TERAT_MODEL=m-one \
+	sh "$D/terat" zerostack 'q' </dev/null >/tmp/zs/out 2>&1
+grep -q 'ZSTACK_OK' /tmp/zs/out ||
+	fail "terat could not drive zerostack: $(tr '\n' '|' </tmp/zs/out)"
+[ -s /tmp/zs/cfg ] ||
+	fail "terat handed zerostack no config, so it would have used whatever endpoint the user configured"
+grep -qx 'model = "m-one"' /tmp/zs/cfg 2>/dev/null ||
+	fail "the zerostack config did not carry the model; got [$(tr '\n' '|' </tmp/zs/cfg 2>/dev/null)]"
+grep -qx 'base_url = "http://127.0.0.1:1/v1"' /tmp/zs/cfg ||
+	fail "the zerostack config did not carry the endpoint; got [$(tr '\n' '|' </tmp/zs/cfg)]"
+grep -qx 'api_style = "completions"' /tmp/zs/cfg ||
+	fail "the zerostack config did not ask for chat completions, so an openai-compatible endpoint would fail"
+grep -qx 'api_key_env = "TERAT_KEY"' /tmp/zs/cfg ||
+	fail "the zerostack config did not route the key through TERAT_KEY"
+note="$note+zerostack"
+
 # The install command in the README ends in `&& exec zsh`, and it has to work:
 # the installer appends a source line to ~/.zshrc that the shell running it has
 # already read, so without the restart ask mode is dead until the user does it

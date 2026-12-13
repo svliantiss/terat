@@ -861,6 +861,9 @@ the code is wrong** — see [the rule](CONTRIBUTING.md#the-rule).
 - [`docs/eza-lessons.md`](docs/eza-lessons.md): what eza's replacement of `ls`
   teaches, the four lessons that transfer, and why replacing the shell is the
   one lesson it does not teach
+- [`docs/zerostack-review.md`](docs/zerostack-review.md): wiring a seventh agent
+  (`ZS_CONFIG_DIR`, an undocumented variable), what it measured, and why a
+  faster agent is not a faster terat
 - [`docs/fx-review.md`](docs/fx-review.md): what a 1.3 million line agent gets
   right, the 27 line zsh capture script it loads its shell state with, and the
   four ideas terat can take without taking any of the code

@@ -31,7 +31,7 @@ started=$(now_ms)
 mkdir -p "${thread%/*}" 2>/dev/null
 
 terat_cfg=${TERAT_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/terat/settings}
-agents='pi claude codex opencode grok dsh'
+agents='pi claude codex opencode grok zerostack dsh'
 
 terat_self=$0
 case $terat_self in
@@ -61,6 +61,7 @@ agent_cmd() {
 	codex) echo 'codex exec --skip-git-repo-check' ;;
 	opencode) echo 'opencode run' ;;
 	grok) echo 'grok -p {}' ;;
+	zerostack) echo 'zerostack -p {}' ;;
 	dsh) echo 'dsh --profile headless {}' ;;
 	*) return 1 ;;
 	esac
@@ -73,6 +74,7 @@ agent_name() {
 	codex) echo Codex ;;
 	opencode) echo opencode ;;
 	grok) echo Grok ;;
+	zerostack) echo zerostack ;;
 	dsh) echo dsh ;;
 	*) return 1 ;;
 	esac
@@ -1173,6 +1175,28 @@ if [ -n "$cfg_url$cfg_key$cfg_model" ]; then
 		PI_CODING_AGENT_DIR=$pdir
 		export PI_CODING_AGENT_DIR
 		terat_generated=$pdir ;;
+	zerostack)
+		# Its config lives in a platform directory that XDG variables do not
+		# move on macOS, so the one way to hand it a private endpoint is
+		# ZS_CONFIG_DIR (undocumented in --help, present in the binary). No HOME
+		# override: the agent runs shell commands, and moving $HOME would take
+		# its git config and ssh keys with it.
+		zsdir=${TMPDIR:-/tmp}/terat.$agent.$$
+		umask 077
+		mkdir -p "$zsdir" 2>/dev/null
+		{
+			printf 'provider = "terat"\n'
+			printf 'model = "%s"\n' "${cfg_model:-none}"
+			printf '[custom_providers.terat]\n'
+			printf 'provider_type = "openai"\n'
+			printf 'api_style = "completions"\n'
+			printf 'base_url = "%s"\n' "${cfg_url:-http://127.0.0.1:1/v1}"
+			printf 'api_key_env = "TERAT_KEY"\n'
+		} >"$zsdir/config.toml" 2>/dev/null
+		[ -n "$cfg_key" ] && { TERAT_KEY=$cfg_key; export TERAT_KEY; }
+		ZS_CONFIG_DIR=$zsdir
+		export ZS_CONFIG_DIR
+		terat_generated=$zsdir ;;
 	opencode)
 		odir=${TMPDIR:-/tmp}/terat.$agent.$$
 		umask 077
