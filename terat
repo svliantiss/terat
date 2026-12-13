@@ -1412,6 +1412,12 @@ fi
 TERAT_NAME=${TERAT_NAME:-$(agent_name "$agent")}
 TERAT_AGENT=$agent
 export TERAT_NAME TERAT_AGENT
+# terat promises the model a shell ("if checking something is quicker than
+# asking the user, check it"), so the harness has to be allowed to use one. The
+# opt-in lives here rather than in fast-acp's defaults because terat is the one
+# making the promise; fast-acp stays inert for every other caller. Commands are
+# still refused unless read-only: fast-acp only runs those without asking.
+[ "$agent" = fast-acp ] && { FAST_ACP_ALLOW=1; export FAST_ACP_ALLOW; }
 if [ -n "${TERAT_CMD:-}" ]; then
 	pi_cmd=$TERAT_CMD
 else
