@@ -427,12 +427,12 @@ That writes `terat` and `terat.zsh` to `~/.local/bin`, adds the `source` lines t
 version it installed, so a failed download is visible rather than silent. It also
 lists the agents it found — see below.
 
-It also installs the correction hints extension and sources it after everything
+It also installs the terat hints extension and sources it after everything
 else, so tab-to-fix works in the next shell with nothing further to do. If you
 would rather not have it:
 
 ```sh
-curl -fsSL https://terat.abslm.nl/install.sh | TERAT_NO_CORRECT=1 sh
+curl -fsSL https://terat.abslm.nl/install.sh | TERAT_NO_HINTS=1 sh
 ```
 
 ### One key, six agents
@@ -830,7 +830,7 @@ the code is wrong** — see [the rule](CONTRIBUTING.md#the-rule).
 | `terat` | the whole thing: asks, prints, remembers, and speaks ACP |
 | `terat.zsh` | the ask mode: glyph, Enter, `!`, queueing, Ctrl-C, plugins off |
 | `install.sh` | the one-liner: fetches the files into `~/.local/bin`, edits `.zshrc` |
-| `extras/terat-correct.zsh` | the tab-to-fix hints; `install.sh` ships it by default |
+| `extras/terat-hints.zsh` | the tab-to-fix hints; `install.sh` ships it by default |
 | `terat-trace.awk` | optional: builds OTLP spans; without it, tracing says so |
 | `terat.lua` | the Rex half: Cmd+Shift+I toggles ask mode in the pane |
 
@@ -852,8 +852,8 @@ the code is wrong** — see [the rule](CONTRIBUTING.md#the-rule).
   mentions attach, and which client callbacks terat never makes
 - [`docs/tracing.md`](docs/tracing.md) — OTLP, why a cost panel can read `$0.00`,
   and joining a trace to the router's ledger
-- [`docs/trying-corrections.md`](docs/trying-corrections.md): a step by step
-  walkthrough of the correction extension, with the measured transcripts and the
+- [`docs/trying-hints.md`](docs/trying-hints.md): a step by step
+  walkthrough of the hints extension, with the measured transcripts and the
   silent cases that must stay silent
 - [`docs/extensions.md`](docs/extensions.md): the six things built on top of terat,
   the four different ways they install, and the three ideas from Pi's extension

@@ -1983,24 +1983,24 @@ HOME=/tmp/ihm_nogh TERAT_SRC_DIR="$D" sh "$D/install.sh" >/dev/null 2>&1
 	fail "install.sh invented a Ghostty config where none existed"
 grep -q 'one key, six agents' /tmp/ihm.log ||
 	fail "install.sh did not say that one key covers every agent"
-# The correction hints extension ships by default. It has to be installed, and
+# The terat hints extension ships by default. It has to be installed, and
 # sourced AFTER terat.zsh, because it paints over the same prompt region that
 # zsh-autosuggestions paints, so loading it first means the hint never shows.
 # The staging copy is built from `git ls-files`, so it only contains tracked
-# files. extras/terat-correct.zsh is not tracked yet, so it has to be staged
+# files. extras/terat-hints.zsh is not tracked yet, so it has to be staged
 # here or this would test the repository's git state instead of install.sh.
 # NOTE: until extras/ is committed, a GitHub-based install will not ship it.
 mkdir -p "$D/extras"
-[ -f "$D/extras/terat-correct.zsh" ] ||
-	cp "$src/extras/terat-correct.zsh" "$D/extras/terat-correct.zsh" 2>/dev/null ||
-	fail "cannot find extras/terat-correct.zsh to stage"
+[ -f "$D/extras/terat-hints.zsh" ] ||
+	cp "$src/extras/terat-hints.zsh" "$D/extras/terat-hints.zsh" 2>/dev/null ||
+	fail "cannot find extras/terat-hints.zsh to stage"
 HOME=/tmp/ihm TERAT_SRC_DIR="$D" sh "$D/install.sh" >/dev/null 2>&1
-[ -f /tmp/ihm/.local/bin/terat-correct.zsh ] ||
-	fail "install.sh did not install the correction hints extension"
-grep -qxF "source /tmp/ihm/.local/bin/terat-correct.zsh" /tmp/ihm/.zshrc ||
-	fail "install.sh installed terat-correct.zsh but never sourced it"
-[ "$(grep -cF 'source /tmp/ihm/.local/bin/terat-correct.zsh' /tmp/ihm/.zshrc)" -eq 1 ] ||
-	fail "install.sh duplicated the terat-correct .zshrc line on a second run"
+[ -f /tmp/ihm/.local/bin/terat-hints.zsh ] ||
+	fail "install.sh did not install the terat hints extension"
+grep -qxF "source /tmp/ihm/.local/bin/terat-hints.zsh" /tmp/ihm/.zshrc ||
+	fail "install.sh installed terat-hints.zsh but never sourced it"
+[ "$(grep -cF 'source /tmp/ihm/.local/bin/terat-hints.zsh' /tmp/ihm/.zshrc)" -eq 1 ] ||
+	fail "install.sh duplicated the terat-hints .zshrc line on a second run"
 # Order has to be checked on a first install, from an empty .zshrc: on a repeat
 # install the terat.zsh line is already there, so appending the extension would
 # look correctly ordered no matter where the installer put it.
@@ -2008,23 +2008,23 @@ rm -rf /tmp/ihm_ord && mkdir -p /tmp/ihm_ord
 printf '# mine\n' >/tmp/ihm_ord/.zshrc
 HOME=/tmp/ihm_ord TERAT_SRC_DIR="$D" sh "$D/install.sh" >/dev/null 2>&1
 _as=$(grep -nF "source /tmp/ihm_ord/.local/bin/terat.zsh" /tmp/ihm_ord/.zshrc | cut -d: -f1)
-_ac=$(grep -nF "source /tmp/ihm_ord/.local/bin/terat-correct.zsh" /tmp/ihm_ord/.zshrc | cut -d: -f1)
+_ac=$(grep -nF "source /tmp/ihm_ord/.local/bin/terat-hints.zsh" /tmp/ihm_ord/.zshrc | cut -d: -f1)
 [ -n "$_as" ] && [ -n "$_ac" ] ||
 	fail "a first install did not add both source lines: $(tr '\n' '|' </tmp/ihm_ord/.zshrc)"
 [ "$_ac" -gt "$_as" ] ||
-	fail "terat-correct.zsh is sourced before terat.zsh, so it cannot hook the prompt"
+	fail "terat-hints.zsh is sourced before terat.zsh, so it cannot hook the prompt"
 # It only pays for itself if zsh can load it without error.
-zsh -n /tmp/ihm/.local/bin/terat-correct.zsh ||
-	fail "the installed terat-correct.zsh does not parse"
+zsh -n /tmp/ihm/.local/bin/terat-hints.zsh ||
+	fail "the installed terat-hints.zsh does not parse"
 # Opting out has to work, or "by default" is not a choice.
 rm -rf /tmp/ihm_noc && mkdir -p /tmp/ihm_noc
-HOME=/tmp/ihm_noc TERAT_NO_CORRECT=1 TERAT_SRC_DIR="$D" sh "$D/install.sh" >/dev/null 2>&1
-[ -e /tmp/ihm_noc/.local/bin/terat-correct.zsh ] &&
-	fail "TERAT_NO_CORRECT=1 still installed the extension"
-grep -qF 'terat-correct' /tmp/ihm_noc/.zshrc 2>/dev/null &&
-	fail "TERAT_NO_CORRECT=1 still sourced the extension"
+HOME=/tmp/ihm_noc TERAT_NO_HINTS=1 TERAT_SRC_DIR="$D" sh "$D/install.sh" >/dev/null 2>&1
+[ -e /tmp/ihm_noc/.local/bin/terat-hints.zsh ] &&
+	fail "TERAT_NO_HINTS=1 still installed the extension"
+grep -qF 'terat-hints' /tmp/ihm_noc/.zshrc 2>/dev/null &&
+	fail "TERAT_NO_HINTS=1 still sourced the extension"
 [ -x /tmp/ihm_noc/.local/bin/terat ] ||
-	fail "TERAT_NO_CORRECT=1 broke the rest of the install"
+	fail "TERAT_NO_HINTS=1 broke the rest of the install"
 # A release that predates extras/ must still install terat. try_get exists for
 # exactly this: a 404 on the extension cannot be fatal.
 rm -rf /tmp/ihm_old && mkdir -p /tmp/ihm_old/src
@@ -2035,16 +2035,16 @@ HOME=/tmp/ihm_old TERAT_SRC_DIR=/tmp/ihm_old/src sh /tmp/ihm_old/src/install.sh 
 	fail "install.sh died when the release had no extras/: $(tail -2 /tmp/ihm_old.log | tr '\n' '|')"
 [ -x /tmp/ihm_old/.local/bin/terat ] ||
 	fail "a release without extras/ installed no terat"
-[ -e /tmp/ihm_old/.local/bin/terat-correct.zsh ] &&
+[ -e /tmp/ihm_old/.local/bin/terat-hints.zsh ] &&
 	fail "install.sh invented an extension that was not in the release"
 # Uninstall has to take both lines and the file, or the extension is orphaned.
 rm -rf /tmp/ihu && mkdir -p /tmp/ihu
 printf '# mine\nsource /opt/homebrew/share/zsh-autosuggestions/zsh-autosuggestions.zsh\n' >/tmp/ihu/.zshrc
 HOME=/tmp/ihu TERAT_SRC_DIR="$D" sh "$D/install.sh" >/dev/null 2>&1
 HOME=/tmp/ihu sh /tmp/ihu/.local/bin/terat uninstall >/dev/null 2>&1
-[ -e /tmp/ihu/.local/bin/terat-correct.zsh ] &&
-	fail "uninstall left terat-correct.zsh behind"
-grep -qF 'terat-correct' /tmp/ihu/.zshrc && fail "uninstall left the terat-correct source line behind"
+[ -e /tmp/ihu/.local/bin/terat-hints.zsh ] &&
+	fail "uninstall left terat-hints.zsh behind"
+grep -qF 'terat-hints' /tmp/ihu/.zshrc && fail "uninstall left the terat-hints source line behind"
 grep -qF 'terat.zsh' /tmp/ihu/.zshrc && fail "uninstall left the terat.zsh source line behind"
 grep -qF 'zsh-autosuggestions' /tmp/ihu/.zshrc ||
 	fail "uninstall removed the user's own autosuggestions line"
@@ -2213,6 +2213,24 @@ esac
 [ -d /tmp/thr/.terat ] ||
 	fail "terat.zsh did not recreate the thread dir it appends to"
 note="$note+thread-dir"
+
+# A leanness budget. terat's cost is process spawns, not code, so the number of
+# spawns is the number to hold down. Reading the five-line settings file with
+# one awk per key used to cost five of them on every question; this counts the
+# awk calls and fails if that comes back. Measured: 9 before, 4 after.
+rm -rf /tmp/lb && mkdir -p /tmp/lb/bin
+for _c in awk; do
+	_real=$(command -v "$_c")
+	printf '#!/bin/sh\nprintf "%%s\\n" %s >>/tmp/lb/log\nexec %s "$@"\n' "$_c" "$_real" >"/tmp/lb/bin/$_c"
+	chmod +x "/tmp/lb/bin/$_c"
+done
+: >/tmp/lb/log
+PATH="/tmp/lb/bin:$PATH" TERAT_CMD="$D/pi" sh "$D/terat" 'q' </dev/null >/dev/null 2>&1 ||
+	fail "the leanness budget run failed"
+_nawk=$(grep -c '^awk$' /tmp/lb/log)
+[ "$_nawk" -le 4 ] ||
+	fail "one answer spawned $_nawk awk processes; reading the settings file must not need one per key"
+note="$note+lean-spawns"
 
 # The install command in the README ends in `&& exec zsh`, and it has to work:
 # the installer appends a source line to ~/.zshrc that the shell running it has

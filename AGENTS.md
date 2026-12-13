@@ -59,7 +59,7 @@ keeps their own shell under bare `terat`. It is documented in
 | Remote prompting, and why there is no daemon | `docs/remote.md` |
 | The tunnel wrapper, and the kill-it-by-name trap | `docs/tunnel.md` |
 | Extensions, and what to borrow from Pi | `docs/extensions.md` |
-| Trying the correction extension, step by step | `docs/trying-corrections.md`, `extras/README.md` |
+| Trying the hints extension, step by step | `docs/trying-hints.md`, `extras/README.md` |
 | fx (Vercel Labs, Zig) and what to take from it | `docs/fx-review.md` |
 | fx against terat, measured overhead and speed | `docs/fx-performance.md` |
 | Agent harness quirks | `docs/harnesses.md` |

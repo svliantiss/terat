@@ -44,7 +44,7 @@ new root.
 | eza | terat today |
 | --- | --- |
 | One single binary, no runtime | `sh` + `awk` only, no build step |
-| Better defaults, not more flags | correction hints on by default |
+| Better defaults, not more flags | terat hints on by default |
 | One config file in XDG, env still wins | `~/.config/terat/settings`, `TERAT_*` wins |
 | Documented deviation from `ls` | encoded in `agent_cmd`, not yet documented |
 
@@ -103,12 +103,12 @@ buys and what it costs. It is not something to "fix" by adding a runtime.
 
 eza shows colours and file types by default; `ls` does not. The feature is not new
 capability, it is not making the user ask. terat moved the same way when the
-correction hints stopped being an opt-in extra:
+terat hints stopped being an opt-in extra:
 
 ```sh
 # install.sh:281
 want_correct=1
-[ -n "${TERAT_NO_CORRECT:-}" ] && want_correct=''
+[ -n "${TERAT_NO_HINTS:-}" ] && want_correct=''
 ```
 
 Default on, one environment variable to leave it out. The default is the product.

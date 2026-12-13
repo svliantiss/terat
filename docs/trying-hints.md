@@ -1,4 +1,4 @@
-# Trying the correction extension: a walkthrough
+# Trying the hints extension: a walkthrough
 
 This is the step by step version of `extras/README.md`. It assumes nothing except
 a terminal and this checkout at `/Users/svl/Projects/terat`.
@@ -34,13 +34,13 @@ You already have terat sourced at `~/.zshrc:342`. Put this extension on the line
 after it.
 
 ```sh
-cp /Users/svl/Projects/terat/extras/terat-correct.zsh ~/.local/bin/
+cp /Users/svl/Projects/terat/extras/terat-hints.zsh ~/.local/bin/
 ```
 
 Then add one line to `~/.zshrc`:
 
 ```sh
-source $HOME/.local/bin/terat-correct.zsh
+source $HOME/.local/bin/terat-hints.zsh
 ```
 
 Open a new terminal. That is the entire setup.
@@ -53,7 +53,7 @@ If you would rather not copy the file, you can point the line straight at the
 checkout:
 
 ```sh
-source $HOME/Projects/terat/extras/terat-correct.zsh
+source $HOME/Projects/terat/extras/terat-hints.zsh
 ```
 
 ## Step 2: check that it is active
@@ -61,11 +61,11 @@ source $HOME/Projects/terat/extras/terat-correct.zsh
 In the new terminal, there is nothing to type. Confirm it loaded:
 
 ```sh
-functions _terat_correct_precmd
+functions _terat_hint_precmd
 ```
 
 If that prints the function, it is active. If it prints
-`_terat_correct_precmd: no such function`, the `source` line is missing, after the
+`_terat_hint_precmd: no such function`, the `source` line is missing, after the
 wrong line, or you are in an old terminal that has not reloaded.
 
 That is the difference from what this document used to say: no `zsh -f`, no
@@ -150,7 +150,7 @@ log in step 6 will say which rule misfired.
 Turn on the decision log before you start a shell:
 
 ```sh
-export TERAT_CORRECT_LOG=/tmp/terat-correct.log
+export TERAT_CORRECT_LOG=/tmp/terat-hints.log
 ```
 
 Then every prompt appends either a skip reason or the rule that fired. A real
@@ -171,7 +171,7 @@ cannot see anything that happened before terat was loaded.
 To watch it live in another window:
 
 ```sh
-tail -f /tmp/terat-correct.log
+tail -f /tmp/terat-hints.log
 ```
 
 ## Step 7: with your real autosuggestions loaded
@@ -195,7 +195,7 @@ appear.
 ```sh
 source /opt/homebrew/share/zsh-autosuggestions/zsh-autosuggestions.zsh
 source /Users/svl/Projects/terat/terat.zsh
-source /Users/svl/Projects/terat/extras/terat-correct.zsh
+source /Users/svl/Projects/terat/extras/terat-hints.zsh
 echo hello-world-unique
 echo hel
 ```
@@ -207,7 +207,7 @@ Order still matters: autosuggestions first, the extension last, because it
 rebinds `Tab` when it loads.
 
 The one interaction, which is deliberate: on an empty line right after a failure,
-the correction takes the slot a history ghost might have used. A fresh failure is
+the hint takes the slot a history ghost might have used. A fresh failure is
 more useful than a repeat of your last command.
 
 ## Step 8: turning it off
@@ -215,7 +215,7 @@ more useful than a repeat of your last command.
 In the shell you loaded it into:
 
 ```sh
-_terat_correct_uninstall
+_terat_hint_uninstall
 ```
 
 That removes the prompt hook, clears the flag, and restores `Tab` to normal
@@ -229,7 +229,7 @@ To remove it permanently, delete the `source` line from `~/.zshrc` and open a ne
 terminal. If you also copied the file, remove it:
 
 ```sh
-rm -f $HOME/.local/bin/terat-correct.zsh
+rm -f $HOME/.local/bin/terat-hints.zsh
 ```
 
 `terat uninstall` does **not** remove this extension, because `install.sh` never
@@ -247,14 +247,14 @@ installed it. That is a known gap, recorded in `docs/extensions.md`.
 One setup, once, then every terminal you open has it.
 
 ```sh
-cp /Users/svl/Projects/terat/extras/terat-correct.zsh ~/.local/bin/
+cp /Users/svl/Projects/terat/extras/terat-hints.zsh ~/.local/bin/
 ```
 
 Add this line to `~/.zshrc`, after the existing terat line, then open a new
 terminal:
 
 ```sh
-source $HOME/.local/bin/terat-correct.zsh
+source $HOME/.local/bin/terat-hints.zsh
 ```
 
 Then type this and press `Return`:
@@ -291,7 +291,7 @@ mkdir /tmp/terat-demo/a/b
 ```
 
 **This extension needs terat loaded first.** Sourcing only
-`extras/terat-correct.zsh` loads cleanly and then never suggests anything,
+`extras/terat-hints.zsh` loads cleanly and then never suggests anything,
 because it reads the failure from terat's own record. Sourcing it last, after
 `terat.zsh`, is required.
 

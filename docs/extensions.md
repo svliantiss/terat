@@ -15,7 +15,7 @@ Counted from the repo, not from memory.
 | --- | --- | --- | --- |
 | `terat.lua` (Rex action, Ctrl-Shift-I) | Lua, Rex-registered | yes | yes |
 | `terat-trace.awk` + `terat-trace.js` | awk + a callback shim | yes | yes |
-| `extras/terat-correct.zsh` (ghost text) | zsh, 389 lines | **no** | **no** |
+| `extras/terat-hints.zsh` (ghost text) | zsh, 389 lines | **no** | **no** |
 | `docs/actions-and-hints.md` (actions, hints) | design only | no | no |
 | `docs/logos-and-todos.md` (logos, todo) | design only | no | no |
 | `docs/tab-title.md`, `clear-and-capture.md` | one-line patches | no | no |
@@ -27,7 +27,7 @@ one concept:
   out five times in `install.sh` (one `get`, one `-s` test, one `chmod`, one `mv`,
   and one entry in the `rm -f` at line 220). Adding a file means editing five
   places and remembering which four are the install half.
-* **Documented but orphaned** (`extras/terat-correct.zsh`): `install.sh` contains
+* **Documented but orphaned** (`extras/terat-hints.zsh`): `install.sh` contains
   **zero** references to `extras`, verified. The user copies it by hand, so
   `terat uninstall` leaves it behind, still sourced, still running.
 * **Never shipped** (the four design docs): each invents its own file, its own
@@ -117,7 +117,7 @@ Not taste. Four measured reasons.
 3. **A loader is a new failure mode before it is a feature.** Pi has a
    `replacing the runtime` lifecycle, a project-trust gate, a shutdown ordering,
    and `--reload`. terat has none of that machinery and would inherit all of it.
-4. **The extensions we want are not tools.** `terat-correct`, the hints, the
+4. **The extensions we want are not tools.** `terat-hints`, the hints, the
    logos, the tab title are all *presentation and shell behaviour*. Pi's model is
    strongest exactly there, but through a TypeScript UI API we cannot call.
 
@@ -137,10 +137,10 @@ has: `awk`. The smallest thing that works is a file next to the extension, in th
 same `key=value` shape `terat set` already writes:
 
 ```sh
-# extras/terat-correct/manifest
-name=terat-correct
+# extras/terat-hints/manifest
+name=terat-hints
 kind=zsh
-entry=terat-correct.zsh
+entry=terat-hints.zsh
 loads=shell
 needs=zsh-autosuggestions
 removes=
@@ -149,7 +149,7 @@ removes=
 Then one function in `terat` walks `extras/*/manifest` and dispatches on `kind`,
 instead of `install.sh` growing a sixth and seventh hardcoded filename. The
 install side and the uninstall side read the **same list**, which is the bug that
-made `terat-correct` orphan itself in the first place.
+made `terat-hints` orphan itself in the first place.
 
 This is not a plugin loader. There is no code execution by convention: the
 manifest names a file, and only the four or five `kind`s terat already supports
@@ -164,7 +164,7 @@ rediscovers them. From the code:
 
 | terat's actual hook | Location | Pi's name for it |
 | --- | --- | --- |
-| `zle-line-init` | created by `terat-correct`, not by terat | roughly `input` |
+| `zle-line-init` | created by `terat-hints`, not by terat | roughly `input` |
 | `precmd` | `terat.zsh` | roughly `turn_end` |
 | `preexec` | `terat.zsh:630` | `user_bash` |
 | `session/update` frames | `terat:acp` branch | `message_update` |
@@ -172,7 +172,7 @@ rediscovers them. From the code:
 | `--trace` span open/close | `terat-trace.awk` | provider hooks |
 
 Writing that table down is most of the standardisation. An extension author then
-targets a **named point** instead of a zsh hook, and `terat-correct` stops being
+targets a **named point** instead of a zsh hook, and `terat-hints` stops being
 special for painting from `zle-line-init` while `actions-and-hints` paints from
 `precmd`.
 
@@ -188,11 +188,11 @@ comment and a paragraph, not a feature.
 
 Pi requires `session_shutdown` for anything long-lived (its doc has a dedicated
 section, "Long-lived resources and shutdown"). We have the failure already:
-`terat-correct` takes over Tab (`bindkey '^I'`), replaces the `zle-line-init` and
+`terat-hints` takes over Tab (`bindkey '^I'`), replaces the `zle-line-init` and
 `zle-line-pre-redraw` widgets, adds a `precmd_functions` entry, and sets
 `POSTDISPLAY`. Turning it off is not a variable: `extras/README.md:81` records
 that `unset _terat_fix` did not work, "precmd rebuilds the flag", and that is why
-a 13-line `_terat_correct_uninstall` exists at all, restoring `^I` and deleting
+a 13-line `_terat_hint_uninstall` exists at all, restoring `^I` and deleting
 three widgets by hand.
 
 Standardise that as a rule rather than a per-extension rediscovery: a manifest
@@ -206,7 +206,7 @@ is not ready.
 | --- | --- |
 | `install.sh` names 5 files, twice | manifest list, read once by both paths |
 | `extras/` unknown to the installer | `extras/*/manifest` discovered |
-| uninstall leaves `terat-correct` behind | same list drives `rm` |
+| uninstall leaves `terat-hints` behind | same list drives `rm` |
 | each doc invents an enable/disable rule | one `kind` decides |
 | hooks discovered by reading the source | a table, in this doc and in the code |
 | "the answer finished" unnamed | `agent_settled`, named |
@@ -230,14 +230,14 @@ stories, and that is fixed with a manifest and a table, not a runtime.
 **Do not standardise the design docs.** `actions-and-hints.md` and
 `logos-and-todos.md` are unbuilt proposals. Forcing them into a manifest before
 they exist would produce a format designed around nothing. Standardise the three
-that are real (`terat.lua`, the tracer, `terat-correct`) and let the proposals
+that are real (`terat.lua`, the tracer, `terat-hints`) and let the proposals
 adopt the format when they ship.
 
 ## The honest counter-argument
 
 A manifest system is more machinery than a five-item `rm -f` list, and terat's
 strength is that it is one file you can read. The case for doing it anyway is
-narrow and specific: `extras/terat-correct.zsh` is already orphaned today, which
+narrow and specific: `extras/terat-hints.zsh` is already orphaned today, which
 is a real user-visible bug, and the fix for that bug is the same list-driven
 install the manifest provides. If `extras/` is instead deleted and every extension
 is required to live in the five shipped files, that also resolves it, and costs

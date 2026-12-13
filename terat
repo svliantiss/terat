@@ -80,12 +80,38 @@ agent_name() {
 
 is_agent() { agent_cmd "$1" >/dev/null 2>&1; }
 
-cfg_get() {
+# The settings file is five short lines. Reading it with one awk per key cost
+# five processes on every question, about 18ms of a 97ms run, which is the
+# largest avoidable cost in terat. One pass into shell variables costs nothing:
+# `read` is a builtin, so this is the file open and five comparisons.
+cfg_agent='' cfg_url='' cfg_key='' cfg_model='' cfg_trace=''
+cfg_load() {
+	cfg_agent='' cfg_url='' cfg_key='' cfg_model='' cfg_trace=''
 	[ -f "$terat_cfg" ] || return 0
-	awk -v k="$1" '
-		index($0, k "=") == 1 { v = substr($0, length(k) + 2) }
-		END { if (v != "") print v }
-	' "$terat_cfg"
+	while IFS= read -r _cfg || [ -n "$_cfg" ]; do
+		case $_cfg in
+		*=*)
+			case ${_cfg%%=*} in
+			agent) cfg_agent=${_cfg#*=} ;;
+			url) cfg_url=${_cfg#*=} ;;
+			key) cfg_key=${_cfg#*=} ;;
+			model) cfg_model=${_cfg#*=} ;;
+			trace) cfg_trace=${_cfg#*=} ;;
+			esac ;;
+		esac
+	done <"$terat_cfg"
+}
+
+# Only the five keys terat stores can be asked for, so this is a lookup rather
+# than a parse. An unknown key answers empty, as the awk version did.
+cfg_get() {
+	case $1 in
+	agent) printf '%s\n' "$cfg_agent" ;;
+	url) printf '%s\n' "$cfg_url" ;;
+	key) printf '%s\n' "$cfg_key" ;;
+	model) printf '%s\n' "$cfg_model" ;;
+	trace) printf '%s\n' "$cfg_trace" ;;
+	esac
 }
 
 cfg_set() {
@@ -102,8 +128,13 @@ cfg_set() {
 	' "$cfg_in" >"$terat_cfg.new" || return 1
 	mv "$terat_cfg.new" "$terat_cfg" || return 1
 	chmod 600 "$terat_cfg" 2>/dev/null
+	# Keep the cache honest after a write, so a caller that sets and then reads
+	# in the same run does not see the previous value.
+	cfg_load
 	return 0
 }
+
+cfg_load
 
 # Undo an install from the installed copy.
 #
@@ -127,10 +158,10 @@ uninstall | --uninstall)
 	_rex=${XDG_CONFIG_HOME:-$HOME/.config}/rex/init.lua
 
 	# Two lines now, and each removed exactly. The pattern for terat.zsh is
-	# anchored on the dot so it does not also match terat-correct.zsh, which
+	# anchored on the dot so it does not also match terat-hints.zsh, which
 	# would leave a source line pointing at a file the loop below deletes.
 	_dropped_rc=''
-	for _pat in 'source .*terat\.zsh$' 'source .*terat-correct\.zsh$'; do
+	for _pat in 'source .*terat\.zsh$' 'source .*terat-hints\.zsh$'; do
 		[ -f "$_zshrc" ] || break
 		grep -q "$_pat" "$_zshrc" 2>/dev/null || continue
 		grep -v "$_pat" "$_zshrc" >"$_zshrc.terat.tmp" 2>/dev/null &&
@@ -161,7 +192,7 @@ uninstall | --uninstall)
 	# Files first, then the Rex dofile: the dofile is only commented out once its
 	# target is genuinely gone, because a dofile on a missing path stops all of
 	# Rex, and a live checkout's dofile should be left alone.
-	for _f in terat terat.zsh terat.lua terat-trace.awk terat-trace.js terat-correct.zsh; do
+	for _f in terat terat.zsh terat.lua terat-trace.awk terat-trace.js terat-hints.zsh; do
 		rm -f "$_bindir/$_f" 2>/dev/null
 	done
 	printf 'removed terat from %s\n' "$_bindir"
@@ -1462,8 +1493,12 @@ spin() {
 }
 
 arrived() {
-	_n=$(wc -c <"$tmp" 2>/dev/null | tr -d ' ')
-	printf '%s' "${_n:-0}"
+	# `wc -c | tr -d ' '` spent a second process on every poll just to strip
+	# leading blanks, and this runs for the whole answer. Word splitting does
+	# the same job with no process at all.
+	_n=$(wc -c <"$tmp" 2>/dev/null)
+	set -- ${_n:-0}
+	printf '%s' "${1:-0}"
 }
 
 done_yet() {

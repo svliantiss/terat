@@ -1,4 +1,4 @@
-# terat-correct.zsh -- an extension, not part of the terat base.
+# terat-hints.zsh -- an extension, not part of the terat base.
 #
 # After a command fails, offer a correction in the prompt as ghost text. Tab
 # accepts it. The mechanism is the same one zsh-autosuggestions uses
@@ -7,7 +7,7 @@
 # no popup, no new conversation. The prompt stays in normal mode.
 #
 #   source ~/.local/bin/terat.zsh
-#   source /path/to/terat-correct.zsh
+#   source /path/to/terat-hints.zsh
 #
 # Requires terat.zsh first: it reads the failed command and its exit status from
 # the thread terat already writes, and reuses _terat_strip.
@@ -34,7 +34,7 @@
 #
 # The rule that satisfies both: take the most recent cmd line, and report it
 # only if an exit line follows it with a nonzero status.
-_terat_correct_failed() {
+_terat_hint_failed() {
 	[[ -s ${TERAT_THREAD:-} ]] || return 1
 	tail -n 40 "$TERAT_THREAD" 2>/dev/null | awk '
 		/^cmd: /  { cmd = substr($0, 6); rc = ""; next }
@@ -49,7 +49,7 @@ _terat_correct_failed() {
 
 # The output a failed command printed, with escapes removed. Reimplemented
 # rather than calling _terat_grab, which also writes to the ask-mode thread.
-_terat_correct_output() {
+_terat_hint_output() {
 	local out
 	[[ -s $TERAT_RAW && -n $_terat_off ]] || return 1
 	local now=$(_terat_bytes 2>/dev/null)
@@ -123,7 +123,7 @@ _terat_is_anagram() {
 }
 
 # Prints the cheapest candidate within _TERAT_TYPO_MAX edits, or nothing.
-_terat_correct_closest() {
+_terat_hint_closest() {
 	setopt localoptions extendedglob
 	local want=$1 w dist best='' bestd=99
 	local -a words
@@ -229,7 +229,7 @@ _terat_rule_command_not_found() {
 	(( _tc_rc == 127 )) || return 1
 	local known want
 	known=$(print -l -- ${(k)commands} ${(k)aliases} ${(k)functions} ${(k)builtins} 2>/dev/null | sort -u)
-	want=$(_terat_correct_closest "$_tc_head" "$known")
+	want=$(_terat_hint_closest "$_tc_head" "$known")
 	[[ -n $want ]] || return 1
 	print -r -- "${_tc_cmd/#${_tc_head}/$want}"
 }
@@ -250,12 +250,12 @@ _terat_rules=(
 # and `zle reset-prompt` inside precmd does not save it either. Both were
 # measured. A zle-line-init widget sets it from inside ZLE, before the first
 # paint, and that survives. So precmd decides, zle-line-init shows.
-_terat_correct_dbg() {
+_terat_hint_dbg() {
 	[[ -n ${TERAT_CORRECT_LOG:-} ]] || return 0
 	print -r -- "$*" >>"$TERAT_CORRECT_LOG"
 }
 
-_terat_correct_clear() {
+_terat_hint_clear() {
 	POSTDISPLAY=
 	_terat_fix=''
 }
@@ -267,48 +267,48 @@ _terat_correct_clear() {
 # The default follows the user's own autosuggestions colour when it is set, so
 # the two ghosts are indistinguishable instead of two different greys. On this
 # machine ~/.zshrc:225 sets fg=#6c7086, so that is what gets used here too.
-typeset -g _TERAT_CORRECT_HINT_STYLE=${_TERAT_CORRECT_HINT_STYLE:-${ZSH_AUTOSUGGEST_HIGHLIGHT_STYLE:-fg=8}}
+typeset -g _TERAT_HINT_STYLE=${_TERAT_HINT_STYLE:-${ZSH_AUTOSUGGEST_HIGHLIGHT_STYLE:-fg=8}}
 
 # region_highlight entries this file owns, so it never removes someone else's.
-typeset -ga _terat_correct_region
+typeset -ga _terat_hint_region
 
-_terat_correct_unpaint() {
+_terat_hint_unpaint() {
 	local r
-	for r in "${_terat_correct_region[@]}"; do
+	for r in "${_terat_hint_region[@]}"; do
 		region_highlight=("${(@)region_highlight:#$r}")
 	done
-	_terat_correct_region=()
+	_terat_hint_region=()
 }
 
 # Paints "$1" after the cursor as dimmed ghost text and marks it as ours.
-_terat_correct_paint() {
-	_terat_correct_unpaint
+_terat_hint_paint() {
+	_terat_hint_unpaint
 	POSTDISPLAY=$1
 	[[ -n $1 ]] || return 0
-	local span="$#BUFFER $(($#BUFFER + $#POSTDISPLAY)) $_TERAT_CORRECT_HINT_STYLE"
+	local span="$#BUFFER $(($#BUFFER + $#POSTDISPLAY)) $_TERAT_HINT_STYLE"
 	region_highlight+=("$span")
-	_terat_correct_region+=("$span")
+	_terat_hint_region+=("$span")
 }
 
-_terat_correct_line_init() {
-	if (( $+functions[_terat_correct_orig_line_init] )); then
-		_terat_correct_orig_line_init
+_terat_hint_line_init() {
+	if (( $+functions[_terat_hint_orig_line_init] )); then
+		_terat_hint_orig_line_init
 	fi
 	if [[ -n $_terat_fix ]]; then
-		_terat_correct_paint "  [tab] $_terat_fix"
+		_terat_hint_paint "  [tab] $_terat_fix"
 	else
-		_terat_correct_unpaint
+		_terat_hint_unpaint
 		POSTDISPLAY=
 	fi
 	zle -R
 }
 
-_terat_correct_tab() {
+_terat_hint_tab() {
 	if [[ -n $_terat_fix ]]; then
 		BUFFER=$_terat_fix
 		CURSOR=${#BUFFER}
 		_terat_fix=''
-		_terat_correct_unpaint
+		_terat_hint_unpaint
 		POSTDISPLAY=
 		zle -R
 		return 0
@@ -316,17 +316,17 @@ _terat_correct_tab() {
 	zle expand-or-complete
 }
 
-_terat_correct_pre_redraw() {
+_terat_hint_pre_redraw() {
 	# Any edit invalidates the suggestion, so it never sits in front of text it
 	# no longer matches. Same rule zsh-autosuggestions applies.
 	[[ -n $_terat_fix ]] || return 0
 	_terat_fix=''
-	_terat_correct_unpaint
+	_terat_hint_unpaint
 	POSTDISPLAY=
 	zle -R
 }
 
-_terat_correct_install() {
+_terat_hint_install() {
 	# zsh-autosuggestions also uses POSTDISPLAY and Tab. It is loaded from
 	# ~/.zshrc:216 on this machine, so coexistence is not hypothetical and was
 	# measured: the hint still appears and Tab still accepts it, because this
@@ -336,33 +336,33 @@ _terat_correct_install() {
 	# than a repeated command. Nothing is refused here; the check only warns if
 	# the load order is reversed, which would leave Tab bound to autosuggest.
 	if (( $+functions[_zsh_autosuggest_start] )); then
-		typeset -g _terat_correct_saw_autosuggest=1
+		typeset -g _terat_hint_saw_autosuggest=1
 	fi
 
-	zle -N _terat_correct_tab
-	bindkey '^I' _terat_correct_tab
+	zle -N _terat_hint_tab
+	bindkey '^I' _terat_hint_tab
 
 	# Chain to an existing line-init rather than replacing it, so another plugin
 	# using the same widget keeps working.
 	if (( $+functions[zle-line-init] )); then
-		functions[_terat_correct_orig_line_init]="$functions[zle-line-init]"
+		functions[_terat_hint_orig_line_init]="$functions[zle-line-init]"
 	fi
-	zle -N _terat_correct_line_init
-	zle -N zle-line-init _terat_correct_line_init
+	zle -N _terat_hint_line_init
+	zle -N zle-line-init _terat_hint_line_init
 
-	zle -N _terat_correct_pre_redraw
-	zle -N zle-line-pre-redraw _terat_correct_pre_redraw
+	zle -N _terat_hint_pre_redraw
+	zle -N zle-line-pre-redraw _terat_hint_pre_redraw
 }
 
 # --- the hook ------------------------------------------------------------
 # Decides only. Painting is zle-line-init's job, for the reason above.
-_terat_correct_precmd() {
+_terat_hint_precmd() {
 	_terat_fix=''
-	(( TERAT_MODE )) && { _terat_correct_dbg "skip: ask mode"; return 0; }
-	(( _terat_busy )) && { _terat_correct_dbg "skip: busy"; return 0; }
+	(( TERAT_MODE )) && { _terat_hint_dbg "skip: ask mode"; return 0; }
+	(( _terat_busy )) && { _terat_hint_dbg "skip: busy"; return 0; }
 
 	local line rc cmd
-	line=$(_terat_correct_failed) || { _terat_correct_dbg "skip: no failure"; return 0; }
+	line=$(_terat_hint_failed) || { _terat_hint_dbg "skip: no failure"; return 0; }
 	rc=${line%%$'\t'*}
 	cmd=${line#*$'\t'}
 	[[ -n $cmd ]] || return 0
@@ -370,7 +370,7 @@ _terat_correct_precmd() {
 	# 130 is Ctrl-C and 141 is SIGPIPE, which is what a closed pager gives you.
 	# Warp counts both as success (refs.local/warp/crates/warp_core/src/
 	# command.rs SUCCESSFUL_EXIT_CODES), so neither raises a hint here.
-	(( rc == 130 || rc == 141 )) && { _terat_correct_dbg "skip: rc=$rc counts as success"; return 0; }
+	(( rc == 130 || rc == 141 )) && { _terat_hint_dbg "skip: rc=$rc counts as success"; return 0; }
 
 	local -a parts
 	parts=(${(z)cmd})
@@ -378,16 +378,16 @@ _terat_correct_precmd() {
 	_tc_head=${parts[1]:t}
 	_tc_rc=$rc
 	local raw
-	raw=$(_terat_correct_output 2>/dev/null)
+	raw=$(_terat_hint_output 2>/dev/null)
 	_tc_out=${(L)raw}
 
-	_terat_correct_dbg "failed rc=$rc cmd=[$cmd] head=[$_tc_head]"
+	_terat_hint_dbg "failed rc=$rc cmd=[$cmd] head=[$_tc_head]"
 
 	local fix rule
 	for rule in "${_terat_rules[@]}"; do
 		fix=$($rule 2>/dev/null)
 		if [[ -n $fix ]]; then
-			_terat_correct_dbg "  $rule -> [$fix]"
+			_terat_hint_dbg "  $rule -> [$fix]"
 			break
 		fi
 		fix=''
@@ -395,9 +395,9 @@ _terat_correct_precmd() {
 
 	if [[ -n $fix && $fix != "$cmd" ]]; then
 		_terat_fix=$fix
-		_terat_correct_dbg "fix=[$fix]"
+		_terat_hint_dbg "fix=[$fix]"
 	else
-		_terat_correct_dbg "no rule matched"
+		_terat_hint_dbg "no rule matched"
 	fi
 	return 0
 }
@@ -405,16 +405,16 @@ _terat_correct_precmd() {
 # Removes the extension from the running shell. Clearing _terat_fix or unsetting
 # TERAT_CORRECT_LOG is not enough: precmd rebuilds the flag on the very next
 # prompt. The hook, the flag and the Tab binding have to go together. Measured.
-_terat_correct_uninstall() {
-	precmd_functions=(${precmd_functions:#_terat_correct_precmd})
+_terat_hint_uninstall() {
+	precmd_functions=(${precmd_functions:#_terat_hint_precmd})
 	_terat_fix=''
-	_terat_correct_unpaint
+	_terat_hint_unpaint
 	POSTDISPLAY=
 	bindkey '^I' expand-or-complete
-	zle -D _terat_correct_tab 2>/dev/null
-	zle -D _terat_correct_line_init 2>/dev/null
-	zle -D _terat_correct_pre_redraw 2>/dev/null
-	print -r -- "terat-correct: removed from this shell"
+	zle -D _terat_hint_tab 2>/dev/null
+	zle -D _terat_hint_line_init 2>/dev/null
+	zle -D _terat_hint_pre_redraw 2>/dev/null
+	print -r -- "terat-hints: removed from this shell"
 }
 
 # How many edits away a typed command may be from a real one. Two catches a
@@ -423,5 +423,5 @@ typeset -g _TERAT_TYPO_MAX=2
 
 typeset -g _terat_fix=''
 typeset -g _tc_cmd='' _tc_head='' _tc_rc=0 _tc_out=''
-precmd_functions+=(_terat_correct_precmd)
-[[ -o interactive ]] && _terat_correct_install
+precmd_functions+=(_terat_hint_precmd)
+[[ -o interactive ]] && _terat_hint_install

@@ -1,18 +1,18 @@
-# Testing the correction extension yourself
+# Testing the hints extension yourself
 
-`extras/terat-correct.zsh` is an extension. `install.sh` ships it and adds one
+`extras/terat-hints.zsh` is an extension. `install.sh` ships it and adds one
 `source` line to `~/.zshrc`, after the terat one, so a normal install has it
 loaded in the next shell. It is on by default because it is the part people ask
 about before they have seen it work; leave it out with:
 
-    TERAT_NO_CORRECT=1 sh install.sh
+    TERAT_NO_HINTS=1 sh install.sh
 
 Uninstalling removes both the file and the line, so an install/uninstall cycle
 leaves nothing behind.
 
 ## Confirm it is active
 
-    functions _terat_correct_precmd
+    functions _terat_hint_precmd
 
 If that prints the function body, it is loaded. The line in `~/.zshrc` has to come
 after both `terat.zsh` and any `zsh-autosuggestions` line, because the two paint
@@ -23,7 +23,7 @@ appends, so that order holds on a normal install.
 
 You can source it from the checkout:
 
-    source /Users/svl/Projects/terat/extras/terat-correct.zsh
+    source /Users/svl/Projects/terat/extras/terat-hints.zsh
 
 This does not fix the ordering for you, so source it after your autosuggestions
 line.
@@ -92,7 +92,7 @@ For good, delete the `source` line and open a new terminal.
 
 In the current shell:
 
-    _terat_correct_uninstall
+    _terat_hint_uninstall
 
 That removes the prompt hook, clears the flag, and puts `^I` back to
 `expand-or-complete`, so completion keeps working and no hint reappears. I first
@@ -121,14 +121,14 @@ The only interaction is that on an empty line after a failure, the correction
 takes the ghost slot that a history match might have used. That is deliberate: a
 fresh failure is more useful than a repeated command.
 
-Load order matters. `terat-correct.zsh` must come after
+Load order matters. `terat-hints.zsh` must come after
 `zsh-autosuggestions.zsh`, because it rebinds `^I` on load.
 
 ## Turning on the decision log
 
 If something does not appear, this shows why, without guessing:
 
-    export TERAT_CORRECT_LOG=/tmp/terat-correct.log
+    export TERAT_CORRECT_LOG=/tmp/terat-hints.log
 
 Every prompt then appends either `skip: <reason>` or the rule that fired:
 

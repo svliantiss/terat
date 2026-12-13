@@ -121,9 +121,9 @@ try_get() { # <path relative to the release root>
 drop_rc() {
 	[ -f "$zshrc" ] || return 0
 	# Both lines, and each one exactly: "source .../terat.zsh" is not a
-	# substring of "source .../terat-correct.zsh", so the two removals are
+	# substring of "source .../terat-hints.zsh", so the two removals are
 	# independent and neither can leave the other behind.
-	for _drop in "source $bindir/terat.zsh" "source $bindir/terat-correct.zsh"; do
+	for _drop in "source $bindir/terat.zsh" "source $bindir/terat-hints.zsh"; do
 		grep -qF "$_drop" "$zshrc" || continue
 		grep -vF "$_drop" "$zshrc" >"$zshrc.terat.tmp" || :
 		mv "$zshrc.terat.tmp" "$zshrc"
@@ -238,7 +238,7 @@ for arg in "${1:-}" "${0:-}"; do
 		drop_keybind
 		rm -f "$bindir/terat" "$bindir/terat.zsh" "$bindir/terat.lua" \
 			"$bindir/terat-trace.awk" "$bindir/terat-trace.js" \
-			"$bindir/terat-correct.zsh"
+			"$bindir/terat-hints.zsh"
 		drop_rex
 		# The conversations are the user's, not the program's: say how many were
 		# there rather than deleting them silently, and keep the directory itself
@@ -274,23 +274,23 @@ get terat-trace.awk >"$tmp/terat-trace.awk" 2>/dev/null || :
 get terat-trace.js >"$tmp/terat-trace.js" 2>/dev/null || :
 spin_stop
 
-# The correction hints extension ships by default: after a failed command it
+# The terat hints extension ships by default: after a failed command it
 # leaves a one-Tab hint on the prompt line, which is the part of terat people
-# ask about before they have seen it work. TERAT_NO_CORRECT=1 leaves it out for
+# ask about before they have seen it work. TERAT_NO_HINTS=1 leaves it out for
 # anyone who does not want another line in their .zshrc.
-want_correct=1
-[ -n "${TERAT_NO_CORRECT:-}" ] && want_correct=''
-if [ -n "$want_correct" ]; then
-	spin_start 'downloading correction hints'
-	try_get extras/terat-correct.zsh >"$tmp/terat-correct.zsh" 2>/dev/null || want_correct=''
-	if [ -n "$want_correct" ]; then
+want_hints=1
+[ -n "${TERAT_NO_HINTS:-}" ] && want_hints=''
+if [ -n "$want_hints" ]; then
+	spin_start 'downloading terat hints'
+	try_get extras/terat-hints.zsh >"$tmp/terat-hints.zsh" 2>/dev/null || want_hints=''
+	if [ -n "$want_hints" ]; then
 		# A truncated or error page must not be installed and then sourced.
-		grep -q '_terat_correct_precmd' "$tmp/terat-correct.zsh" 2>/dev/null || want_correct=''
+		grep -q '_terat_hint_precmd' "$tmp/terat-hints.zsh" 2>/dev/null || want_hints=''
 	fi
 	spin_stop
 	# Say so rather than skipping in silence: this is on by default, so a
 	# release without it should not look like a normal install.
-	[ -n "$want_correct" ] || say "correction hints are not in this release; skipping them"
+	[ -n "$want_hints" ] || say "terat hints are not in this release; skipping them"
 fi
 
 spin_start 'checking the download'
@@ -316,9 +316,9 @@ if [ -s "$tmp/terat-trace.js" ]; then
 	chmod 644 "$tmp/terat-trace.js"
 	mv "$tmp/terat-trace.js" "$bindir/terat-trace.js"
 fi
-if [ -n "$want_correct" ] && [ -s "$tmp/terat-correct.zsh" ]; then
-	chmod 644 "$tmp/terat-correct.zsh"
-	mv "$tmp/terat-correct.zsh" "$bindir/terat-correct.zsh"
+if [ -n "$want_hints" ] && [ -s "$tmp/terat-hints.zsh" ]; then
+	chmod 644 "$tmp/terat-hints.zsh"
+	mv "$tmp/terat-hints.zsh" "$bindir/terat-hints.zsh"
 fi
 
 spin_stop
@@ -338,12 +338,12 @@ if command -v zsh >/dev/null 2>&1; then
 	# was already in the file. That order is required: the extension paints its
 	# hint over the same prompt region, so loading it first lets
 	# zsh-autosuggestions paint over it and the hint never appears.
-	if [ -s "$bindir/terat-correct.zsh" ]; then
-		if [ -f "$zshrc" ] && grep -qF "source $bindir/terat-correct.zsh" "$zshrc"; then
+	if [ -s "$bindir/terat-hints.zsh" ]; then
+		if [ -f "$zshrc" ] && grep -qF "source $bindir/terat-hints.zsh" "$zshrc"; then
 			:
 		else
-			printf 'source %s\n' "$bindir/terat-correct.zsh" >>"$zshrc"
-			say "correction hints added to $zshrc"
+			printf 'source %s\n' "$bindir/terat-hints.zsh" >>"$zshrc"
+			say "terat hints added to $zshrc"
 		fi
 	fi
 else
