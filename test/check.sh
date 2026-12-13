@@ -498,10 +498,11 @@ resp() {
 	printf 'HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nconnection: close\r\n\r\n'
 	printf '%s' '{"object":"list","data":[{"id":"plain/model","capabilities":{"input_modalities":["text"]}},{"id":"sees/model","capabilities":{"input_modalities":["text","image"]}},{"id":"bare/model"}]}'
 }
-i=0
-while [ \$i -lt 4 ]; do
+# Until killed, not a fixed count: the count used to be the number of requests
+# the tests happened to make, so adding a check made the extra request fail
+# against a server that had already exited.
+while :; do
 	resp | nc $nc_listen >/dev/null 2>&1
-	i=\$((i + 1))
 done
 SH
 	chmod +x /tmp/modelsrv.sh
@@ -520,13 +521,20 @@ text	bare/model'
 	terat models sees >/tmp/mfilt.txt 2>&1
 	[ "$(cat /tmp/mfilt.txt)" = "vision	sees/model" ] ||
 		fail "terat models filter is wrong: [$(cat /tmp/mfilt.txt)]"
-	# --list is the endpoint's own JSON, whole. It must not be the formatted
-	# list wrapped differently, or "what fields does the endpoint actually
-	# return" cannot be answered from it.
+	# --list is the endpoint's own JSON, whole and indented: a router returns the
+	# same thing on one 80KB line, which is not reading. It must still be the
+	# endpoint's JSON and not the formatted list, or "what fields does the
+	# endpoint actually return" cannot be answered from it.
 	terat models --list >/tmp/mraw.txt 2>&1
 	[ "$(head -c 1 /tmp/mraw.txt)" = '{' ] ||
-		fail "terat models --list did not return the raw JSON: [$(head -c 120 /tmp/mraw.txt)]"
-	grep -q '"object":"list"' /tmp/mraw.txt ||
+		fail "terat models --list did not return the endpoint JSON: [$(head -c 120 /tmp/mraw.txt)]"
+	[ "$(wc -l </tmp/mraw.txt | tr -d ' ')" -gt 3 ] ||
+		fail "terat models --list is still one line, so it cannot be read: [$(head -c 120 /tmp/mraw.txt)]"
+	case $(sed -n 2p /tmp/mraw.txt) in
+	'  "'*) ;;
+	*) fail "terat models --list is not indented: [$(sed -n 2p /tmp/mraw.txt)]" ;;
+	esac
+	grep -q '"object": "list"' /tmp/mraw.txt ||
 		fail "terat models --list dropped part of the endpoint JSON"
 	grep -q 'sees/model' /tmp/mraw.txt ||
 		fail "terat models --list lost the model ids"
@@ -549,6 +557,17 @@ CSH
 	grep -q 'Authorization: Bearer sk-probe-key' "$D/netlog/args.txt" ||
 		fail "terat models did not send the configured key: [$(cat "$D/netlog/args.txt" 2>/dev/null)]"
 	note="$note+models-list"
+	# TERAT_URL in the environment, with no settings file: models used to read
+	# only the settings file and report "no endpoint" on a shell that had one.
+	_saved=$XDG_CONFIG_HOME
+	XDG_CONFIG_HOME=$(mktemp -d)
+	export XDG_CONFIG_HOME
+	TERAT_URL="http://127.0.0.1:$port/v1" terat models >/tmp/menv.txt 2>&1
+	grep -q 'plain/model' /tmp/menv.txt ||
+		fail "terat models ignored TERAT_URL: [$(head -2 /tmp/menv.txt)]"
+	rm -rf "$XDG_CONFIG_HOME"
+	XDG_CONFIG_HOME=$_saved
+	export XDG_CONFIG_HOME
 	kill $srvpid 2>/dev/null
 	wait $srvpid 2>/dev/null
 	XDG_CONFIG_HOME=$(mktemp -d)

@@ -757,7 +757,7 @@ credentials and terat writes nothing, which is why a fresh install just works.
 ```sh
 terat --version             # the release, for a bug report
 terat models                # what it serves, one per line, vision or text
-terat models --list         # the endpoint's own JSON, whole and unedited
+terat models --list         # the endpoint's own JSON, whole and indented
 terat config                # url, model, and key=(set)
 ```
 
@@ -772,10 +772,11 @@ guessed. The first column is not decoration: a text-only model drops an attached
 image before the request is sent, so knowing which ids can see a screenshot is what
 makes `terat @shot.png "what is this?"` worth typing.
 
-`terat models --list` prints the response exactly as the endpoint sent it, with no
-parsing, so the field names are visible before you pick an id. It is the answer to
-"what does this endpoint actually return", which the one-per-line view cannot
-answer.
+`terat models --list` prints the response as it arrived, indented so it can be
+read: nothing added, nothing dropped, numbers copied rather than re-formatted. It
+is the answer to "what does this endpoint actually return", which the one-per-line
+view cannot answer, and a router returns that answer on a single line of 80KB
+otherwise.
 
 Settings live in `~/.config/terat/settings` (mode `600`), one `key=value` per line.
 `terat set key` never echoes the key back. `terat set` writes a file and exits, so
