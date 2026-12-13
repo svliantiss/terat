@@ -1422,6 +1422,16 @@ case $pi_cmd in
 *'{}'*) q_in_argv=1 ;;
 *) q_in_argv='' ;;
 esac
+# The two greps in done_yet look for pi's `--mode json` markers. Every other
+# harness prints plain text, so on those they could only ever fail: two
+# processes per poll to learn nothing. Only ask when the protocol is in use.
+case $pi_cmd in
+*'--mode json'*) json_stream=1 ;;
+*) json_stream='' ;;
+esac
+# Filled in by done_yet from the harness's own first line when the protocol
+# is not known from the command: 1 means JSON markers, 2 means plain text.
+json_seen=''
 
 terat_sys='You answer one question per run inside a terminal. The message is the
 question first, then context that has already happened: the working directory,
@@ -1562,7 +1572,7 @@ stop_child() {
 
 tmp_files() {
 	rm -f "$tmp" "$tmp.err" "$tmp.to" "$tmp.stop" "$tmp.stopped" "$tmp.attach" \
-		"$tmp.files" "$tmp.uniq"
+		"$tmp.files" "$tmp.uniq" "$tmp.mark"
 	[ -n "${terat_generated:-}" ] && rm -rf "$terat_generated" 2>/dev/null
 	[ -n "${terat_mcp_file:-}" ] && rm -f "$terat_mcp_file" 2>/dev/null
 	return 0
@@ -1633,7 +1643,14 @@ spin() {
 			# sleep that does not take fractions.
 			if [ "$elapsed" -lt 100 ]; then
 				nap_ms=5
-				sleep 0.005 2>/dev/null || sleep 1
+				# A spawned sleep costs about 1.5ms here, so the first look is
+				# cheaper at 1ms than at 5ms: the floor is the spawn, not the nap.
+				if [ "$elapsed" -lt 20 ]; then
+					nap_ms=1
+					sleep 0.001 2>/dev/null || sleep 0.005 2>/dev/null || sleep 1
+				else
+					sleep 0.005 2>/dev/null || sleep 1
+				fi
 			elif [ "$elapsed" -lt 1200 ]; then
 				nap_ms=20
 				sleep 0.02 2>/dev/null || sleep 1
@@ -1646,13 +1663,24 @@ spin() {
 	done
 }
 
+# A version number that moves when the harness writes, without a process.
+#
+# This used to be `wc -c`: one spawn per poll, and a streaming harness makes a
+# poll every 100ms for the whole answer, so a ten second turn paid a hundred
+# processes to learn that the file had grown. Comparing the file's mtime against
+# a marker it also writes is two builtins and no spawn at all.
+#
+# The timestamp granularity is the risk: on a filesystem with one second
+# timestamps a write is invisible until the second turns over. That is bounded
+# and harmless here, because the grace period in done_yet is 4000ms: a file
+# being written every second still never looks quiet for four.
+arr_version=0
 arrived() {
-	# `wc -c | tr -d ' '` spent a second process on every poll just to strip
-	# leading blanks, and this runs for the whole answer. Word splitting does
-	# the same job with no process at all.
-	_n=$(wc -c <"$tmp" 2>/dev/null)
-	set -- ${_n:-0}
-	printf '%s' "${1:-0}"
+	if [ "$tmp" -nt "$tmp.mark" ]; then
+		: >"$tmp.mark"
+		arr_version=$((arr_version + 1))
+	fi
+	printf '%s' "$arr_version"
 }
 
 done_yet() {
@@ -1660,8 +1688,22 @@ done_yet() {
 	# greps and the wc below were three processes to learn nothing. `-s` is a
 	# builtin.
 	[ -s "$tmp" ] || { last=0; g=0; return 1; }
-	grep -q '"type":"agent_end"' "$tmp" 2>/dev/null && return 0
-	grep -q '"type":"session"' "$tmp" 2>/dev/null && return 1
+	# Once per run, work out which protocol this harness speaks, from its first
+	# complete line. `read` is a builtin; the marker greps below are not, and on
+	# a plain-text harness they could only ever fail. json_seen: empty unknown,
+	# 1 JSON, 2 plain text.
+	if [ -z "$json_seen" ] && [ -z "$json_stream" ]; then
+		if IFS= read -r _dy <"$tmp" 2>/dev/null; then
+			case $_dy in
+			'{'*) json_seen=1 ;;
+			*) json_seen=2 ;;
+			esac
+		fi
+	fi
+	if [ -n "$json_stream" ] || [ "$json_seen" = 1 ]; then
+		grep -q '"type":"agent_end"' "$tmp" 2>/dev/null && return 0
+		grep -q '"type":"session"' "$tmp" 2>/dev/null && return 1
+	fi
 	size=$(arrived)
 	[ "$size" -gt 0 ] || { last=0; g=0; return 1; }
 	[ "$size" = "$last" ] || { last=$size; g=0; return 1; }
@@ -1759,6 +1801,9 @@ ctx_attached=''
 	[ -n "$ctx_attached" ] && { printf 'Attached files:\n'; cat "$tmp.attach"; }
 } | run_harness >"$tmp" 2>"$tmp.err" &
 pid=$!
+# The marker the change check compares against. Creating it after the harness
+# starts would race the first write, so it is made before.
+: >"$tmp.mark"
 idle=0
 (
 	while [ ! -e "$tmp.stop" ]; do
