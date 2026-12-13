@@ -27,8 +27,14 @@ now_ms() {
 	esac
 	printf '%s' "$_terat_t"
 }
-started=$(now_ms)
-mkdir -p "${thread%/*}" 2>/dev/null
+# The start time is only used to draw a trace timeline, and `now_ms` forks a
+# `date`: 6ms on every question for a number nobody reads unless tracing is on.
+# It is captured where tracing is decided instead.
+started=''
+
+# mkdir is a process: only pay for it when the directory is not there, which
+# after the first run it always is.
+[ -d "${thread%/*}" ] || mkdir -p "${thread%/*}" 2>/dev/null
 
 terat_cfg=${TERAT_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/terat/settings}
 agents='pi claude codex opencode grok zerostack dsh fast-acp'
@@ -121,7 +127,7 @@ cfg_get() {
 }
 
 cfg_set() {
-	mkdir -p "${terat_cfg%/*}" 2>/dev/null
+	[ -d "${terat_cfg%/*}" ] || mkdir -p "${terat_cfg%/*}" 2>/dev/null
 	if [ -f "$terat_cfg" ]; then
 		cfg_in=$terat_cfg
 	else
@@ -1210,6 +1216,7 @@ if [ "$trace_want" = 1 ] && [ -z "${TERAT_TRACE_ID:-}" ]; then
 	esac
 fi
 if [ "$trace_want" != off ] && [ -n "${TERAT_TRACE_ID:-}" ]; then
+	started=$(now_ms)
 	trace_span=${TERAT_TRACE_SPAN:-$(od -An -tx1 -N8 /dev/urandom 2>/dev/null | tr -d ' \n')}
 	case $trace_span in
 	????????????????) ;;
@@ -1504,7 +1511,10 @@ for a in "$@"; do
 	esac
 done
 q=${q# }
-awk '!seen[$0]++' "$tmp.files" >"$tmp.uniq" 2>/dev/null
+# Nothing attached is the common case, and an awk over an empty file is a process
+# spawned to do nothing. The empty file has to exist for the redirect below.
+: >"$tmp.uniq"
+[ -s "$tmp.files" ] && awk '!seen[$0]++' "$tmp.files" >"$tmp.uniq" 2>/dev/null
 : >"$tmp.attach"
 attach_total=0
 while IFS= read -r f; do
@@ -1604,22 +1614,11 @@ spin() {
 	spin_draw '\033[?25l'
 	while kill -0 "$pid" 2>/dev/null; do
 		for f in $frames; do
-			# A short answer arrives well inside a second, and at the draw rate
-			# the loop slept a whole frame before anything looked at it, which
-			# added that frame to every answer. Poll at 20ms while an answer is
-			# still likely imminent, then return to 100ms so a long turn does
-			# not spend its time spawning sleeps. Measured on this machine: an
-			# instant answer went from 160ms to 78ms, against a 75ms floor with
-			# no spinner at all, and a 10s turn cost 1.2s of CPU instead of 0.7s.
-			# The loop still supervises: done_yet runs once per frame either way.
-			if [ "$elapsed" -lt 1200 ]; then
-				nap_ms=20
-				sleep 0.02 2>/dev/null || sleep 1
-			else
-				nap_ms=100
-				sleep 0.1 2>/dev/null || sleep 1
-			fi
-			elapsed=$((elapsed + nap_ms))
+			# Look before sleeping. The loop used to sleep first and check
+			# second, so a harness that had already exited still paid one frame
+			# for an animation nobody would see: 20ms of every instant answer,
+			# which is a third of the whole run. Nothing here is drawn until
+			# there is something to wait for.
 			kill -0 "$pid" 2>/dev/null || return 0
 			spin_draw "\r\033[K$f "
 			if done_yet; then
@@ -1627,6 +1626,22 @@ spin() {
 				stop_child
 				return 0
 			fi
+			# Ramp the interval up, because the cost of being wrong is paid
+			# once: a harness that exits in 2ms was detected 5ms late instead of
+			# 20ms, and a turn that runs for a second still spends only its first
+			# 100ms at the short interval. `|| sleep 1` is the old fallback for a
+			# sleep that does not take fractions.
+			if [ "$elapsed" -lt 100 ]; then
+				nap_ms=5
+				sleep 0.005 2>/dev/null || sleep 1
+			elif [ "$elapsed" -lt 1200 ]; then
+				nap_ms=20
+				sleep 0.02 2>/dev/null || sleep 1
+			else
+				nap_ms=100
+				sleep 0.1 2>/dev/null || sleep 1
+			fi
+			elapsed=$((elapsed + nap_ms))
 		done
 	done
 }
@@ -1641,6 +1656,10 @@ arrived() {
 }
 
 done_yet() {
+	# Nothing written yet is the state of most polls at the start, and the two
+	# greps and the wc below were three processes to learn nothing. `-s` is a
+	# builtin.
+	[ -s "$tmp" ] || { last=0; g=0; return 1; }
 	grep -q '"type":"agent_end"' "$tmp" 2>/dev/null && return 0
 	grep -q '"type":"session"' "$tmp" 2>/dev/null && return 1
 	size=$(arrived)
@@ -1662,13 +1681,31 @@ tool_busy() {
 
 here() {
 	printf 'Where: %s\n' "$PWD"
-	names=$(ls 2>/dev/null)
-	[ -n "$names" ] || names=$(ls -A 2>/dev/null)
-	[ -n "$names" ] || return 0
-	total=$(printf '%s\n' "$names" | wc -l | tr -d ' ')
-	names=$(printf '%s\n' "$names" | head -n "${TERAT_LIST:-20}" | tr '\n' ' ')
-	names=${names% }
-	[ "$total" -gt "${TERAT_LIST:-20}" ] && names="$names... ($total in all)"
+	# This was `ls`, `wc -l`, `head -n`, `tr` and `tr`: five processes to list a
+	# directory, count it, cut it to twenty and join it with spaces. Globbing and
+	# a while loop are builtins, so it costs nothing. `set --` is local to a
+	# function in POSIX sh, so the caller's arguments are untouched.
+	set -- *
+	if [ ! -e "$1" ] && [ ! -L "$1" ]; then
+		# Only dotfiles in here, which is when `ls` fell back to -A.
+		set --
+		for _g in .[!.]* ..?*; do
+			[ -e "$_g" ] || [ -L "$_g" ] || continue
+			set -- "$@" "$_g"
+		done
+		[ "$#" -gt 0 ] || return 0
+	fi
+	total=$#
+	limit=${TERAT_LIST:-20}
+	names=''
+	_seen=0
+	for _g in "$@"; do
+		_seen=$((_seen + 1))
+		[ "$_seen" -gt "$limit" ] && break
+		names="$names $_g"
+	done
+	names=${names# }
+	[ "$total" -gt "$limit" ] && names="$names... ($total in all)"
 	printf 'Here: %s\n' "$names"
 	printf '\n'
 }
@@ -1787,7 +1824,14 @@ answer() {
 			next
 		}
 		NF && !/^[[:space:]]*\{[[:space:]]*"role":/ && !/^\{/ && !/^\}/ { plain = plain $0 "\n" }
-		END { if (plain != "") printf "%s", plain; else if (last != "") printf "%s\n", last }
+		# Leading blank lines were stripped by a second awk in the caller. Doing
+		# it here saves a process on every answer, and `plain` cannot start with
+		# one because only non-empty lines are appended to it.
+		END {
+			sub(/^\n+/, "", last)
+			if (plain != "") printf "%s", plain
+			else if (last != "") printf "%s\n", last
+		}
 	'
 }
 
@@ -1804,6 +1848,7 @@ trace_ask() {
 		printf 'terat: no trace was sent for this question\n' >&2
 		return 0
 	fi
+	[ -n "$started" ] || started=$(now_ms)
 	trace=$trace_id
 	[ -n "$trace" ] || trace=$(od -An -tx1 -N16 /dev/urandom 2>/dev/null | tr -d ' \n')
 	case $trace in
@@ -1867,7 +1912,6 @@ if [ ! -s "$tmp" ]; then
 fi
 
 ans=$(answer <"$tmp")
-ans=$(printf '%s\n' "$ans" | awk 'f { print; next } NF { f = 1; print }')
 label() {
 	case ${ans%%[![:space:]]*} in
 	'') printf '%s: %s\n' "${TERAT_NAME:-Pi}" "$ans" ;;

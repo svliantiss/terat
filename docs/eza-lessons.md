@@ -94,8 +94,9 @@ been installed for it.
 #!/bin/sh
 ```
 
-The cost is real and measured elsewhere: 29 process spawns per answer, and about
-3.6 ms per spawn on this machine. eza pays a compiler once; terat pays the kernel
+The cost is real and measured elsewhere: terat's own hot path now spawns one
+process for an answered question, where it used to spawn 29. See
+[`docs/speed.md`](speed.md). eza pays a compiler once; terat pays the kernel
 every time. That trade is deliberate, and `docs/fx-performance.md` records what it
 buys and what it costs. It is not something to "fix" by adding a runtime.
 

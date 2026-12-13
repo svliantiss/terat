@@ -887,6 +887,8 @@ the code is wrong** — see [the rule](CONTRIBUTING.md#the-rule).
 - [`docs/eza-lessons.md`](docs/eza-lessons.md): what eza's replacement of `ls`
   teaches, the four lessons that transfer, and why replacing the shell is the
   one lesson it does not teach
+- [`docs/speed.md`](docs/speed.md): what a question costs, and the five
+  changes that took it from 70ms to 39ms
 - [`docs/zerostack-review.md`](docs/zerostack-review.md): wiring a seventh agent
   (`ZS_CONFIG_DIR`, an undocumented variable), what it measured, and why a
   faster agent is not a faster terat

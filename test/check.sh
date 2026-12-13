@@ -2553,8 +2553,13 @@ PYX
 	# anything looks at it. The loop used to sleep first and check second, so
 	# every answer paid one frame, ~100ms here. Median of five, after a warmup,
 	# because a cold first run costs several hundred ms in page cache alone.
-	# Measured bands over six independent trials: pre-fix 160-173ms, fixed
-	# 97-120ms, floor with no spinner at all 75ms. 140ms sits between them.
+	#
+	# The threshold was 140 when the fixed loop measured 97-120ms. It grew a
+	# third fix: the loop now looks before it sleeps, the first nap is 5ms
+	# instead of 20ms, and done_yet returns on a bare `-s` while nothing has been
+	# written. Measured bands, same construct, same machine, interleaved:
+	# before 90-120ms (median 98), after 57-63ms (median 59). 80 sits between
+	# them, so this fails if any of the three comes back.
 	cat >"$D/quick.sh" <<'QSH'
 #!/bin/sh
 cat >/dev/null
@@ -2571,7 +2576,7 @@ QSH
 	done
 	# shellcheck disable=SC2086
 	qmed=$(printf '%s\n' $qt | sort -n | sed -n '3p')
-	[ "${qmed:-99999}" -lt 140 ] ||
+	[ "${qmed:-99999}" -lt 80 ] ||
 		fail "an instant answer took ${qmed}ms; the spinner is sleeping before it checks"
 	note="$note+spin-latency"
 
