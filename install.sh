@@ -120,10 +120,14 @@ try_get() { # <path relative to the release root>
 
 drop_rc() {
 	[ -f "$zshrc" ] || return 0
-	# Both lines, and each one exactly: "source .../terat.zsh" is not a
-	# substring of "source .../terat-hints.zsh", so the two removals are
-	# independent and neither can leave the other behind.
-	for _drop in "source $bindir/terat.zsh" "source $bindir/terat-hints.zsh"; do
+	# Every line, and each one exactly: "source .../terat.zsh" is not a substring
+	# of "source .../terat-hints.zsh", so the removals are independent and none can
+	# leave another behind. terat-correct.zsh is the name the extension had before
+	# it was called hints: a machine that installed the previous release still
+	# sources it, and upgrading used to leave both files loaded at once, one of
+	# them 427 lines of dead code bound to the same keys.
+	for _drop in "source $bindir/terat.zsh" "source $bindir/terat-hints.zsh" \
+		"source $bindir/terat-correct.zsh"; do
 		grep -qF "$_drop" "$zshrc" || continue
 		grep -vF "$_drop" "$zshrc" >"$zshrc.terat.tmp" || :
 		mv "$zshrc.terat.tmp" "$zshrc"
@@ -238,7 +242,7 @@ for arg in "${1:-}" "${0:-}"; do
 		drop_keybind
 		rm -f "$bindir/terat" "$bindir/terat.zsh" "$bindir/terat.lua" \
 			"$bindir/terat-trace.awk" "$bindir/terat-trace.js" \
-			"$bindir/terat-hints.zsh"
+			"$bindir/terat-hints.zsh" "$bindir/terat-correct.zsh"
 		drop_rex
 		# The conversations are the user's, not the program's: say how many were
 		# there rather than deleting them silently, and keep the directory itself
@@ -320,8 +324,19 @@ if [ -n "$want_hints" ] && [ -s "$tmp/terat-hints.zsh" ]; then
 	chmod 644 "$tmp/terat-hints.zsh"
 	mv "$tmp/terat-hints.zsh" "$bindir/terat-hints.zsh"
 fi
-
 spin_stop
+# The extension was called terat-correct.zsh before it was called hints. An
+# upgrade left that file in place, sourced by a .zshrc line this installer used
+# to ignore, so two copies loaded every prompt. Removing it is the other half of
+# the rename; the .zshrc line is dropped further down.
+#
+# After spin_stop, not before: saying it while the spinner is still drawing glued
+# the message onto the frame, so the drawn line was 95 columns in a 30 column
+# pane and wrapped. The suite caught it in a narrow pty.
+if [ -f "$bindir/terat-correct.zsh" ]; then
+	rm -f "$bindir/terat-correct.zsh"
+	say "removed $bindir/terat-correct.zsh, the old name for the hints extension"
+fi
 "$bindir/terat" --version >/dev/null 2>&1 ||
 	die "$bindir/terat will not run"
 
@@ -338,6 +353,14 @@ if command -v zsh >/dev/null 2>&1; then
 	# was already in the file. That order is required: the extension paints its
 	# hint over the same prompt region, so loading it first lets
 	# zsh-autosuggestions paint over it and the hint never appears.
+	# An upgrade from the release that called it terat-correct.zsh leaves that
+	# line behind, and it would load a second copy of the extension. The file is
+	# gone by now, so the line is dead either way: take it out here.
+	if [ -f "$zshrc" ] && grep -qF "source $bindir/terat-correct.zsh" "$zshrc"; then
+		grep -vF "source $bindir/terat-correct.zsh" "$zshrc" >"$zshrc.terat.tmp" || :
+		mv "$zshrc.terat.tmp" "$zshrc"
+		say "removed the old terat-correct.zsh line from $zshrc"
+	fi
 	if [ -s "$bindir/terat-hints.zsh" ]; then
 		if [ -f "$zshrc" ] && grep -qF "source $bindir/terat-hints.zsh" "$zshrc"; then
 			:
@@ -397,7 +420,7 @@ PATH=$_terat_path
 export PATH
 unset _p _terat_path
 if [ -n "$found" ]; then
-	say "agents:$found  (one key, six agents: terat set key)"
+	say "agents:$found  (one key, seven agents: terat set key)"
 	case " $found " in
 	*' pi '*) ;;
 	*) say "pi is the default and is not installed: use terat claude 'q', or pick one with terat set agent" ;;

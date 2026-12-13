@@ -2000,7 +2000,7 @@ rm -rf /tmp/ihm_nogh && mkdir -p /tmp/ihm_nogh
 HOME=/tmp/ihm_nogh TERAT_SRC_DIR="$D" sh "$D/install.sh" >/dev/null 2>&1
 [ -e /tmp/ihm_nogh/.config/ghostty/config ] &&
 	fail "install.sh invented a Ghostty config where none existed"
-grep -q 'one key, six agents' /tmp/ihm.log ||
+grep -q 'one key, seven agents' /tmp/ihm.log ||
 	fail "install.sh did not say that one key covers every agent"
 # The terat hints extension ships by default. It has to be installed, and
 # sourced AFTER terat.zsh, because it paints over the same prompt region that
@@ -2076,10 +2076,10 @@ PATH=/usr/bin:/bin HOME=/tmp/ihm_noagent TERAT_BIN=/tmp/ihm_noagent/bin \
 	fail "install.sh failed with no agents present"
 grep -q 'no agent found' /tmp/ihm_noagent.log ||
 	fail "install.sh claimed an agent on a machine with none"
-# `one key, six agents` belongs to the branch that found an agent. Printing it
+# `one key, seven agents` belongs to the branch that found an agent. Printing it
 # while also saying none was found is the contradiction this guards.
-grep -q 'one key, six agents' /tmp/ihm_noagent.log &&
-	fail "install.sh advertised one key for six agents while also saying no agent was found"
+grep -q 'one key, seven agents' /tmp/ihm_noagent.log &&
+	fail "install.sh advertised one key for seven agents while also saying no agent was found"
 grep -qF 'export PATH="$HOME/bin:$PATH"' /tmp/ihm_noagent.log ||
 	fail "install.sh did not name the real install dir in its PATH hint; log was [$(grep 'not on PATH' /tmp/ihm_noagent.log | tr '\n' '|')]"
 grep -qF 'export PATH="$HOME/.local/bin:$PATH"' /tmp/ihm_noagent.log &&
@@ -2323,6 +2323,26 @@ grep -q 'cannot do thinking level xhigh' /tmp/thk/cx.out ||
 XDG_CONFIG_HOME=/tmp/thk/home sh "$D/terat" set think loud >/dev/null 2>&1 &&
 	fail "terat set think accepted a level that does not exist"
 note="$note+thinking"
+
+# Upgrading from the release that called the extension terat-correct.zsh. The
+# rename left that file and its .zshrc line in place, so both extensions loaded
+# on every prompt: two hooks in precmd_functions, one of them 427 lines of dead
+# code holding the same keybinding.
+rm -rf /tmp/upg && mkdir -p /tmp/upg/.local/bin
+printf '# old extension\n_terat_correct_precmd() { :; }\nprecmd_functions+=(_terat_correct_precmd)\n' \
+	>/tmp/upg/.local/bin/terat-correct.zsh
+printf '# old shell file\n' >/tmp/upg/.local/bin/terat.zsh
+printf '# mine\nsource /tmp/upg/.local/bin/terat.zsh\nsource /tmp/upg/.local/bin/terat-correct.zsh\n' \
+	>/tmp/upg/.zshrc
+HOME=/tmp/upg TERAT_SRC_DIR="$D" sh "$D/install.sh" >/tmp/upg.log 2>&1 ||
+	fail "upgrading over the previous release failed: $(tr '\n' '|' </tmp/upg.log)"
+grep -q 'terat-correct.zsh' /tmp/upg/.zshrc &&
+	fail "upgrade left the old terat-correct.zsh line in .zshrc: [$(grep terat /tmp/upg/.zshrc | tr '\n' ' ')]"
+[ -f /tmp/upg/.local/bin/terat-correct.zsh ] &&
+	fail "upgrade left the old terat-correct.zsh file installed"
+grep -qF "source /tmp/upg/.local/bin/terat-hints.zsh" /tmp/upg/.zshrc ||
+	fail "upgrade did not source the hints extension"
+note="$note+upgrade-rename"
 
 # The install command in the README ends in `&& exec zsh`, and it has to work:
 # the installer appends a source line to ~/.zshrc that the shell running it has
