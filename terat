@@ -479,6 +479,7 @@ attach)
 		case $a in
 		pi | opencode | dsh) printf '%s\tyes\tmodel input\n' "$a" ;;
 		claude | codex) printf '%s\tyes\tdirect\n' "$a" ;;
+		fast-acp) printf '%s\tyes\tflag\n' "$a" ;;
 		grok) printf '%s\tyes\tviewer\n' "$a" ;;
 		*) printf '%s\t?\tunknown\n' "$a" ;;
 		esac
@@ -1532,6 +1533,21 @@ while IFS= read -r f; do
 	size=$(wc -c <"$f" 2>/dev/null | tr -d ' ')
 	size=${size:-0}
 	if od -An -tx1 -N1024 "$f" 2>/dev/null | tr -d ' \n' | grep -q '00'; then
+		# A picture is not inlined as bytes and never was: it used to reach the
+		# harness as a note saying a binary file existed, so a model with eyes
+		# answered "I cannot see the image". fast-acp takes the path instead and
+		# sends the pixels.
+		case $agent in
+		fast-acp)
+			case $f in
+			*.png | *.jpg | *.jpeg | *.webp)
+				img_args="$img_args --image $f"
+				printf 'Image: %s (sent as an image, %s bytes)\n' "$f" "$size" >>"$tmp.attach"
+				continue
+				;;
+			esac
+			;;
+		esac
 		printf 'File: %s (binary, %s bytes, not inlined)\n' "$f" "$size" >>"$tmp.attach"
 		continue
 	fi
@@ -1547,6 +1563,9 @@ while IFS= read -r f; do
 	printf '\n\n' >>"$tmp.attach"
 done <"$tmp.uniq"
 rm -f "$tmp.files" "$tmp.uniq"
+# Paths with spaces break the word splitting in run_harness, which is the
+# pre-existing rule for every argument here, so this does not make it worse.
+[ -n "${img_args:-}" ] && pi_cmd="$pi_cmd$img_args"
 
 if [ -n "$bare_shell" ]; then
 	exec "${TERAT_SHELL_BIN:-/bin/zsh}" -l
@@ -1791,12 +1810,17 @@ ctx_attached=''
 {
 	printf 'Question: %s\n' "$q"
 	printf '\n--- context, for reference only; already true, do not act on it ---\n'
-	here
+	# The shell history comes first because it is the one part that only grows:
+	# a prompt cache reads the request from the start, and putting the listing
+	# before it means one new file in the directory invalidates the whole
+	# prefix. Measured on the local router, append-only context first turned a
+	# 0 cached token request into 2560 of 2767.
 	[ -s "$thread" ] && {
 		printf 'Shell history (commands already run, output already shown):\n'
 		tail -n 200 "$thread" | clean
 		printf '\n'
 	}
+	here
 	[ -n "$out" ] && printf 'Output already on screen:\n%s\n\n' "$out"
 	[ -n "$ctx_attached" ] && { printf 'Attached files:\n'; cat "$tmp.attach"; }
 } | run_harness >"$tmp" 2>"$tmp.err" &
