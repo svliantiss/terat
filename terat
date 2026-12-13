@@ -86,9 +86,9 @@ is_agent() { agent_cmd "$1" >/dev/null 2>&1; }
 # five processes on every question, about 18ms of a 97ms run, which is the
 # largest avoidable cost in terat. One pass into shell variables costs nothing:
 # `read` is a builtin, so this is the file open and five comparisons.
-cfg_agent='' cfg_url='' cfg_key='' cfg_model='' cfg_trace=''
+cfg_agent='' cfg_url='' cfg_key='' cfg_model='' cfg_trace='' cfg_think=''
 cfg_load() {
-	cfg_agent='' cfg_url='' cfg_key='' cfg_model='' cfg_trace=''
+	cfg_agent='' cfg_url='' cfg_key='' cfg_model='' cfg_trace='' cfg_think=''
 	[ -f "$terat_cfg" ] || return 0
 	while IFS= read -r _cfg || [ -n "$_cfg" ]; do
 		case $_cfg in
@@ -99,6 +99,7 @@ cfg_load() {
 			key) cfg_key=${_cfg#*=} ;;
 			model) cfg_model=${_cfg#*=} ;;
 			trace) cfg_trace=${_cfg#*=} ;;
+			think) cfg_think=${_cfg#*=} ;;
 			esac ;;
 		esac
 	done <"$terat_cfg"
@@ -113,6 +114,7 @@ cfg_get() {
 	key) printf '%s\n' "$cfg_key" ;;
 	model) printf '%s\n' "$cfg_model" ;;
 	trace) printf '%s\n' "$cfg_trace" ;;
+	think) printf '%s\n' "$cfg_think" ;;
 	esac
 }
 
@@ -288,7 +290,7 @@ set)
 			printf 'agent=%s (but `%s` is not on PATH yet)\n' "$val" "$bin"
 		fi
 		exit 0 ;;
-	url | key | model | trace)
+	url | key | model | trace | think)
 		if [ -z "$val" ]; then
 			case $key in
 			key)
@@ -302,6 +304,14 @@ set)
 			*) printf '%s=%s\n' "$key" "$(cfg_get "$key")" ;;
 			esac
 			exit 0
+		fi
+		if [ "$key" = think ]; then
+			case $val in
+			off | minimal | low | medium | high | xhigh | max) ;;
+			*)
+				printf 'terat: think takes off, minimal, low, medium, high, xhigh or max, not: %s\n' "$val" >&2
+				exit 2 ;;
+			esac
 		fi
 		if [ "$key" = trace ]; then
 			case $val in
@@ -1146,7 +1156,35 @@ cfg_model=$(cfg_get model)
 cfg_url=${TERAT_URL:-$cfg_url}
 cfg_key=${TERAT_KEY:-$cfg_key}
 cfg_model=${TERAT_MODEL:-$cfg_model}
+cfg_think=${TERAT_THINKING:-$cfg_think}
 [ -n "${TERAT_ACP_MODEL:-}" ] && cfg_model=$TERAT_ACP_MODEL
+think_arg=''
+codex_think=''
+if [ -n "$cfg_think" ]; then
+	case $agent in
+	pi)
+		# pi knows two more levels than the rest: xhigh and max.
+		case $cfg_think in
+		off | minimal | low | medium | high | xhigh | max) think_arg="--thinking $cfg_think" ;;
+		*) _bad_think=1 ;;
+		esac ;;
+	codex)
+		# codex has no "off": minimal is its lowest, which is what off means.
+		case $cfg_think in
+		off | minimal) codex_think='-c model_reasoning_effort=minimal' ;;
+		low | medium | high) codex_think="-c model_reasoning_effort=$cfg_think" ;;
+		*) _bad_think=1 ;;
+		esac ;;
+	*)
+		printf 'terat: %s has no thinking level; only pi and codex do\n' "$agent" >&2 ;;
+	esac
+	if [ -n "${_bad_think:-}" ]; then
+		printf 'terat: %s cannot do thinking level %s; it takes off, minimal, low, medium or high\n' \
+			"$agent" "$cfg_think" >&2
+		exit 2
+	fi
+fi
+
 if [ -n "$cfg_url$cfg_key$cfg_model" ]; then
 	case $agent in
 	claude)
@@ -1299,7 +1337,8 @@ export TERAT_NAME TERAT_AGENT
 if [ -n "${TERAT_CMD:-}" ]; then
 	pi_cmd=$TERAT_CMD
 else
-	pi_cmd="$(agent_cmd "$agent")${model_arg:+ $model_arg}${codex_extra:-}${mcp_arg:+ $mcp_arg}"
+	codex_extra="${codex_extra:-}${codex_think:+ $codex_think}"
+pi_cmd="$(agent_cmd "$agent")${model_arg:+ $model_arg}${codex_extra:-}${think_arg:+ $think_arg}${mcp_arg:+ $mcp_arg}"
 fi
 
 case $pi_cmd in

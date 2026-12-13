@@ -2271,6 +2271,40 @@ grep -q '^model = ' /tmp/zs/cfg &&
 	fail "with no model set, the zerostack config still named one: $(grep '^model' /tmp/zs/cfg)"
 note="$note+zerostack"
 
+# Thinking level is a per-agent dialect: pi and codex have a knob for it and the
+# rest do not, so the flag must reach the right argv and the rest must say so
+# rather than accept the setting and ignore it.
+rm -rf /tmp/thk && mkdir -p /tmp/thk/bin
+cat >/tmp/thk/bin/pi <<'SH'
+#!/bin/sh
+for a in "$@"; do printf 'ARG[%s]\n' "$a"; done
+SH
+cp /tmp/thk/bin/pi /tmp/thk/bin/codex
+cp /tmp/thk/bin/pi /tmp/thk/bin/zerostack
+chmod +x /tmp/thk/bin/pi /tmp/thk/bin/codex /tmp/thk/bin/zerostack
+thk() { # agent, level
+	PATH="/tmp/thk/bin:$PATH" TERAT_THINKING="$2" XDG_CONFIG_HOME=/tmp/thk/home \
+		sh "$D/terat" "$1" 'q' </dev/null 2>&1
+}
+thk pi low >/tmp/thk/pi.out 2>&1
+grep -qx 'ARG\[--thinking\]' /tmp/thk/pi.out && grep -qx 'ARG\[low\]' /tmp/thk/pi.out ||
+	fail "think did not reach pi: [$(tr '\n' ' ' </tmp/thk/pi.out)]"
+thk codex off >/tmp/thk/cx.out 2>&1
+grep -qx 'ARG\[model_reasoning_effort=minimal\]' /tmp/thk/cx.out ||
+	fail "think=off did not become codex's lowest effort: [$(tr '\n' ' ' </tmp/thk/cx.out)]"
+thk codex high >/tmp/thk/cx.out 2>&1
+grep -qx 'ARG\[model_reasoning_effort=high\]' /tmp/thk/cx.out ||
+	fail "think=high did not reach codex: [$(tr '\n' ' ' </tmp/thk/cx.out)]"
+thk zerostack high >/tmp/thk/zs.out 2>&1
+grep -q 'has no thinking level' /tmp/thk/zs.out ||
+	fail "zerostack has no thinking knob, and terat did not say so"
+thk codex xhigh >/tmp/thk/cx.out 2>&1
+grep -q 'cannot do thinking level xhigh' /tmp/thk/cx.out ||
+	fail "codex cannot do xhigh, and terat passed it through anyway"
+XDG_CONFIG_HOME=/tmp/thk/home sh "$D/terat" set think loud >/dev/null 2>&1 &&
+	fail "terat set think accepted a level that does not exist"
+note="$note+thinking"
+
 # The install command in the README ends in `&& exec zsh`, and it has to work:
 # the installer appends a source line to ~/.zshrc that the shell running it has
 # already read, so without the restart ask mode is dead until the user does it

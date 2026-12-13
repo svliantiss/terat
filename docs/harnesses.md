@@ -16,6 +16,14 @@ scattered through the run, is the version that rots.
 | `codex` | `codex exec --skip-git-repo-check` | yes | `-c key=value` overrides | `-c …env_http_headers.traceparent` |
 | `opencode` | `opencode run` | yes | `OPENCODE_CONFIG_DIR` → `opencode.json` | `options.headers` |
 | `grok` | `grok -p {}` | yes | `GROK_BASE_URL`, `GROK_API_KEY` | — cannot join |
+| `zerostack` | `zerostack -p {}` | yes | `ZS_CONFIG_DIR` → `config.toml` | none |
+
+Thinking level is the one setting only two agents have: `pi` takes
+`--thinking <level>` (off, minimal, low, medium, high, xhigh, max) and `codex`
+takes `-c model_reasoning_effort=<level>`, where terat maps `off` to `minimal`
+because codex has no off. `claude` is the interesting missing one: it takes a
+token budget through `MAX_THINKING_TOKENS` rather than a level, and terat does
+not guess a mapping between the two vocabularies. The rest have nothing.
 | `dsh` | `dsh --profile headless {}` | yes | `DSH_HOME` → profile patch | `headers:` in the patch |
 
 The tracing column is a column because it is the same problem once more: five

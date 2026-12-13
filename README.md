@@ -151,7 +151,7 @@ Everything else is refused with `-32601` rather than faked: no session store
 client configured an MCP server, got a valid session, and the agent never
 launched it. It now reaches `pi` (through `mcp.json` in a generated
 `PI_CODING_AGENT_DIR`) and `claude` (`--mcp-config`); those are the only two of
-the six that accept MCP servers for a single run, and the others get a line on
+the seven that accept MCP servers for a single run, and the others get a line on
 stderr rather than a silent no-op.
 
 Two limits worth knowing before pointing a client at it:
@@ -189,6 +189,7 @@ terat set agent claude
 | `codex` | `codex exec --skip-git-repo-check` | yes |
 | `opencode` | `opencode run` | yes |
 | `grok` | `grok -p {}` | yes |
+| `zerostack` | `zerostack -p {}` | yes |
 | `dsh` | `dsh --profile headless {}` | yes |
 
 Four things follow from that, and they are the whole trick:
@@ -230,7 +231,7 @@ swapping focus or tools — that is my number one daily use.
 
 The bigger win is agentic work and sandboxes: one place to put provider
 credentials for every harness at once, so switching between them is one word
-instead of editing config in six formats. I also use it to compare harnesses on
+instead of editing config in seven formats. I also use it to compare harnesses on
 the same task.
 
 ### Why should I use terat?
@@ -275,7 +276,7 @@ docker build -t terat . && docker run -i --rm \
 
 The three `-e` lines are there because a container has no endpoint configured.
 On your own machine you would run `terat set url` and `terat set key` once
-instead — see [one key, six agents](#one-key-six-agents).
+instead — see [one key, seven agents](#one-key-seven-agents).
 
 That is the whole image. There is nothing to install and no entrypoint script.
 
@@ -300,6 +301,7 @@ terat set agent claude                     # ask claude from now on
 | `codex` | `codex exec --skip-git-repo-check` | yes |
 | `opencode` | `opencode run` | yes |
 | `grok` | `grok -p {}` | yes |
+| `zerostack` | `zerostack -p {}` | yes |
 | `dsh` | `dsh --profile headless {}` | yes |
 
 A name beats a command string because each harness takes its endpoint somewhere
@@ -435,12 +437,12 @@ would rather not have it:
 curl -fsSL https://terat.abslm.nl/install.sh | TERAT_NO_HINTS=1 sh
 ```
 
-### One key, six agents
+### One key, seven agents
 
 terat is a wrapper with one credential store. Point it at an endpoint once and it
-speaks every agent's native dialect, so you can try six harnesses, switch between
-them mid-investigation, or add a seventh, while managing a single url, key and
-model instead of six config files. Nothing to export per agent, no first-run
+speaks every agent's native dialect, so you can try seven harnesses, switch
+between them mid-investigation, or add an eighth, while managing a single url, key
+and model instead of seven config files. Nothing to export per agent, no first-run
 wizard:
 
 ```sh
@@ -453,13 +455,13 @@ terat claude 'review this diff'       # same key, Claude's spelling
 terat codex  'review this diff'       # same key, Codex's spelling
 ```
 
-Install it and ask. The installer reports which of the six agents it found,
+Install it and ask. The installer reports which of the seven agents it found,
 because an install that asks for nothing looks unfinished:
 
 ```
 terat 1.0.0
 agents found: pi claude codex opencode grok dsh
-one key, six agents: set it once with terat set key
+one key, seven agents: set it once with terat set key
 ```
 
 `pi` answers by default. If `pi` is not the one you installed, name another once
@@ -467,9 +469,9 @@ one key, six agents: set it once with terat set key
 agent is found it says so, and `terat` with no arguments still gives you a shell
 to install one in.
 
-Setting an endpoint is what turns six agents into one setup: the same
-`url`/`key`/`model` is translated into each agent's native form, so six harnesses
-stay pointed the same way without you editing six configs. See
+Setting an endpoint is what turns seven agents into one setup: the same
+`url`/`key`/`model` is translated into each agent's native form, so seven
+harnesses stay pointed the same way without you editing seven configs. See
 [Endpoint, key, model](#endpoint-key-model).
 
 Until you run `terat set`, each agent falls back to its own login, so a fresh
@@ -705,8 +707,8 @@ width of your terminal before printing.
 
 ## Endpoint, key, model
 
-Each harness wants its credentials in a different shape, and keeping six of them
-straight is the annoying part of a multi-agent experiment. terat takes one set
+Each harness wants its credentials in a different shape, and keeping seven of
+them straight is the annoying part of a multi-agent experiment. terat takes one set
 and translates it for whichever agent answers.
 
 ```sh
@@ -722,10 +724,31 @@ terat opencode 'review this diff'  # a generated opencode.json
 terat dsh    'review this diff'    # a generated cordis patch
 ```
 
-One `url`/`key`/`model`, six native spellings, no per-agent editing. The
+One `url`/`key`/`model`, seven native spellings, no per-agent editing.
+
+## Thinking level
+
+Reasoning tokens are latency, and terat asks one short question. Two harnesses
+have a knob for how much of it to spend, and terat speaks both spellings:
+
+```sh
+terat set think off        # stop it thinking at all
+terat set think low        # the usual compromise
+terat set think high
+
+TERAT_THINKING=off terat 'what does this error mean?'   # one question only
+```
+
+`off`, `minimal`, `low`, `medium`, `high`, plus `xhigh` and `max` for pi, which
+knows those two. It is a per-agent dialect like everything else: pi takes
+`--thinking <level>`, codex takes `-c model_reasoning_effort=<level>` and has no
+`off`, so terat maps `off` to its lowest effort, `minimal`. The other five
+harnesses have no such setting, and terat says so on stderr rather than accepting
+the value and ignoring it.
+ The
 generated configs live in a temporary directory that is removed after the run,
 so your real `~/.pi`, `~/.codex`, `~/.config/opencode` and `~/.dsh` are never
-touched — you can point all six at a test router without disturbing the agents
+touched — you can point all seven at a test router without disturbing the agents
 you use day to day.
 
 You do not have to set any of it. With nothing set, each agent uses its own
@@ -836,7 +859,7 @@ the code is wrong** — see [the rule](CONTRIBUTING.md#the-rule).
 
 ## Details
 
-- [`docs/harnesses.md`](docs/harnesses.md) — per-agent wiring, the six ways to
+- [`docs/harnesses.md`](docs/harnesses.md) — per-agent wiring, the seven ways to
   carry a `traceparent`, `{}` for argument-style agents, and what was measured
   against each real binary
 - [`docs/acp-compatibility.md`](docs/acp-compatibility.md) — ACP conformance and
