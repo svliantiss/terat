@@ -1640,16 +1640,30 @@ spin() {
 	esac
 	elapsed=0
 	nap_ms=100
+	# One frame per 80ms of waiting, no matter how often the loop checks for the
+	# answer. Drawing on every poll tied the animation to the poll interval,
+	# which ramps from 1ms to 100ms: the spinner ran at hundreds of frames a
+	# second and then crawled, which reads as a glitch rather than as progress.
+	draw_at=0
+	frame_ms=80
 	spin_draw '\033[?25l'
+	# The frames live in the positional parameters and rotate, so advancing one
+	# costs nothing and no frame is drawn by the poll itself.
+	set -- $frames
 	while kill -0 "$pid" 2>/dev/null; do
-		for f in $frames; do
-			# Look before sleeping. The loop used to sleep first and check
-			# second, so a harness that had already exited still paid one frame
-			# for an animation nobody would see: 20ms of every instant answer,
-			# which is a third of the whole run. Nothing here is drawn until
-			# there is something to wait for.
-			kill -0 "$pid" 2>/dev/null || return 0
-			spin_draw "\r\033[K$f "
+		# Look before sleeping. The loop used to sleep first and check
+		# second, so a harness that had already exited still paid one frame
+		# for an animation nobody would see: 20ms of every instant answer,
+		# which is a third of the whole run. Nothing here is drawn until
+		# there is something to wait for.
+		kill -0 "$pid" 2>/dev/null || return 0
+		if [ "$draw_at" -le 0 ]; then
+			spin_draw "\r\033[K$1 "
+			frame=$1
+			shift
+			set -- "$@" "$frame"
+			draw_at=$frame_ms
+		fi
 			if done_yet; then
 				: >"$tmp.stopped"
 				stop_child
@@ -1678,8 +1692,10 @@ spin() {
 				sleep 0.1 2>/dev/null || sleep 1
 			fi
 			elapsed=$((elapsed + nap_ms))
+			# The poll's own cost is not in nap_ms, so the frame cadence would
+			# drift late at 1ms without it.
+			draw_at=$((draw_at - nap_ms - 1))
 		done
-	done
 }
 
 # A version number that moves when the harness writes, without a process.
