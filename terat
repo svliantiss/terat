@@ -31,7 +31,7 @@ started=$(now_ms)
 mkdir -p "${thread%/*}" 2>/dev/null
 
 terat_cfg=${TERAT_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/terat/settings}
-agents='pi claude codex opencode grok zerostack dsh'
+agents='pi claude codex opencode grok zerostack dsh fast-acp'
 
 terat_self=$0
 case $terat_self in
@@ -63,6 +63,7 @@ agent_cmd() {
 	grok) echo 'grok -p {}' ;;
 	zerostack) echo 'zerostack -p {}' ;;
 	dsh) echo 'dsh --profile headless {}' ;;
+	fast-acp) echo 'fast-acp -p {}' ;;
 	*) return 1 ;;
 	esac
 }
@@ -76,6 +77,7 @@ agent_name() {
 	grok) echo Grok ;;
 	zerostack) echo zerostack ;;
 	dsh) echo dsh ;;
+	fast-acp) echo fast-acp ;;
 	*) return 1 ;;
 	esac
 }
@@ -1825,6 +1827,12 @@ trace_ask() {
 		*) dbg=$TERAT_OTLP_DEBUG ;;
 		esac
 		(
+			# Detach from the caller's stdio. This is backgrounded, but a
+			# background child still holds terat's stdout open, so
+			# `out=$(terat ...)`, a pipe, or CI waits for curl to finish: 73ms
+			# became 1258ms on this machine with tracing on. A terminal shows
+			# nothing, because there the pipe is not being read to EOF.
+			exec </dev/null >/dev/null 2>&1
 			code=$(curl -sS -m 10 -X POST "$TERAT_OTLP" \
 				-H 'Content-Type: application/json' \
 				${auth:+-H "$auth"} \

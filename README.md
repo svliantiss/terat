@@ -191,6 +191,7 @@ terat set agent claude
 | `grok` | `grok -p {}` | yes |
 | `zerostack` | `zerostack -p {}` | yes |
 | `dsh` | `dsh --profile headless {}` | yes |
+| `fast-acp` | `fast-acp -p {}` | yes |
 
 Four things follow from that, and they are the whole trick:
 
@@ -276,7 +277,7 @@ docker build -t terat . && docker run -i --rm \
 
 The three `-e` lines are there because a container has no endpoint configured.
 On your own machine you would run `terat set url` and `terat set key` once
-instead — see [one key, seven agents](#one-key-seven-agents).
+instead — see [one key, eight agents](#one-key-eight-agents).
 
 That is the whole image. There is nothing to install and no entrypoint script.
 
@@ -303,6 +304,7 @@ terat set agent claude                     # ask claude from now on
 | `grok` | `grok -p {}` | yes |
 | `zerostack` | `zerostack -p {}` | yes |
 | `dsh` | `dsh --profile headless {}` | yes |
+| `fast-acp` | `fast-acp -p {}` | yes |
 
 A name beats a command string because each harness takes its endpoint somewhere
 else, and getting it wrong fails quietly. `terat set url`/`key`/`model` generates
@@ -437,7 +439,7 @@ would rather not have it:
 curl -fsSL https://terat.abslm.nl/install.sh | TERAT_NO_HINTS=1 sh
 ```
 
-### One key, seven agents
+### One key, eight agents
 
 terat is a wrapper with one credential store. Point it at an endpoint once and it
 speaks every agent's native dialect, so you can try seven harnesses, switch
@@ -455,13 +457,13 @@ terat claude 'review this diff'       # same key, Claude's spelling
 terat codex  'review this diff'       # same key, Codex's spelling
 ```
 
-Install it and ask. The installer reports which of the seven agents it found,
+Install it and ask. The installer reports which of the eight agents it found,
 because an install that asks for nothing looks unfinished:
 
 ```
 terat 1.0.0
 agents found: pi claude codex opencode grok dsh
-one key, seven agents: set it once with terat set key
+one key, eight agents: set it once with terat set key
 ```
 
 `pi` answers by default. If `pi` is not the one you installed, name another once
@@ -469,7 +471,7 @@ one key, seven agents: set it once with terat set key
 agent is found it says so, and `terat` with no arguments still gives you a shell
 to install one in.
 
-Setting an endpoint is what turns seven agents into one setup: the same
+Setting an endpoint is what turns eight agents into one setup: the same
 `url`/`key`/`model` is translated into each agent's native form, so seven
 harnesses stay pointed the same way without you editing seven configs. See
 [Endpoint, key, model](#endpoint-key-model).

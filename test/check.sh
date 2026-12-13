@@ -1879,7 +1879,9 @@ SH
 chmod +x /tmp/acpunknown.sh
 mkdir -p "$D/newagent"
 awk '
-	/^agents=/ { sub(/dsh.$/, "dsh contributed\047"); print; next }
+	# Insert before the closing quote, not after the last name: anchoring on
+	# `dsh` broke the day an eighth agent was appended after it.
+	/^agents=/ { sub(/\047$/, " contributed\047"); print; next }
 	/^agent_cmd\(\)/ { in_cmd = 1 }
 	/^agent_name\(\)/ { in_cmd = 0; in_name = 1 }
 	in_cmd && /dsh\) echo/ && !done_cmd {
@@ -2000,7 +2002,7 @@ rm -rf /tmp/ihm_nogh && mkdir -p /tmp/ihm_nogh
 HOME=/tmp/ihm_nogh TERAT_SRC_DIR="$D" sh "$D/install.sh" >/dev/null 2>&1
 [ -e /tmp/ihm_nogh/.config/ghostty/config ] &&
 	fail "install.sh invented a Ghostty config where none existed"
-grep -q 'one key, seven agents' /tmp/ihm.log ||
+grep -q 'one key, eight agents' /tmp/ihm.log ||
 	fail "install.sh did not say that one key covers every agent"
 # The terat hints extension ships by default. It has to be installed, and
 # sourced AFTER terat.zsh, because it paints over the same prompt region that
@@ -2076,10 +2078,10 @@ PATH=/usr/bin:/bin HOME=/tmp/ihm_noagent TERAT_BIN=/tmp/ihm_noagent/bin \
 	fail "install.sh failed with no agents present"
 grep -q 'no agent found' /tmp/ihm_noagent.log ||
 	fail "install.sh claimed an agent on a machine with none"
-# `one key, seven agents` belongs to the branch that found an agent. Printing it
+# `one key, eight agents` belongs to the branch that found an agent. Printing it
 # while also saying none was found is the contradiction this guards.
-grep -q 'one key, seven agents' /tmp/ihm_noagent.log &&
-	fail "install.sh advertised one key for seven agents while also saying no agent was found"
+grep -q 'one key, eight agents' /tmp/ihm_noagent.log &&
+	fail "install.sh advertised one key for eight agents while also saying no agent was found"
 grep -qF 'export PATH="$HOME/bin:$PATH"' /tmp/ihm_noagent.log ||
 	fail "install.sh did not name the real install dir in its PATH hint; log was [$(grep 'not on PATH' /tmp/ihm_noagent.log | tr '\n' '|')]"
 grep -qF 'export PATH="$HOME/.local/bin:$PATH"' /tmp/ihm_noagent.log &&
@@ -2572,6 +2574,40 @@ QSH
 	[ "${qmed:-99999}" -lt 140 ] ||
 		fail "an instant answer took ${qmed}ms; the spinner is sleeping before it checks"
 	note="$note+spin-latency"
+
+	# Tracing is backgrounded, but a background child still holds terat's
+	# stdout open. A pipe, CI, or `out=$(terat ...)` therefore waited for the
+	# upload to finish: 73ms became 1258ms here, and a terminal never showed it
+	# because nothing reads the pipe to EOF there. The uploader is detached from
+	# stdio now, and a black hole that sleeps for three seconds proves it: with
+	# the pipe held, this measurement is the sleep, not the answer.
+	cat >"$D/blackhole.py" <<'PYX'
+import http.server, time
+class H(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, *a): pass
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("content-length", 0)))
+        time.sleep(3)
+        self.send_response(204)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+http.server.HTTPServer(("127.0.0.1", 8979), H).serve_forever()
+PYX
+	python3 "$D/blackhole.py" &
+	bh=$!
+	sleep 0.6
+	tt0=$(date +%s%N)
+	tout=$(cd /tmp && TERAT_TRACE=1 TERAT_OTLP=http://127.0.0.1:8979/v1/traces \
+		TERAT_CMD='printf QUICK' "$D/terat" q </dev/null 2>/dev/null)
+	tt1=$(date +%s%N)
+	tt=$(( (tt1 - tt0) / 1000000 ))
+	kill "$bh" 2>/dev/null
+	[ "${tt:-99999}" -lt 1000 ] ||
+		fail "capturing output waited ${tt}ms for a trace upload that sleeps 3s; the uploader is holding terat's stdout"
+	[ "$tout" = QUICK ] ||
+		fail "the answer went missing while tracing was on: [$(printf '%s' "$tout" | head -c 40)]"
+	note="$note+trace-pipe"
 
 rm -rf /tmp/ihm && mkdir -p /tmp/ihm
 HOME=/tmp/ihm TERAT_SRC_DIR="$D" sh "$D/install.sh" >/dev/null 2>&1

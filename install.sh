@@ -413,20 +413,20 @@ for _p in "$HOME/.local/bin" /opt/homebrew/bin /usr/local/bin; do
 	esac
 done
 found=''
-for a in pi claude codex opencode grok zerostack dsh; do
+for a in pi claude codex opencode grok zerostack dsh fast-acp; do
 	command -v "$a" >/dev/null 2>&1 && found="$found $a"
 done
 PATH=$_terat_path
 export PATH
 unset _p _terat_path
 if [ -n "$found" ]; then
-	say "agents:$found  (one key, seven agents: terat set key)"
+	say "agents:$found  (one key, eight agents: terat set key)"
 	case " $found " in
 	*' pi '*) ;;
 	*) say "pi is the default and is not installed: use terat claude 'q', or pick one with terat set agent" ;;
 	esac
 else
-	say "no agent found: install one of pi claude codex opencode grok zerostack dsh; terat has no key of its own"
+	say "no agent found: install one of pi claude codex opencode grok zerostack dsh fast-acp; terat has no key of its own"
 fi
 
 # Reflect the shell the user will actually get, not this child process: a

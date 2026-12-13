@@ -17,6 +17,7 @@ scattered through the run, is the version that rots.
 | `opencode` | `opencode run` | yes | `OPENCODE_CONFIG_DIR` → `opencode.json` | `options.headers` |
 | `grok` | `grok -p {}` | yes | `GROK_BASE_URL`, `GROK_API_KEY` | — cannot join |
 | `zerostack` | `zerostack -p {}` | yes | `ZS_CONFIG_DIR` → `config.toml` | none |
+| `fast-acp` | `fast-acp -p {}` | none | `TERAT_URL`, `TERAT_KEY`, `TERAT_MODEL` env | none |
 
 Thinking level is the one setting only two agents have: `pi` takes
 `--thinking <level>` (off, minimal, low, medium, high, xhigh, max) and `codex`
