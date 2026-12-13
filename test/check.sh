@@ -2258,6 +2258,17 @@ grep -qx 'api_style = "completions"' /tmp/zs/cfg ||
 	fail "the zerostack config did not ask for chat completions, so an openai-compatible endpoint would fail"
 grep -qx 'api_key_env = "TERAT_KEY"' /tmp/zs/cfg ||
 	fail "the zerostack config did not route the key through TERAT_KEY"
+# Exa is a web-search MCP server that starts node before the first token, and it
+# is on by default. Measured: 1356ms with it, 56ms without.
+grep -qx 'enable-exa-mcp = false' /tmp/zs/cfg ||
+	fail "the zerostack config left Exa on, which starts node and costs about 1.3s per question"
+# No model configured must mean no model line, not the model named "none".
+sh "$D/terat" unset model >/dev/null 2>&1 || :
+TERAT_MODEL='' PATH="/tmp/zs/bin:$PATH" XDG_CONFIG_HOME=/tmp/zs/home \
+	TERAT_URL=http://127.0.0.1:1/v1 TERAT_KEY=sk-probe \
+	sh "$D/terat" zerostack 'q' </dev/null >/dev/null 2>&1
+grep -q '^model = ' /tmp/zs/cfg &&
+	fail "with no model set, the zerostack config still named one: $(grep '^model' /tmp/zs/cfg)"
 note="$note+zerostack"
 
 # The install command in the README ends in `&& exec zsh`, and it has to work:

@@ -72,24 +72,39 @@ so the key from `terat set key` reaches zerostack through `TERAT_KEY`.
 
 ## Is it faster
 
-Measured on this machine, median of 5, local model answering instantly so the
-network and the model contribute nothing:
+Measured on this machine, local model answering instantly, so the network and the
+model contribute nothing:
 
 | what | time |
 | --- | --- |
 | terat + stub agent (terat's own floor) | 95 ms |
-| terat + zerostack, instant model | **1434 ms** (min 1266) |
-| `zerostack --version` (cold start) | **11 ms** |
+| terat + zerostack, as shipped | **1405 ms** |
+| terat + zerostack, `enable-exa-mcp = false` | **136 ms** |
+| `zerostack --version` (cold start) | 11 ms |
 
-That table is the useful surprise. The Rust binary boots in 11ms, which is the
-number its README is talking about, but a turn still costs about 1.2s of the
-agent's own work once the model is free. From inside the terat repo it is worse
-and noisier (up to 4.4s) because zerostack loads `AGENTS.md`; `--no-context-files`
-brings it back to about 1.2s.
+### The second was not the agent
 
-So for one-shot use the win is binary footprint and boot time (11ms against
-hundreds for a node agent), not per-turn latency. Whether that matters depends on
-the turn: at a 5s model turn, 1.2s of agent overhead is 25%, which is real.
+The first measurement said a turn cost about 1.2s of the agent's own work. That was
+the wrong explanation. Timing the server showed the model was not asked until
+1.35s into the turn, so the cost was setup, and the setup was this:
+
+```
+enable-exa-mcp = false   ->  1356 ms becomes 56 ms
+```
+
+Exa is a web-search MCP server, `enable-exa-mcp` defaults to `true`, and switching
+it on starts **node** before the first token: `ps` during a turn shows `node`
+processes appearing. A minimal Rust agent, whose whole selling point is not being
+a node program, boots node by default and pays 1.3s for it.
+
+terat asks one question and never asks for web search, so terat now writes
+`enable-exa-mcp = false` into the config it generates. Through terat the turn goes
+from 1405ms to **136ms**, which is terat's own 95ms plus about 40ms of zerostack.
+
+That makes the honest answer to "is it faster" a qualified yes: as shipped it is
+slower than anything, with Exa off its per-turn overhead is around 40ms, which is
+the smallest of any harness measured here. The comparison is still incomplete,
+because nothing else is installed to measure against.
 
 ### Measure the harness before you measure the thing
 
@@ -117,6 +132,15 @@ measured against. That comparison needs one real agent and one key.
 
 ## Verdict
 
-Worth keeping as a seventh agent, and worth re-measuring once a second agent is
-installed. The claim to test is not "Rust is fast", it is "a turn is shorter",
-and that needs a real model turn from both agents side by side.
+Worth keeping as a seventh agent. With Exa off it adds about 40ms to a turn, the
+smallest overhead measured here, and it takes the endpoint, key and model from
+terat with nothing to configure by hand.
+
+What is still missing is the comparison that started this: pi, claude, codex,
+opencode and dsh are not installed on this machine and there is no API key, so the
+only number here is zerostack against itself. A real comparison needs one of them
+installed and one key:
+
+```sh
+test/bench-agents.sh zerostack pi
+```

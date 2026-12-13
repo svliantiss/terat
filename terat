@@ -1186,7 +1186,13 @@ if [ -n "$cfg_url$cfg_key$cfg_model" ]; then
 		mkdir -p "$zsdir" 2>/dev/null
 		{
 			printf 'provider = "terat"\n'
-			printf 'model = "%s"\n' "${cfg_model:-none}"
+			# Only when there is one: a literal "none" is a model name the
+			# endpoint has never heard of.
+			[ -n "$cfg_model" ] && printf 'model = "%s"\n' "$cfg_model"
+			# Exa is a web-search MCP server, on by default, and setting it up
+			# starts node before the first token: 1.4s of a 1.45s turn. terat
+			# asks one question and never asks for web search, so it goes.
+			printf 'enable-exa-mcp = false\n'
 			printf '[custom_providers.terat]\n'
 			printf 'provider_type = "openai"\n'
 			printf 'api_style = "completions"\n'
