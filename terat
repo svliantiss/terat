@@ -1724,11 +1724,27 @@ arrived() {
 	printf '%s' "$arr_version"
 }
 
+# Harnesses say "the endpoint is not there" in their first line and then keep
+# retrying: zerostack prints a WARN and retries three times, dsh sat for 17s. The
+# spinner kept going with no error until the grace expired. None of these are
+# answers, so the run ends as soon as one appears.
+failed_yet() {
+	[ -s "$tmp" ] || return 1
+	IFS= read -r _first <"$tmp" || :
+	case ${_first:-} in
+	*"Connection error"* | *"connection refused"* | *"Connection refused"* | *"ECONNREFUSED"* | 	*"no such host"* | *"Could not resolve"* | *"TRANSPORT:"* | *"error sending request"* | 	*"Failed to fetch"* | *"API Error: 4"* | *"API Error: 5"* | *"Failed to authenticate"* | 	*"Invalid API key"* | *"unrecognized_model"* | *"not_configured"*)
+		return 0
+		;;
+	esac
+	return 1
+}
+
 done_yet() {
 	# Nothing written yet is the state of most polls at the start, and the two
 	# greps and the wc below were three processes to learn nothing. `-s` is a
 	# builtin.
 	[ -s "$tmp" ] || { last=0; g=0; return 1; }
+	failed_yet && return 0
 	# Once per run, work out which protocol this harness speaks, from its first
 	# complete line. `read` is a builtin; the marker greps below are not, and on
 	# a plain-text harness they could only ever fail. json_seen: empty unknown,
