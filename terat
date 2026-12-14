@@ -1652,6 +1652,10 @@ spin() {
 	# second and then crawled, which reads as a glitch rather than as progress.
 	draw_at=0
 	frame_ms=80
+	# A streaming harness writes its answer while the model is still talking, so
+	# the newest line belongs under the spinner: without it a six second answer
+	# is a six second spinner, which reads as a hang. The answer itself is still
+	# printed once at the end, from $tmp, so nothing appears twice.
 	spin_draw '\033[?25l'
 	# The frames live in the positional parameters and rotate, so advancing one
 	# costs nothing and no frame is drawn by the poll itself.
@@ -1669,8 +1673,31 @@ spin() {
 			shift
 			set -- "$@" "$frame"
 			draw_at=$frame_ms
+			# One redirect against a marker it writes, so a poll that finds
+			# nothing new costs two builtins and no process. JSON harnesses
+			# are skipped: their partial line is a half-written object.
+			# Whatever moved last is the line to show. A plain text harness writes
+			# its answer, a JSON one carries it inside a notification, and a
+			# reasoning model writes its thinking to stderr seconds before either.
+			live=''
+			if [ "$tmp" -nt "$tmp.live" ]; then
+				: >"$tmp.live"
+				live=$(tail -c 600 "$tmp" 2>/dev/null | sed -n 's/.*"text":"\([^"\\]*\).*/\1/p' | tail -n 1)
+				[ -z "${live:-}" ] && live=$(tail -c 240 "$tmp" 2>/dev/null | tail -n 1 | tr -d '\r' 2>/dev/null)
+			fi
+			if [ -z "${live:-}" ] && [ -s "$tmp.err" ] && [ "$tmp.err" -nt "$tmp.elive" ]; then
+				: >"$tmp.elive"
+				live=$(tail -c 240 "$tmp.err" 2>/dev/null | tail -n 1 | tr -d '\r' 2>/dev/null)
+			fi
+			case ${live:-} in
+			'' | '{'*) ;;
+			*)
+				spin_draw "\r\033[K$1 $(printf '%.56s' "$live")"
+				draw_at=$frame_ms
+				;;
+			esac
 		fi
-			if done_yet; then
+		if done_yet; then
 				: >"$tmp.stopped"
 				stop_child
 				return 0
@@ -1879,6 +1906,8 @@ pid=$!
 # The marker the change check compares against. Creating it after the harness
 # starts would race the first write, so it is made before.
 : >"$tmp.mark"
+: >"$tmp.live"
+: >"$tmp.elive"
 idle=0
 (
 	while [ ! -e "$tmp.stop" ]; do
