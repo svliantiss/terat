@@ -1751,8 +1751,21 @@ done_yet() {
 	# Counted in milliseconds, not polls: the poll interval now changes during a
 	# run, and a poll count would silently mean a shorter grace for a faster
 	# loop. 4000ms is what 40 polls of 0.1s used to be.
+	#
+	# A harness that can run tools goes quiet for the length of a model call
+	# between every turn, so 4000ms of silence is a working run, not a finished
+	# one: terat was killing the agent mid-task and reporting "no answer". A
+	# living child is the only case the grace is consulted for (the loop returns
+	# as soon as the process exits), so a longer one costs nothing on exit.
+	grace=${TERAT_GRACE_MS:-}
+	if [ -z "$grace" ]; then
+		case $agent in
+		fast-acp) grace=25000 ;;
+		*) grace=4000 ;;
+		esac
+	fi
 	g=$((g + ${nap_ms:-100}))
-	[ "$g" -ge "${TERAT_GRACE_MS:-4000}" ]
+	[ "$g" -ge "$grace" ]
 }
 
 tool_busy() {
