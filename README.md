@@ -694,6 +694,12 @@ arrives. It is drawn on the terminal itself, not into the answer, so it never
 appears in piped output — `git diff | terat 'review this'` gets a clean diff and
 no frames.
 
+While a reasoning model thinks, the last of its thinking is shown on the same
+line, in gray, pulsing slowly. That line is kept above the answer when the run
+ends instead of flashing for a frame. The spinner glyph is bold white. To turn
+the live line off for good: `terat set live off` (or `TERAT_LIVE=off` for one
+run).
+
 It waits for the run to finish rather than for a pause in the output. `pi` is a
 coding agent: asked to run a test or search a tree it goes silent while the tool
 works, so a gap in the output is normal work, not a failure. `pi --mode json`

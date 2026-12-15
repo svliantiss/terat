@@ -136,8 +136,9 @@ grep -q '_R=.*_terat_render' /tmp/scrbr.txt ||
 script -q /dev/null sh -c "PATH=$D:\$PATH LC_ALL=en_US.UTF-8 TERAT_CMD=slowpi $D/terat q" >/tmp/scrspin.txt 2>&1
 _frames='⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'
 _erase=$(printf '\033[K')
-_erased=$(LC_ALL=C tr '\r' '\n' </tmp/scrspin.txt | LC_ALL=C grep -c "^${_erase}[$_frames]" || true)
-_bare=$(LC_ALL=C tr '\r' '\n' </tmp/scrspin.txt | LC_ALL=C grep -c "^[$_frames]" || true)
+_sgr=$(printf 's/\033\\[[0-9;]*m//g')
+_erased=$(LC_ALL=C tr '\r' '\n' </tmp/scrspin.txt | LC_ALL=C sed "$_sgr" | LC_ALL=C grep -c "^${_erase}[$_frames]" || true)
+_bare=$(LC_ALL=C tr '\r' '\n' </tmp/scrspin.txt | LC_ALL=C sed "$_sgr" | LC_ALL=C grep -c "^[$_frames]" || true)
 [ "${_erased:-0}" -gt 0 ] ||
 	fail "pty: the spinner drew no erased frames, so this claim would be vacuous"
 [ "${_bare:-0}" -eq 0 ] ||
@@ -596,6 +597,13 @@ export XDG_CONFIG_HOME
 terat set url http://127.0.0.1:9/v1 >/dev/null 2>&1
 terat set model m1 >/dev/null 2>&1
 terat set trace off >/dev/null 2>&1
+terat set live off >/dev/null 2>&1
+got=$(terat set live 2>&1)
+case $got in live=off) ;; *) fail "set live off was not stored: [$got]" ;; esac
+if terat set live bogus >/dev/null 2>&1; then fail "set live bogus was accepted"; fi
+terat set live on >/dev/null 2>&1
+got=$(terat set live 2>&1)
+case $got in live=on) ;; *) fail "set live on was not stored: [$got]" ;; esac
 got=$(PATH=/tmp/fakeagent:$PATH TERAT_TRACE_ID= terat q </dev/null 2>&1)
 case $got in
 *EXT=0*) ;;

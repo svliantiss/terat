@@ -94,9 +94,9 @@ is_agent() { agent_cmd "$1" >/dev/null 2>&1; }
 # five processes on every question, about 18ms of a 97ms run, which is the
 # largest avoidable cost in terat. One pass into shell variables costs nothing:
 # `read` is a builtin, so this is the file open and five comparisons.
-cfg_agent='' cfg_url='' cfg_key='' cfg_model='' cfg_trace='' cfg_think=''
+cfg_agent='' cfg_url='' cfg_key='' cfg_model='' cfg_trace='' cfg_think='' cfg_live=''
 cfg_load() {
-	cfg_agent='' cfg_url='' cfg_key='' cfg_model='' cfg_trace='' cfg_think=''
+	cfg_agent='' cfg_url='' cfg_key='' cfg_model='' cfg_trace='' cfg_think='' cfg_live=''
 	[ -f "$terat_cfg" ] || return 0
 	while IFS= read -r _cfg || [ -n "$_cfg" ]; do
 		case $_cfg in
@@ -108,6 +108,7 @@ cfg_load() {
 			model) cfg_model=${_cfg#*=} ;;
 			trace) cfg_trace=${_cfg#*=} ;;
 			think) cfg_think=${_cfg#*=} ;;
+			live) cfg_live=${_cfg#*=} ;;
 			esac ;;
 		esac
 	done <"$terat_cfg"
@@ -123,6 +124,7 @@ cfg_get() {
 	model) printf '%s\n' "$cfg_model" ;;
 	trace) printf '%s\n' "$cfg_trace" ;;
 	think) printf '%s\n' "$cfg_think" ;;
+	live) printf '%s\n' "$cfg_live" ;;
 	esac
 }
 
@@ -298,7 +300,7 @@ set)
 			printf 'agent=%s (but `%s` is not on PATH yet)\n' "$val" "$bin"
 		fi
 		exit 0 ;;
-	url | key | model | trace | think)
+	url | key | model | trace | think | live)
 		if [ -z "$val" ]; then
 			case $key in
 			key)
@@ -309,6 +311,10 @@ set)
 				printf 'trace=%s\n' "$(cfg_get trace | sed 's/^$//')" |
 					sed 's/^trace=$/trace=off/'
 				;;
+			live)
+				cur=$(cfg_get live)
+				printf 'live=%s\n' "${cur:-on}"
+				;;
 			*) printf '%s=%s\n' "$key" "$(cfg_get "$key")" ;;
 			esac
 			exit 0
@@ -318,6 +324,14 @@ set)
 			off | minimal | low | medium | high | xhigh | max) ;;
 			*)
 				printf 'terat: think takes off, minimal, low, medium, high, xhigh or max, not: %s\n' "$val" >&2
+				exit 2 ;;
+			esac
+		fi
+		if [ "$key" = live ]; then
+			case $val in
+			on | off) ;;
+			*)
+				printf 'terat: live takes on or off, not: %s\n' "$val" >&2
 				exit 2 ;;
 			esac
 		fi
@@ -340,6 +354,7 @@ set)
 		printf 'terat: set key <api key>\n' >&2
 		printf 'terat: set model <model id>   (terat models shows them)\n' >&2
 		printf 'terat: set trace on | off      trace every question\n' >&2
+		printf 'terat: set live on | off       show the thinking line under the spinner\n' >&2
 		exit 2 ;;
 	*)
 		printf 'terat: cannot set: %s\n' "$key" >&2
@@ -1622,7 +1637,9 @@ fi
 
 spin_draw() {
 	[ -n "$spin_fd" ] || return 0
-	printf '%b' "$1" >&"$spin_fd" 2>/dev/null || :
+	# The second argument is text, not a format: thinking can contain a
+	# backslash, and %b would eat it.
+	printf '%b%s' "$1" "${2-}" >&"$spin_fd" 2>/dev/null || :
 }
 
 wipe() {
@@ -1652,85 +1669,120 @@ spin() {
 	# second and then crawled, which reads as a glitch rather than as progress.
 	draw_at=0
 	frame_ms=80
-	# A streaming harness writes its answer while the model is still talking, so
-	# the newest line belongs under the spinner: without it a six second answer
-	# is a six second spinner, which reads as a hang. The answer itself is still
-	# printed once at the end, from $tmp, so nothing appears twice.
+	# The thinking a reasoning model writes to stderr, under the spinner in
+	# gray and pulsing slowly, and kept on its own row instead of being wiped
+	# when the answer arrives: it used to flash for a frame and vanish.
+	# `terat set live off` or TERAT_LIVE=off gives the plain spinner back.
+	live_want=${TERAT_LIVE:-$(cfg_get live)}
+	case ${live_want:-on} in
+	off | 0 | no | false) show_live=0 ;;
+	*) show_live=1 ;;
+	esac
+	live=''
+	live_kind=''
+	pulse=0
+	pulse_at=0
+	pulse_ms=160
+	spin_kept=''
 	spin_draw '\033[?25l'
 	# The frames live in the positional parameters and rotate, so advancing one
 	# costs nothing and no frame is drawn by the poll itself.
 	set -- $frames
 	while kill -0 "$pid" 2>/dev/null; do
-		# Look before sleeping. The loop used to sleep first and check
-		# second, so a harness that had already exited still paid one frame
-		# for an animation nobody would see: 20ms of every instant answer,
-		# which is a third of the whole run. Nothing here is drawn until
-		# there is something to wait for.
-		kill -0 "$pid" 2>/dev/null || return 0
+		kill -0 "$pid" 2>/dev/null || break
 		if [ "$draw_at" -le 0 ]; then
-			spin_draw "\r\033[K$1 "
 			frame=$1
 			shift
 			set -- "$@" "$frame"
 			draw_at=$frame_ms
-			# One redirect against a marker it writes, so a poll that finds
-			# nothing new costs two builtins and no process. JSON harnesses
-			# are skipped: their partial line is a half-written object.
-			# Whatever moved last is the line to show. A plain text harness writes
-			# its answer, a JSON one carries it inside a notification, and a
-			# reasoning model writes its thinking to stderr seconds before either.
-			live=''
-			if [ "$tmp" -nt "$tmp.live" ]; then
-				: >"$tmp.live"
-				live=$(tail -c 600 "$tmp" 2>/dev/null | sed -n 's/.*"text":"\([^"\\]*\).*/\1/p' | tail -n 1)
-				[ -z "${live:-}" ] && live=$(tail -c 240 "$tmp" 2>/dev/null | tail -n 1 | tr -d '\r' 2>/dev/null)
+			if [ "$show_live" = 1 ]; then
+				new=''
+				new_kind=''
+				if [ "$tmp" -nt "$tmp.live" ]; then
+					: >"$tmp.live"
+					new=$(tail -c 600 "$tmp" 2>/dev/null | sed -n 's/.*"text":"\([^"\\]*\).*/\1/p' | tail -n 1)
+					[ -z "${new:-}" ] && new=$(tail -c 240 "$tmp" 2>/dev/null | tail -n 1 | tr -d '\r' 2>/dev/null)
+					[ -n "${new:-}" ] && new_kind=text
+				fi
+				if [ -z "${new:-}" ] && [ -s "$tmp.err" ] && [ "$tmp.err" -nt "$tmp.elive" ]; then
+					: >"$tmp.elive"
+					new=$(tail -c 240 "$tmp.err" 2>/dev/null | tail -n 1 | tr -d '\r' 2>/dev/null)
+					[ -n "${new:-}" ] && new_kind=think
+				fi
+				case ${new:-} in '' | '{'*) new='' ; new_kind='' ;; esac
+				if [ -n "$new_kind" ]; then
+					# Thinking gives way to the answer: finish the thinking
+					# line with a newline, keep it, and continue below it.
+					if [ "$live_kind" = think ] && [ "$new_kind" != think ]; then
+						spin_draw '\033[0m\033[?25h\n\033[?25l'
+						spin_kept=1
+						live=''
+						live_kind=''
+					fi
+					live=$new
+					live_kind=$new_kind
+				fi
 			fi
-			if [ -z "${live:-}" ] && [ -s "$tmp.err" ] && [ "$tmp.err" -nt "$tmp.elive" ]; then
-				: >"$tmp.elive"
-				live=$(tail -c 240 "$tmp.err" 2>/dev/null | tail -n 1 | tr -d '\r' 2>/dev/null)
+			if [ "$pulse_at" -le 0 ]; then
+				pulse=$((pulse + 1))
+				k=$((pulse % 14))
+				[ "$k" -gt 7 ] && k=$((14 - k))
+				shade=$((240 + k * 2))
+				pulse_at=$pulse_ms
 			fi
-			case ${live:-} in
-			'' | '{'*) ;;
-			*)
-				spin_draw "\r\033[K$1 $(printf '%.56s' "$live")"
-				draw_at=$frame_ms
-				;;
-			esac
+			if [ "$show_live" = 1 ] && [ -n "${live:-}" ]; then
+				[ "${#live}" -gt 56 ] && {
+					rest=${live#????????????????????????????????????????????????????????}
+					live=${live%"$rest"}
+				}
+				case $live_kind in
+				think) spin_draw "\r\033[K\033[1;97m$frame\033[0m \033[38;5;${shade:-244}m" "$live" ;;
+				*) spin_draw "\r\033[K\033[1;97m$frame\033[0m " "$live" ;;
+				esac
+			else
+				spin_draw "\r\033[K\033[1;97m$frame\033[0m"
+			fi
 		fi
 		if done_yet; then
-				: >"$tmp.stopped"
-				stop_child
-				return 0
-			fi
-			# Ramp the interval up, because the cost of being wrong is paid
-			# once: a harness that exits in 2ms was detected 5ms late instead of
-			# 20ms, and a turn that runs for a second still spends only its first
-			# 100ms at the short interval. `|| sleep 1` is the old fallback for a
-			# sleep that does not take fractions.
-			if [ "$elapsed" -lt 100 ]; then
-				nap_ms=5
-				# A spawned sleep costs about 1.5ms here, so the first look is
-				# cheaper at 1ms than at 5ms: the floor is the spawn, not the nap.
-				if [ "$elapsed" -lt 20 ]; then
-					nap_ms=1
-					sleep 0.001 2>/dev/null || sleep 0.005 2>/dev/null || sleep 1
-				else
-					sleep 0.005 2>/dev/null || sleep 1
-				fi
-			elif [ "$elapsed" -lt 1200 ]; then
-				nap_ms=20
-				sleep 0.02 2>/dev/null || sleep 1
+			: >"$tmp.stopped"
+			stop_child
+			break
+		fi
+		# Ramp the interval up, because the cost of being wrong is paid
+		# once: a harness that exits in 2ms was detected 5ms late instead of
+		# 20ms, and a turn that runs for a second still spends only its first
+		# 100ms at the short interval. `|| sleep 1` is the old fallback for a
+		# sleep that does not take fractions.
+		if [ "$elapsed" -lt 100 ]; then
+			nap_ms=5
+			# A spawned sleep costs about 1.5ms here, so the first look is
+			# cheaper at 1ms than at 5ms: the floor is the spawn, not the nap.
+			if [ "$elapsed" -lt 20 ]; then
+				nap_ms=1
+				sleep 0.001 2>/dev/null || sleep 0.005 2>/dev/null || sleep 1
 			else
-				nap_ms=100
-				sleep 0.1 2>/dev/null || sleep 1
+				sleep 0.005 2>/dev/null || sleep 1
 			fi
-			elapsed=$((elapsed + nap_ms))
-			# The poll's own cost is not in nap_ms, so the frame cadence would
-			# drift late at 1ms without it.
-			draw_at=$((draw_at - nap_ms - 1))
-		done
+		elif [ "$elapsed" -lt 1200 ]; then
+			nap_ms=20
+			sleep 0.02 2>/dev/null || sleep 1
+		else
+			nap_ms=100
+			sleep 0.1 2>/dev/null || sleep 1
+		fi
+		elapsed=$((elapsed + nap_ms))
+		# The poll's own cost is not in nap_ms, so the frame cadence would
+		# drift late at 1ms without it.
+		draw_at=$((draw_at - nap_ms - 1))
+		pulse_at=$((pulse_at - nap_ms - 1))
+	done
+	# The run ended on a thinking line: keep it, on its own row, above the
+	# answer instead of erasing it.
+	if [ "$show_live" = 1 ] && [ "$live_kind" = think ] && [ -n "${live:-}" ]; then
+		spin_draw '\n\033[0m\033[?25h'
+		spin_kept=1
+	fi
 }
-
 # A version number that moves when the harness writes, without a process.
 #
 # This used to be `wc -c`: one spawn per poll, and a streaming harness makes a
@@ -2108,7 +2160,7 @@ if tty_out; then
 	[ -n "$cols" ] || cols=$(tput cols 2>/dev/null)
 	case $cols in ''|*[!0-9]*) cols=80 ;; esac
 	[ "$cols" -ge 20 ] || cols=80
-	[ -n "${TERAT_TTY:-}" ] || printf '\n'
+	[ -n "${TERAT_TTY:-}" ] || [ -n "${spin_kept:-}" ] || printf '\n'
 	if command -v fold >/dev/null 2>&1; then
 		label | fold -s -w $((cols - 1))
 	else
