@@ -560,8 +560,7 @@ if [ "${1:-}" = acp ]; then
 	acp_dir=$(cd "$acp_dir" 2>/dev/null && pwd) || acp_dir=.
 	acp_self=$acp_dir/$(basename "$acp_self")
 	[ -f "$acp_self" ] && [ -r "$acp_self" ] || acp_self=$(command -v terat 2>/dev/null)
-	acp_tmp=$run_dir/acp
-	mkdir -p "$acp_tmp" 2>/dev/null
+	acp_tmp=$run_dir
 	trap 'run_cleanup' EXIT
 	trap 'run_cleanup' INT TERM
 	acp_awk=$acp_tmp/acp.awk

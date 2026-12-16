@@ -13,12 +13,19 @@ medians.
 
 | path | before | after | saved |
 | --- | ---: | ---: | ---: |
-| terat + fast-acp (pipe) | 31.99 ms | **28.59 ms** | 3.40 ms, 10.6% |
-| terat + fast-acp (pty, COLUMNS unset) | 36.54 ms | **33.26 ms** | 3.28 ms, 9.0% |
+| terat + fast-acp (pipe) | 33.38 ms | **29.00 ms** | 4.38 ms, 13.1% |
+| terat + fast-acp (pty, COLUMNS unset) | 38.38 ms | **33.74 ms** | 4.64 ms, 12.1% |
 
 The zsh wrapper now also exports its live `COLUMNS`; that was measured
 separately in the earlier lab runs and was not in this pty harness. The old
 "16.17 ms" figure in this file was from a different setup and is not comparable.
+
+The ACP handshake (initialize + session/new + a cancel notification) was
+measured separately at 100 interleaved runs each side: **60.43 ms old vs
+60.54 ms new**, i.e. unchanged. The ACP changes in this pass are correctness
+(no invalid reply to a cancel notification), not a speed claim. The extra
+`mktemp` for the private run directory replaces the old ACP `mktemp`; the ACP
+scratch uses the run directory itself so there is no extra `mkdir`.
 
 ## What changed
 
