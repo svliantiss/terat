@@ -25,31 +25,68 @@ typeset -g _terat_ask_bin=${_terat_ask_bin:-${${(%):-%x}:A:h}/terat}
 
 typeset -g TERAT_THREAD=${TERAT_THREAD:-$HOME/.terat/thread.$$}
 export TERAT_THREAD
-command mkdir -p "${TERAT_THREAD:h}" 2>/dev/null
-find "${TERAT_THREAD:h}" -name 'thread.[0-9]*' -mtime +1 -delete 2>/dev/null
-# The size of the capture file is read on every prompt and before every
-# command. `wc -c` was two processes and a subshell each time; zstat is a
-# builtin, so this is the difference between ~3 ms and ~0 ms per command.
-zmodload -F zsh/stat b:zstat 2>/dev/null
+# Old thread files are pruned only when a matching file exists. A glob with a
+# glob qualifier is a builtin; the old `find -delete` was a process on every
+# shell startup even when there was nothing to delete. The age is two days,
+# which is what find -mtime +1 selected. The thread directory itself is made
+# when the first command or question needs it (terat and _terat_cmd both check),
+# so there is no mkdir -p process at activation either.
+_terat_old=( "${TERAT_THREAD:h}"/thread.[0-9]*(N.mh+48) )
+(( $#_terat_old )) && command rm -f -- "${_terat_old[@]}" 2>/dev/null
+unset _terat_old
+
+# The size of the capture file is read while capturing a command. `wc -c` was
+# two processes and a subshell each time; zstat is a builtin, so this is the
+# difference between ~3 ms and ~0 ms per command. The module is loaded on the
+# first _terat_bytes call rather than on every shell startup.
+typeset -g _terat_stat=0
+# zsh/files makes rm and mkdir builtins, and zselect waits without a sleep
+# child. Both modules are loaded on first need, so a shell that runs no
+# commands pays neither the module load nor a process.
+typeset -g _terat_zfiles=0
+_terat_load_files() {
+	(( _terat_zfiles )) && return 0
+	zmodload -F zsh/files b:rm b:mkdir 2>/dev/null
+	zmodload zsh/zselect 2>/dev/null
+	_terat_zfiles=1
+	return 0
+}
+_terat_rm() {
+	(( _terat_zfiles )) || _terat_load_files
+	if (( ${+builtins[rm]} )); then
+		builtin rm "$@"
+	else
+		command rm "$@"
+	fi
+}
+_terat_mkdir() {
+	(( _terat_zfiles )) || _terat_load_files
+	if (( ${+builtins[mkdir]} )); then
+		builtin mkdir "$@"
+	else
+		command mkdir "$@"
+	fi
+}
+_terat_nap() {
+	(( _terat_zfiles )) || _terat_load_files
+	if (( ${+builtins[zselect]} )); then
+		zselect -t "$1" 2>/dev/null
+	else
+		sleep 0.02 2>/dev/null || sleep 1
+	fi
+}
 
 
 _terat_cmd() {
 	_terat_off=''
 	[[ -n $TERAT_RAW && ! -e $TERAT_RAW ]] && _terat_raw
-	# Only an interactive shell with a capture file has an offset to take.
-	# Assigning a command substitution unconditionally forked a subshell on
-	# every command even when the file did not exist.
-	if [[ -n $TERAT_RAW ]]; then
-		_terat_bytes
-		_terat_off=$REPLY
-	fi
 	[[ $1 == terat* || $1 == _terat* ]] && return
 	# The directory can vanish under a running shell: `terat uninstall` removes
 	# ~/.terat, and so does anything that clears it. Without this, every command
 	# after that printed "_terat_cmd:5: no such file or directory" until the
 	# terminal was closed, which reads as terat still being installed. The test
 	# is a builtin, so it costs nothing when the directory is there.
-	[[ -d ${TERAT_THREAD:h} ]] || command mkdir -p "${TERAT_THREAD:h}" 2>/dev/null
+	[[ -d ${TERAT_THREAD:h} ]] || _terat_mkdir -p "${TERAT_THREAD:h}" 2>/dev/null
 	print -r -- "cmd: $1" >>"$TERAT_THREAD" 2>/dev/null
 	_terat_pending=1
 	_terat_last=$1
@@ -58,6 +95,9 @@ _terat_cmd() {
 		_terat_pending=0
 		return 0
 	fi
+	_terat_raw_ensure
+	_terat_bytes
+	_terat_off=$REPLY
 	_terat_capture_on
 }
 
@@ -77,7 +117,7 @@ _terat_pty() {
 	setopt localoptions
 	[[ -n ${commands[script]-} ]] || return 1
 	local slv=$TERAT_RAW.slv pidf=$TERAT_RAW.pid
-	command rm -f "$slv" "$pidf"
+	_terat_rm -f "$slv" "$pidf"
 	# -onlcr matters. This pty exists so the trace can record what a command
 	# wrote, and it is fed the same bytes the real terminal gets. With onlcr on,
 	# the kernel turns every \n into \r\n *here* as well, and the user's terminal
@@ -90,7 +130,7 @@ _terat_pty() {
 	for i in 1 2; do
 		{ "${cmd[@]}" </dev/null 2>/dev/null } | tee -a "$TERAT_RAW" >&$_terat_out_fd &!
 		local job=$!
-		for i in {1..50}; do [[ -s $slv && -s $pidf ]] && break; sleep 0.02; done
+		for i in {1..100}; do [[ -s $slv && -s $pidf ]] && break; _terat_nap 1; done
 		[[ -s $slv && -s $pidf ]] && break
 		kill $job 2>/dev/null
 		cmd=(script -q -c "$body" /dev/null)
@@ -129,6 +169,18 @@ _terat_raw() {
 	_terat_pty || exec {_terat_tee_fd}>> >(tee -a "$TERAT_RAW")
 }
 
+# Start the raw capture relay on first need instead of at source. It sets up a
+# pty, a tee and a pid/slave wait (~40 ms on this machine), which every shell
+# paid at terminal activation even if it never ran a command. An explicitly
+# empty TERAT_RAW is the documented way to turn capture off.
+_terat_raw_ensure() {
+	(( _terat_tee_fd )) && return 0
+	[[ -o interactive ]] || return 1
+	(( ${+TERAT_RAW} )) && [[ -z $TERAT_RAW ]] && return 1
+	_terat_raw
+	return 0
+}
+
 _terat_capture_on() {
 	(( _terat_tee_fd )) || return 0
 	_terat_resize
@@ -140,6 +192,10 @@ _terat_bytes() {
 	REPLY=''
 	[[ -n $TERAT_RAW && -e $TERAT_RAW ]] || return 0
 	local st
+	if (( ! _terat_stat )); then
+		zmodload -F zsh/stat b:zstat 2>/dev/null
+		_terat_stat=1
+	fi
 	if zstat -A st +size -- "$TERAT_RAW" 2>/dev/null; then
 		REPLY=$st
 	else
@@ -188,7 +244,7 @@ _terat_grab() {
 	_terat_strip "$out"
 	out=$REPLY
 	[[ -n $out ]] || return 0
-	[[ -d ${TERAT_THREAD:h} ]] || command mkdir -p "${TERAT_THREAD:h}" 2>/dev/null
+	[[ -d ${TERAT_THREAD:h} ]] || _terat_mkdir -p "${TERAT_THREAD:h}" 2>/dev/null
 	{
 		print -r -- "out:"
 		(( n > cap )) && print -r -- "  (last $cap of $n lines)"
@@ -208,9 +264,17 @@ if (( ! ${+_terat_wrapped} )); then
 		typeset -g _terat_bin=${commands[starship]}
 		PROMPT=${PROMPT//${_terat_bin}/_terat_render}
 		_terat_render() {
+			# Outside ask mode nothing is substituted, so run the user's
+			# starship straight to the terminal. Capturing it with $(...)
+			# forked a subshell on every prompt for output that was printed
+			# unchanged.
+			if (( ! TERAT_MODE )); then
+				"$_terat_bin" "$@" 2>/dev/null || print -rn -- '%~ '
+				return 0
+			fi
 			local p
 			p=$("$_terat_bin" "$@" 2>/dev/null) || p='%~ '
-			(( TERAT_MODE )) && p=${p//$TERAT_GLYPH/$TERAT_SYMBOL}
+			p=${p//$TERAT_GLYPH/$TERAT_SYMBOL}
 			print -rn -- "$p"
 		}
 		_terat_glyph() { : }
@@ -245,7 +309,10 @@ _terat_plugins() {
 }
 typeset -g _terat_busy=0
 typeset -g _terat_hl _terat_as
-typeset -g _terat_expand=$([[ -o histexpand ]] && print 1)
+# A direct assignment, not `$( [[ -o histexpand ]] && print 1 )`: the command
+# substitution forked a subshell at every shell start for a one-character value.
+typeset -g _terat_expand=
+[[ -o histexpand ]] && _terat_expand=1
 
 _terat_apply() {
 	_terat_glyph
@@ -310,9 +377,16 @@ bindkey '@' _terat_at
 # changes nothing except a word that starts with `@` or `#`.
 typeset -g _terat_tab_prev=
 if [[ -z $_terat_tab_prev ]]; then
-	local -a _terat_tabb
-	_terat_tabb=( ${(z)$(bindkey '^I' 2>/dev/null)} )
-	_terat_tab_prev=${_terat_tabb[2]:-expand-or-complete}
+	# Reading bindkey through a temp file avoids the command-substitution fork
+	# (~1.2 ms at startup). The file is removed with the builtin from zsh/files,
+	# which _terat_rm loads on first use.
+	local _terat_tabfile=${TMPDIR:-/tmp}/.terat-tab.$$
+	: >"$_terat_tabfile"
+	bindkey '^I' >"$_terat_tabfile" 2>/dev/null
+	local _terat_tabkey _terat_tabprev _terat_tabrest
+	IFS=' ' read -r _terat_tabkey _terat_tabprev _terat_tabrest <"$_terat_tabfile"
+	_terat_rm -f "$_terat_tabfile"
+	_terat_tab_prev=${_terat_tabprev:-expand-or-complete}
 	[[ $_terat_tab_prev == _terat_tab ]] && _terat_tab_prev=expand-or-complete
 fi
 
@@ -511,24 +585,27 @@ _terat_accept() {
 				eval -- "$cmd"
 				local rc=$?
 				[ -n "$tio" ] && stty "$tio" </dev/tty 2>/dev/null
-				command rm -f "$out"
+				_terat_rm -f "$out"
 				_terat_pending=0 _terat_off=''
 				_terat_apply
 				zle reset-prompt 2>/dev/null
 				return
 			fi
-			local off=$(_terat_bytes)
+			_terat_raw_ensure
+			local off
+			_terat_bytes
+			off=${REPLY:-0}
 			_terat_capture_on
 			eval -- "$cmd"
 			local rc=$?
 			_terat_capture_off
-			off=${off:-0}
 			local i prev=-1 now
 			for i in {1..40}; do
-				now=$(_terat_bytes)
+				_terat_bytes
+				now=${REPLY:-0}
 				[[ $now == $prev ]] && break
 				prev=$now
-				sleep 0.02
+				_terat_nap 2
 			done
 			if [[ -n $TERAT_RAW && -s $TERAT_RAW && $now -gt $off ]]; then
 				command tail -c +$((off + 1)) "$TERAT_RAW" >"$out" 2>/dev/null
@@ -541,7 +618,7 @@ _terat_accept() {
 					>>"$TERAT_THREAD" || print -r -- "out:" >>"$TERAT_THREAD"
 				command tail -n "$cap" "$out" | command sed 's/^/  /' >>"$TERAT_THREAD"
 			fi
-			command rm -f "$out"
+			_terat_rm -f "$out"
 			(( rc )) && print -r -- "exit: $rc" >>"$TERAT_THREAD"
 			_terat_pending=0 _terat_off=''
 			# The command's output went straight to the terminal, so the prompt
@@ -675,7 +752,8 @@ add-zsh-hook preexec _terat_cmd
 # re-capturing the answer. Strip any existing copy first so sourcing is
 # idempotent; add-zsh-hook does the same job for preexec above.
 precmd_functions=(_terat_rc ${precmd_functions:#_terat_rc})
-[[ -o interactive ]] && _terat_raw
+# The capture pty relay is started on first need by _terat_raw_ensure, not here.
+# It costs about 40 ms to set up and an opened-and-closed shell never uses it.
 
 
 _terat_shutdown() {
@@ -690,7 +768,7 @@ _terat_owner=${_terat_owner:-$$}
 _terat_clean() {
 	(( $$ == _terat_owner )) || return 0
 	_terat_shutdown
-	[[ -n $TERAT_RAW ]] && command rm -f "$TERAT_RAW" "$TERAT_RAW.slv" "$TERAT_RAW.pid"
+	[[ -n $TERAT_RAW ]] && _terat_rm -f "$TERAT_RAW" "$TERAT_RAW.slv" "$TERAT_RAW.pid"
 }
 add-zsh-hook zshexit _terat_clean
 

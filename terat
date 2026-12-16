@@ -27,7 +27,14 @@ if [ -z "$run_dir" ]; then
 	(umask 077; mkdir "$run_dir" 2>/dev/null) ||
 		{ printf 'terat: cannot create a private temporary directory\n' >&2; exit 1; }
 fi
-run_cleanup() { [ -n "${run_dir:-}" ] && rm -rf "$run_dir" 2>/dev/null; }
+run_cleanup() {
+	[ -n "${run_dir:-}" ] || return 0
+	rm -rf "$run_dir" 2>/dev/null
+	# Clearing the name makes the explicit tmp_files calls and the EXIT trap
+	# share one removal instead of spawning rm twice for every question.
+	run_dir=''
+	return 0
+}
 trap 'run_cleanup' EXIT
 trap 'run_cleanup; exit 130' INT TERM
 tmp=$run_dir/out
@@ -1664,7 +1671,8 @@ while IFS= read -r f; do
 	[ "$size" -gt "$room" ] && printf '\n[... truncated at %s bytes]' "$room" >>"$tmp.attach"
 	printf '\n\n' >>"$tmp.attach"
 done <"$tmp.uniq"
-rm -f "$tmp.files" "$tmp.uniq"
+# The file list lives inside the private run directory, so the one run_cleanup
+# removes it too. A separate rm here was a whole process on every question.
 # TERAT_CMD keeps shell word splitting for the command; image paths go in a
 # separate newline argument file so a path with spaces stays one argument.
 
@@ -1738,7 +1746,7 @@ stop_child() {
 tmp_files() {
 	# Everything this run made lives in run_dir; one removal is the whole
 	# cleanup. The thread file is outside it and persists by design.
-	rm -rf "$run_dir" 2>/dev/null
+	run_cleanup
 	return 0
 }
 

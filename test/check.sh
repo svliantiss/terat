@@ -1697,6 +1697,10 @@ PYX
 	# are gone, and a gate that silently skips is not a gate.
 	cat >"$D/bangpty.py" <<'PY'
 import os, pty, fcntl, termios, struct, time, select, sys
+thread = "/tmp/terat-bang-thread-%d" % os.getpid()
+try: os.unlink(thread)
+except OSError: pass
+os.environ["TERAT_THREAD"] = thread
 pid, fd = pty.fork()
 if pid == 0:
     os.environ.update({"TERM": "xterm-256color"})
@@ -1721,7 +1725,14 @@ os.write(fd, b"PROMPT='<<P>> '; source " + sys.argv[1].encode() + b"\n")
 drain(1.0)
 # The capture pty is what records the trace, and it is also what used to
 # double-space the output. Ask for it explicitly so both are exercised.
-os.write(fd, b"_terat_raw; TERAT_MODE=1; _terat_apply; BUFFER=\n")
+os.write(fd, b"_terat_raw\n")
+drain(1.2)
+# Put bytes in the relay file before the bang command. The assignment hides
+# the contiguous marker from the thread's `cmd:` line, so finding it in the
+# thread would mean the bang path used a zero offset and copied old bytes.
+os.write(fd, b'A=OLD; B=MARK; printf \'%s\\n\' "$A$B" >>"$TERAT_RAW"\n')
+drain(0.5)
+os.write(fd, b"TERAT_MODE=1; _terat_apply; BUFFER=\n")
 drain(1.5)
 # Everything before this point is setup and must not be measured.
 mark = len(buf)
@@ -1738,11 +1749,18 @@ dbl = "\r\r\n" in seg
 # 3. the prompt is painted again underneath, or the session looks hung.
 tail = seg.rsplit("\n", 1)[-1]
 back = glyph in tail[-120:]
-print("DUPS=%d DBL=%s BACK=%s" % (dups, dbl, back))
+try:
+    thread_text = open(thread, encoding="utf-8").read()
+except OSError:
+    thread_text = ""
+last_cmd = thread_text.rfind("cmd:")
+bang_thread = thread_text[last_cmd:] if last_cmd >= 0 else ""
+print("DUPS=%d DBL=%s BACK=%s OUT=%s OLDMARK=%s" % (
+    dups, dbl, back, "out:" in bang_thread and "DUP" in bang_thread, "OLDMARK" in bang_thread))
 PY
 	bang=$(cd /tmp && python3 "$D/bangpty.py" "$D/terat.zsh" 2>&1 | tail -1)
-	[ "$bang" = "DUPS=1 DBL=False BACK=True" ] ||
-		fail "!cmd in ask mode duplicates its line, double-spaces its output, or loses the prompt: $bang"
+	[ "$bang" = "DUPS=1 DBL=False BACK=True OUT=True OLDMARK=False" ] ||
+		fail "!cmd in ask mode duplicates its line, double-spaces its output, loses the prompt, or reads the wrong capture offset: $bang"
 	note="$note+bang-clean"
 	# `!cmd` must not lose output that ends without a newline. The prompt was
 	# repainted with `zle reset-prompt`, which erases from the cursor to the end
@@ -2332,12 +2350,100 @@ esac
 	fail "terat.zsh did not recreate the thread dir it appends to"
 note="$note+thread-dir"
 
+# Sourcing terat.zsh used to start the capture pty+tee relay immediately (about
+# 40 ms) and to run mkdir and find on every interactive shell. Both are gone:
+# the thread directory is made when a command needs it and pruned threads are
+# matched by a glob, with no process when there is nothing to prune.
+rm -rf /tmp/zstart && mkdir -p /tmp/zstart/bin /tmp/zstart/home
+for _c in mkdir find; do
+	_real=$(command -v "$_c")
+	printf '#!/bin/sh\nprintf "%%s\\n" %s >>/tmp/zstart/log\nexec %s "$@"\n' "$_c" "$_real" >"/tmp/zstart/bin/$_c"
+	chmod +x "/tmp/zstart/bin/$_c"
+done
+: >/tmp/zstart/log
+zout=$(HOME=/tmp/zstart/home TMPDIR=/tmp/zstart PATH="/tmp/zstart/bin:$PATH" \
+	zsh -f -i -c '
+unset TERAT_RAW
+source "$1"
+print -r -- "raw=${+TERAT_RAW}"
+' _ "$D/terat.zsh" 2>&1)
+[ "$zout" = "raw=0" ] || fail "sourcing terat.zsh started capture state: [$zout]"
+grep -q '^mkdir' /tmp/zstart/log && fail "sourcing terat.zsh still spawned mkdir"
+grep -q '^find' /tmp/zstart/log && fail "sourcing terat.zsh still spawned find"
+note="$note+startup-no-spawn"
+note="$note+startup-lazy-raw"
+
+# The raw capture relay is started on the first non-TUI command and not for
+# `terat ...` or TUI commands. A stub replaces _terat_raw here so the test does
+# not need a pty, and counts calls.
+zout=$(HOME=/tmp/zstart/home TMPDIR=/tmp/zstart TERAT_THREAD=/tmp/zstart/home/.terat/thread.$$ \
+	zsh -f -i -c '
+unset TERAT_RAW
+source "$1"
+print -r -- "src=${+TERAT_RAW}"
+_raw_calls=0
+_terat_raw() { _raw_calls=$((_raw_calls+1)); TERAT_RAW=/tmp/zstart/raw.$$; : >"$TERAT_RAW"; }
+_terat_capture_on() { : }
+_terat_cmd "terat pi q"
+print -r -- "terat=$_raw_calls"
+_terat_cmd "vim foo"
+print -r -- "tui=$_raw_calls"
+_terat_cmd "/usr/bin/true"
+print -r -- "cmd=$_raw_calls off=${_terat_off:-unset}"
+' _ "$D/terat.zsh" 2>&1)
+case $zout in
+*'src=0'*'terat=0'*'tui=0'*'cmd=1 off=0'*) ;;
+*) fail "lazy raw capture did not start only for a normal command: [$zout]" ;;
+esac
+note="$note+lazy-raw-use"
+
+# The prompt wrapper runs starship directly when not in ask mode. The old
+# command substitution gave starship a pipe or a temp file as stdout (zsh
+# uses either) even when the answer was printed unchanged; the fake checks
+# both and reports `direct` only when the wrapper hands it the caller's
+# stdout.
+rm -rf /tmp/tprompt && mkdir -p /tmp/tprompt/bin
+cat >/tmp/tprompt/bin/starship <<'SH'
+#!/bin/sh
+if [ -p /dev/stdout ] || [ -f /dev/stdout ]; then r=captured; else r=direct; fi
+printf '%s' "$r" > /tmp/tprompt/kind
+printf 'PROMPT'
+SH
+chmod +x /tmp/tprompt/bin/starship
+zout=$(PATH="/tmp/tprompt/bin:$PATH" HOME=/tmp/tprompt TERAT_MODE=0 TERAT_RAW='' \
+	zsh -f -i -c '
+PROMPT="\$(/tmp/tprompt/bin/starship prompt)"
+source "$1"
+_terat_render prompt >/dev/null
+' _ "$D/terat.zsh" 2>&1)
+[ "$(cat /tmp/tprompt/kind 2>/dev/null)" = direct ] ||
+	fail "the prompt wrapper still captured starship through a pipe or temp file: [$(cat /tmp/tprompt/kind 2>/dev/null)]"
+note="$note+prompt-direct"
+
+# A hints install with no existing pre-redraw hook must not load (and compile)
+# the add-zle-hook-widget helper: it was ~2 ms of the install. With a host hook
+# present the helper is still used; the host-safety test below covers that.
+rm -rf /tmp/hbare && mkdir -p /tmp/hbare
+hout=$(cd /tmp && HOME=/tmp/hbare zsh -fc '
+zmodload zsh/zle
+source "$1/terat.zsh"
+source "$1/extras/terat-hints.zsh"
+_terat_hint_install
+print -r -- "azhw=${_terat_hint_azhw:-0} helper=$(( $+functions[add-zle-hook-widget] ))"
+' _ "$D" 2>&1)
+case $hout in
+*'azhw=0 helper=0'*) ;;
+*) fail "bare hints install still loaded the hook helper: [$hout]" ;;
+esac
+note="$note+hints-bare-install"
+
 # A leanness budget. terat's cost is process spawns, not code, so the number of
 # spawns is the number to hold down. Reading the five-line settings file with
-# one awk per key used to cost five of them on every question; this counts the
-# awk calls and fails if that comes back. Measured: 9 before, 4 after.
+# one awk per key used to cost five of them on every question; a private run
+# directory was removed three times (file lists, then tmp_files, then the EXIT
+# trap). This counts the calls and fails if either comes back.
 rm -rf /tmp/lb && mkdir -p /tmp/lb/bin
-for _c in awk; do
+for _c in awk rm; do
 	_real=$(command -v "$_c")
 	printf '#!/bin/sh\nprintf "%%s\\n" %s >>/tmp/lb/log\nexec %s "$@"\n' "$_c" "$_real" >"/tmp/lb/bin/$_c"
 	chmod +x "/tmp/lb/bin/$_c"
@@ -2348,6 +2454,9 @@ PATH="/tmp/lb/bin:$PATH" TERAT_CMD="$D/pi" sh "$D/terat" 'q' </dev/null >/dev/nu
 _nawk=$(grep -c '^awk$' /tmp/lb/log)
 [ "$_nawk" -le 4 ] ||
 	fail "one answer spawned $_nawk awk processes; reading the settings file must not need one per key"
+_nrm=$(grep -c '^rm$' /tmp/lb/log)
+[ "$_nrm" -eq 1 ] ||
+	fail "one answer spawned $_nrm rm processes; the private run directory must be removed once"
 note="$note+lean-spawns"
 
 # zerostack has no --base-url flag: a custom endpoint means a config.toml handed

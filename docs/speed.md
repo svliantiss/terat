@@ -27,7 +27,107 @@ measured separately at 100 interleaved runs each side: **60.43 ms old vs
 `mktemp` for the private run directory replaces the old ACP `mktemp`; the ACP
 scratch uses the run directory itself so there is no extra `mkdir`.
 
-## What changed
+## Second pass: shell activation and the question path
+
+The first table measured `78a3b87` to the working tree before this pass. This
+pass starts at the committed tree `65c437e` and compares it with the working
+tree after the changes in sections 8-12. The same machine, fake endpoint,
+485-line fixture, tracing off, and separate directory trees for both sides.
+Question rows are 60 interleaved runs. The shell rows are medians of six
+alternating batches of ten fresh pty processes each; a process includes its
+exit, so the cleanup after `source` is in the number. The raw row is explicit
+`_terat_raw` in an interactive shell, six alternating batches of 20 runs.
+
+| path | before | after | saved |
+| --- | ---: | ---: | ---: |
+| terat + fast-acp (pipe) | 34.34 ms | **28.53 ms** | 5.81 ms, 16.9% |
+| terat + fast-acp (pty, COLUMNS unset) | 40.87 ms | **34.86 ms** | 6.01 ms, 14.7% |
+| zsh bare, interactive `-c :` | 8.19 ms | **8.06 ms** | baseline |
+| source terat.zsh (capture enabled) | 66.98 ms | **18.85 ms** | 48.13 ms, 71.9% |
+| source terat.zsh (`TERAT_RAW=''`) | 24.11 ms | **18.55 ms** | 5.56 ms, 23.1% |
+| source terat.zsh + terat-hints.zsh | 72.70 ms | **20.01 ms** | 52.70 ms, 72.5% |
+| explicit raw relay setup | 40.31 ms | **19.84 ms** | 20.47 ms, 50.8% |
+
+The old default started the capture relay at source time; the new default does
+not, which is the bulk of the 48 ms. The remaining 5.6 ms under `TERAT_RAW=''`
+is the `mkdir`, `find`, and two command substitutions that used to run at every
+interactive shell start. Hints now add about 1.2 ms over terat.zsh alone, where
+they added 5.7 ms. A real question still pays the agent's own startup, which
+dominates the table; the startup comparisons here only isolate terat.
+
+## Second-pass changes (8-12)
+
+### 8. Question path cleans up once (2026-12-16)
+
+A private run directory was removed three times on every question: once after
+the attachment list, once in `tmp_files`, and again in the EXIT trap. `run_cleanup` is now
+idempotent (it clears `run_dir` after the one `rm -rf`), the separate `rm` of
+the attachment list is gone, and the measured pipe run went from **34.34 ms to
+28.53 ms** and the pty run from **40.87 ms to 34.86 ms**. `test/check.sh` now
+shims `rm` and fails if one answer spawns more than one.
+
+### 9. zsh activation does not start capture or spawn at source
+
+Sourcing was 66.98 ms with capture enabled, 24.11 ms with it disabled,
+and 72.70 ms with hints. The new path is 18.85 ms, 18.55 ms, and 20.01 ms.
+
+- `_terat_raw` (the pty + `tee` relay) is no longer called at source time. On
+  the first normal command, `_terat_raw_ensure` starts it. `terat ...` and TUI
+  commands do not need the relay, and the test covers both.
+- `mkdir` and `find` are gone from source time. The thread directory is created
+  when a command writes to it, and old threads are selected with the glob
+  qualifier `(N.mh+48)` so there is no process at all when there is nothing to
+  prune.
+- `zsh/stat`, `zsh/files`, and `zselect` are loaded on first use. The normal
+  startup path no longer loads `zsh/stat`; `zsh/files` loads when `_terat_rm` is
+  first needed, including the Tab-binding capture.
+- The two source-time command substitutions are gone. `_terat_expand` assigns
+  directly, and `_terat_tab_prev` captures `bindkey '^I'` through a temp file
+  and `read`, removing the substitution fork.
+- The capture relay's own setup also uses the builtins: `_terat_clean`,
+  `_terat_grab`, `_terat_raw`, and `_terat_accept` use `_terat_rm`/`_terat_mkdir`
+  from `zsh/files`, and polling uses the `zselect` builtin sleep. Explicit relay
+  setup went from **40.31 ms to 19.84 ms**. The first normal command pays this
+  setup, not every new terminal.
+
+### 10. Hints install loads the hook helper only when it is needed (H2)
+
+`bindkey '^I'` was captured with a command substitution (~1.2 ms at startup);
+it now writes to a temp file that `read` consumes and `_terat_rm` removes
+(~0.3 ms once `zsh/files` is loaded). `add-zle-hook-widget` was autoloaded and
+called on every install, even when the `zle-line-pre-redraw` widget was absent
+and there was nothing to chain; that autoload costs about 2 ms. It is
+now loaded only when the widget table actually has `zle-line-pre-redraw`
+(checked through `zsh/zleparameter`, a microsecond module load); otherwise
+`zle -N zle-line-pre-redraw` is bound directly. With a host hook present the
+helper path is still used, so syntax highlighting still composes. Hints startup
+went from **72.70 ms to 20.01 ms** in the full tree comparison; isolated against
+the new terat.zsh, the hints file now adds **about 1.2 ms** instead of **about
+5.7 ms**. The existing host-safety test and a new bare-install test both pass.
+
+### 11. The prompt wrapper does not capture starship outside ask mode
+
+`_terat_render` now runs starship directly and prints its output when
+`TERAT_MODE` is unset; the old path always did `p=$(starship)` and printed `$p`,
+creating a pipe or temp-file capture even when the text was unchanged. This was a
+small difference per prompt (about 12.9 to 12.7 ms in a standalone pty
+measurement, within variation), so the claim here is only that the capture is
+gone and a test asserts starship inherits its caller's stdout. The ask-mode
+path still captures the output because it has to substitute `_terat_render`'s
+result.
+
+### 12. `!cmd` reads the capture offset without a subshell
+
+The bang path used `local off=$(_terat_bytes)`. `_terat_bytes` sets `REPLY`
+and prints nothing, so `off` was always empty (zero) even when the relay file
+already had bytes from earlier commands; the restructure had introduced this
+subshell, which also removed the builtin benefit.
+It now calls `_terat_bytes` and reads `$REPLY`, which keeps the offset correct
+without a subshell. The bang-clean pty test now seeds the relay file before `!`
+and fails if the new command's output block is missing or if the old marker
+reappears in it; it fails on `65c437e` and passes on the working tree.
+
+## First-pass changes (1-7)
 
 ### 1. fast-acp gets the prompt on stdin (T9)
 
@@ -102,11 +202,13 @@ starting the agent is the largest part, and a real model call is orders of
 magnitude above both.
 
 On this machine a process spawn is about 2.7 ms and `/bin/sh -c :` is about
-5.1 ms. A 29.0 ms question cannot become 100x faster: 100x is 0.29 ms, roughly
+5.1 ms. A 28.5 ms question cannot become 100x faster: 100x is 0.29 ms, roughly
 ten times below one process spawn and twenty times below starting the shell.
 The floor is the process model, not terat's shell code. The answer extraction
 itself is still one awk for JSON streams, and the private run directory pays one
-`mktemp`.
+`mktemp`. A newly opened terminal now costs about 18.9 ms to source terat.zsh
+(bare zsh is 8.1 ms), and the first normal command in it pays the 19.8 ms relay
+setup once rather than at source.
 
 Where the rest of the measured time goes is the agent and the endpoint; a real
 model answer in the same setup was in the seconds. The harness, not terat's
@@ -119,4 +221,8 @@ principle behind that conclusion.
 same construct as the table (median of five, after a warmup). The suite also
 asserts the changes above where they are deterministic (answer precedence, T9
 stdin, argv spaces, `.env` precedence, no fold for a short tty answer, one awk
-for the thread, host-safe Tab/re-redraw, and the H1 answer) so a regression fails the gate.
+for the thread, host-safe Tab/re-redraw, and the H1 answer), and now also that
+one answer spawns exactly one `rm`, startup spawns no `mkdir`/`find`, the relay
+starts only for a normal command, a bare hints install does not load the hook
+helper, and the prompt wrapper gives starship the caller's stdout. A regression
+fails the gate.

@@ -421,9 +421,16 @@ _terat_hint_install() {
 	# autosuggestions, or the completion widget) and hand it back when no fix
 	# is armed. Hard-coding expand-or-complete broke completion whenever this
 	# extension was sourced after a widget that owned Tab.
-	local -a _tabb
-	_tabb=( ${(z)$(bindkey '^I' 2>/dev/null)} )
-	local _prev=${_tabb[2]:-expand-or-complete}
+	# bindkey's output goes through a temp file rather than a command
+	# substitution: the substitution forks a shell (~1.2 ms), the file path with
+	# builtin rm is ~0.3 ms once zsh/files is loaded, which _terat_rm does.
+	local _tabfile=${TMPDIR:-/tmp}/.terat-hint-tab.$$
+	: >"$_tabfile"
+	bindkey '^I' >"$_tabfile" 2>/dev/null
+	local _tabkey _prev _rest
+	IFS=' ' read -r _tabkey _prev _rest <"$_tabfile"
+	_terat_rm -f "$_tabfile"
+	_prev=${_prev:-expand-or-complete}
 	[[ $_prev == _terat_hint_tab ]] || typeset -g _terat_hint_prev_tab=$_prev
 	zle -N _terat_hint_tab
 	bindkey '^I' _terat_hint_tab
@@ -437,17 +444,29 @@ _terat_hint_install() {
 	zle -N zle-line-init _terat_hint_line_init
 
 	zle -N _terat_hint_pre_redraw
-	# add-zle-hook-widget chains all line-pre-redraw hooks properly. Fall back
-	# to saving and calling the previous function only on older shells without
-	# the helper, so syntax highlighting survives either path.
 	_terat_hint_azhw=''
-	if autoload -Uz add-zle-hook-widget 2>/dev/null &&
-		add-zle-hook-widget line-pre-redraw _terat_hint_pre_redraw 2>/dev/null; then
-		typeset -g _terat_hint_azhw=1
-	else
-		if (( $+functions[zle-line-pre-redraw] )); then
+	# add-zle-hook-widget chains all line-pre-redraw hooks properly. Autoloading
+	# it costs ~2 ms the first time (its function file is read and compiled), so
+	# only load it when there is an existing pre-redraw hook to protect, which
+	# is the syntax-highlighting case. With no hook to chain, bind directly: if
+	# a plugin later loads add-zle-hook-widget, that helper captures the widget
+	# that is already installed as its first hook. A later plugin that assigns
+	# zle-line-pre-redraw itself would clobber the helper path too.
+	# zle-line-pre-redraw is a widget, not necessarily a function: zle -N only
+	# records it in the widget table. zsh/zleparameter exposes that table and
+	# loads in microseconds.
+	zmodload zsh/zleparameter 2>/dev/null
+	if (( $+widgets[zle-line-pre-redraw] )); then
+		if autoload -Uz add-zle-hook-widget 2>/dev/null &&
+			add-zle-hook-widget line-pre-redraw _terat_hint_pre_redraw 2>/dev/null; then
+			typeset -g _terat_hint_azhw=1
+		else
+			# Older shells without the helper: save and call the previous
+			# function so syntax highlighting survives.
 			functions[_terat_hint_orig_pre_redraw]="$functions[zle-line-pre-redraw]"
+			zle -N zle-line-pre-redraw _terat_hint_pre_redraw
 		fi
+	else
 		zle -N zle-line-pre-redraw _terat_hint_pre_redraw
 	fi
 }
