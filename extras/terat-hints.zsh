@@ -163,13 +163,15 @@ _terat_is_anagram() {
 _terat_hint_closest() {
 	setopt localoptions extendedglob
 	local want=$1
-	local -a words
-	words=(${(f)2})
+	shift
+	local -a words=("$@")
 	# One child for all candidates. `dist=$(_terat_editdist ...)` inside the
 	# loop forked a subshell per candidate: 1429 candidates was ~530 ms on
 	# command-not-found, the slowest thing in the whole shell layer. The same
-	# Damerau-Levenshtein DP and tie-break run in awk in a few ms.
-	print -l -- "${words[@]}" 2>/dev/null | awk -v want="$want" -v max="$_TERAT_TYPO_MAX" '
+	# Damerau-Levenshtein DP and tie-break run in awk in a few ms. The array
+	# goes straight into a here-string; print -l piped to awk and sort -u in
+	# the caller were two more processes on every typo (H1, measured).
+	awk -v want="$want" -v max="$_TERAT_TYPO_MAX" '
 		function anagram(a, b,    i, n, c, p, y) {
 			if (length(a) != length(b)) return 0
 			y = b
@@ -223,7 +225,7 @@ _terat_hint_closest() {
 			}
 		}
 		END { if (bestd <= max) print best }
-	'
+	' <<< "${(F)words}"
 	return 0
 }
 
@@ -291,9 +293,11 @@ _terat_rule_command_not_found() {
 	# into $TERAT_RAW, because zsh sends "command not found" to stderr, so the
 	# typed name is what identifies the typo.
 	(( _tc_rc == 127 )) || return 1
-	local known want
-	known=$(print -l -- ${(k)commands} ${(k)aliases} ${(k)functions} ${(k)builtins} 2>/dev/null | sort -u)
-	want=$(_terat_hint_closest "$_tc_head" "$known")
+	local -a known
+	known=( ${(k)commands} ${(k)aliases} ${(k)functions} ${(k)builtins} )
+	known=( ${(u)known} )
+	local want
+	want=$(_terat_hint_closest "$_tc_head" "${known[@]}")
 	[[ -n $want ]] || return 1
 	_terat_reply=${_tc_cmd/#${_tc_head}/$want}; return 0
 }
@@ -377,10 +381,15 @@ _terat_hint_tab() {
 		zle -R
 		return 0
 	fi
-	zle expand-or-complete
+	zle ${_terat_hint_prev_tab:-expand-or-complete}
 }
 
 _terat_hint_pre_redraw() {
+	# Chain the previous line-pre-redraw hook first: syntax highlighting and
+	# other plugins use this widget too. The old version replaced it.
+	if (( $+functions[_terat_hint_orig_pre_redraw] )); then
+		_terat_hint_orig_pre_redraw
+	fi
 	# Any edit invalidates the suggestion, so it never sits in front of text it
 	# no longer matches. Same rule zsh-autosuggestions applies.
 	[[ -n $_terat_fix ]] || return 0
@@ -403,6 +412,14 @@ _terat_hint_install() {
 		typeset -g _terat_hint_saw_autosuggest=1
 	fi
 
+	# Remember whatever `^I` was bound to (terat's own @file completion,
+	# autosuggestions, or the completion widget) and hand it back when no fix
+	# is armed. Hard-coding expand-or-complete broke completion whenever this
+	# extension was sourced after a widget that owned Tab.
+	local -a _tabb
+	_tabb=( ${(z)$(bindkey '^I' 2>/dev/null)} )
+	local _prev=${_tabb[2]:-expand-or-complete}
+	[[ $_prev == _terat_hint_tab ]] || typeset -g _terat_hint_prev_tab=$_prev
 	zle -N _terat_hint_tab
 	bindkey '^I' _terat_hint_tab
 
@@ -415,7 +432,19 @@ _terat_hint_install() {
 	zle -N zle-line-init _terat_hint_line_init
 
 	zle -N _terat_hint_pre_redraw
-	zle -N zle-line-pre-redraw _terat_hint_pre_redraw
+	# add-zle-hook-widget chains all line-pre-redraw hooks properly. Fall back
+	# to saving and calling the previous function only on older shells without
+	# the helper, so syntax highlighting survives either path.
+	_terat_hint_azhw=''
+	if autoload -Uz add-zle-hook-widget 2>/dev/null &&
+		add-zle-hook-widget line-pre-redraw _terat_hint_pre_redraw 2>/dev/null; then
+		typeset -g _terat_hint_azhw=1
+	else
+		if (( $+functions[zle-line-pre-redraw] )); then
+			functions[_terat_hint_orig_pre_redraw]="$functions[zle-line-pre-redraw]"
+		fi
+		zle -N zle-line-pre-redraw _terat_hint_pre_redraw
+	fi
 }
 
 # --- the hook ------------------------------------------------------------
@@ -478,7 +507,15 @@ _terat_hint_uninstall() {
 	_terat_fix=''
 	_terat_hint_unpaint
 	POSTDISPLAY=
-	bindkey '^I' expand-or-complete
+	bindkey '^I' ${_terat_hint_prev_tab:-expand-or-complete}
+	if [[ -n ${_terat_hint_azhw:-} ]]; then
+		add-zle-hook-widget -d line-pre-redraw _terat_hint_pre_redraw 2>/dev/null
+	elif (( $+functions[_terat_hint_orig_pre_redraw] )); then
+		zle -N zle-line-pre-redraw _terat_hint_orig_pre_redraw
+	else
+		zle -D zle-line-pre-redraw 2>/dev/null
+	fi
+	_terat_hint_azhw=''
 	zle -D _terat_hint_tab 2>/dev/null
 	zle -D _terat_hint_line_init 2>/dev/null
 	zle -D _terat_hint_pre_redraw 2>/dev/null
@@ -490,6 +527,7 @@ _terat_hint_uninstall() {
 typeset -g _TERAT_TYPO_MAX=2
 
 typeset -g _terat_fix=''
+typeset -g _terat_hint_prev_tab='' _terat_hint_azhw=''
 typeset -g _tc_cmd='' _tc_head='' _tc_rc=0 _tc_out=''
 typeset -g _terat_reply='' _terat_failed_rc='' _terat_failed_cmd=''
 precmd_functions+=(_terat_hint_precmd)

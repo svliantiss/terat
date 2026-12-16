@@ -639,7 +639,7 @@ _terat_run() {
 	# _terat_capture_off above restores the real stdout first, so terat draws
 	# straight onto the terminal. TERAT_TTY=1 stops terat adding its own leading
 	# newline, which is already printed above.
-	TERAT_TTY=1 "$bin" -- "${_terat_out[@]}"
+	COLUMNS=$COLUMNS TERAT_TTY=1 "$bin" -- "${_terat_out[@]}"
 
 	# Accepting the empty line is what makes zsh close the command and paint the
 	# next prompt at its normal size and place. It is required on both paths.

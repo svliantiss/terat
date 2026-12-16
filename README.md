@@ -117,7 +117,7 @@ agent, so there is one credential store instead of eight config files.
 | `grok` | `grok -p {}` | viewer |
 | `zerostack` | `zerostack -p {}` | unknown |
 | `dsh` | `dsh --profile headless {}` | model input |
-| `fast-acp` | `fast-acp -p {}` | flag |
+| `fast-acp` | `fast-acp -p` | flag |
 
 `terat attach` prints that matrix. "Unknown" is honest: zerostack has not been
 checked. Image handling is not one feature: fast-acp receives known image types

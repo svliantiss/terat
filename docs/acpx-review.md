@@ -127,6 +127,10 @@ json.decoder.JSONDecodeError: Expecting value: line 1 column 23 (char 22)
 Source: `terat:656-657`, `acp_reply` at `terat:398`. A strict client dies on the
 frame.
 
+**Fixed 2026-12-16.** `acp_reply` now returns without printing when the id is
+empty, so a notification gets no frame; the suite sends a cancel notification
+with no running turn and asserts that no `"id":,` line is produced.
+
 Open Interpreter's Rust ACP server gets this right *by construction*, which is
 the proof it is a bug and not a design choice — it registers cancel through
 `on_receive_notification`, whose closure returns `Ok(())` and has no channel to
@@ -366,7 +370,7 @@ script, not a gate.
 | --- | --- | --- | --- |
 | 1 | `fail()` must `exit 1` | 1 char | `RESULT=FAIL` currently exits 0; CI cannot catch anything |
 | 2 | Reject a non-string/non-absolute `cwd` instead of `cd .` | ~4 lines | Session silently runs in the wrong directory |
-| 3 | Do not reply to `session/cancel` without an `id` | 1 line | Emits invalid JSON |
+| 3 | **done** — Do not reply to `session/cancel` without an `id` | 1 line | Emits invalid JSON |
 | 4 | Split the `INT`/`TERM` trap in `terat acp`, exit 130 | 1 line | Ctrl+C currently needs `SIGKILL` |
 | 5 | Parse every ACP output line as JSON in the suite | ~10 lines | Makes #3 impossible to regress |
 | 6 | Use `$D` in the three syntax gates | 3 lines | They test the author's path, not the checkout |

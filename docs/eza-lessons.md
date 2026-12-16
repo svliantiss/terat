@@ -79,13 +79,12 @@ _terat_plugins() {
 		[[ -n $_terat_as ]] && ZSH_AUTOSUGGEST_STRATEGY=(${=_terat_as})
 ```
 
-**Measured gap, 2026-12-16:** the shipped hints extension does not yet satisfy
-this section. Sourced by default, it rebinds `^I` without saving the previous
-widget, so completion stops (`echo #hel<Tab>` stays `#hel`), and it replaces
-`zle-line-pre-redraw` instead of chaining, so syntax highlighting is lost. That
-is the "extension that fights the host" failure this essay warns against, and
-it is the first fix before feature work: save and chain the previous Tab widget,
-chain the pre-redraw hook, or do not bind `^I` at all when there is no fix.
+**Fixed 2026-12-16.** The shipped hints extension now saves the widget that
+owned `^I` and calls it whenever no fix is armed, so completion (including
+terat's own `@file` completion) keeps working. `zle-line-pre-redraw` is chained
+with `add-zle-hook-widget`, or by saving and calling the previous hook on older
+shells, so syntax highlighting survives. `_terat_hint_uninstall` restores the
+saved Tab binding and removes only the hooks it installed.
 
 An extension that fights the host loses. eza is a separate process and cannot
 fight; terat shares the shell and therefore has to be disciplined about it.
@@ -102,15 +101,17 @@ been installed for it.
 #!/bin/sh
 ```
 
-The cost is real and measured elsewhere: the answer extraction itself is one
-`awk` ([`docs/speed.md`](speed.md)), but a full run still starts the shell and
-the utilities around it. The 2026-12-16 audit measured about eleven external
-processes for a trivial stub question under a full PATH shim, while the zsh
-prompt path was cut to under 0.2 ms when nothing failed. Read "one process" in
-`docs/speed.md` as the extraction step, not the whole run; those numbers need a
-fresh measurement before they are quoted. eza pays a compiler once; terat pays the kernel
-every time. That trade is deliberate, and `docs/fx-performance.md` records what it
-buys and what it costs. It is not something to "fix" by adding a runtime.
+The cost is real and measured elsewhere: a plain fast-acp answer is now read
+with shell builtins, and only JSON streams pass through one `awk`
+([`docs/speed.md`](speed.md)). A full run still starts the shell, creates a
+private run directory with `mktemp`, and starts the agent. The 2026-12-16 audit
+measured about eleven external processes for a trivial stub question under a
+full PATH shim, while the zsh prompt path was cut to under 0.2 ms when nothing
+failed. Read the measured pipe and tty medians in `docs/speed.md` as the whole
+terat run, not just the extraction step. eza pays a compiler once; terat pays
+the kernel every time. That trade is deliberate, and `docs/fx-performance.md`
+records what it buys and what it costs. It is not something to "fix" by adding
+a runtime.
 
 ### 3. Better defaults beat more flags
 
@@ -178,7 +179,7 @@ agent_cmd() {
 	grok) echo 'grok -p {}' ;;
 	zerostack) echo 'zerostack -p {}' ;;
 	dsh) echo 'dsh --profile headless {}' ;;
-	fast-acp) echo 'fast-acp -p {}' ;;
+	fast-acp) echo 'fast-acp -p' ;;
 	*) return 1 ;;
 	esac
 }

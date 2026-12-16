@@ -104,8 +104,9 @@ These were all verified on this machine and cost real time to establish. Do not
   defaults. `TERAT_ON` only picks `❯` vs `🟅`.
 - **A frame with no trailing newline is dropped** (`terat:698`, `IFS= read -r`
   returns non-zero at EOF). acpx does the same thing *deliberately*.
-- **`session/cancel` emits invalid JSON** — `acp_reply` formats `"id":%s`
-  unconditionally, producing `"id":,`. A notification must not be answered.
+- **`session/cancel` notifications are not answered** — `acp_reply` skips an
+  empty id; the old path printed `"id":,`, which is invalid JSON. The suite
+  sends a cancel notification with no running turn and asserts no such line.
 - **`cwd` in `session/new` is now checked**, because a session bound to a
   workspace it does not have used to be accepted and then quietly run in
   terat's own directory via `cd "$acp_where" 2>/dev/null || cd .`. Three

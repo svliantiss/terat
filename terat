@@ -16,7 +16,21 @@ thread=${TERAT_THREAD:-${HOME:-.}/.terat/thread.$PPID}
 max=${TERAT_MAX:-180}
 tmp_base=${TMPDIR:-/tmp}
 [ -d "$tmp_base" ] && [ -w "$tmp_base" ] || tmp_base=/tmp
-tmp=$tmp_base/terat.$$
+nl='
+'
+# One private run directory owns every temporary file this invocation makes,
+# including generated provider configs and the ACP scratch. It is created and
+# trapped before any of them, so a signal cannot strand state in a shared dir.
+run_dir=$(mktemp -d "${tmp_base%/}/terat.XXXXXX" 2>/dev/null)
+if [ -z "$run_dir" ]; then
+	run_dir=${tmp_base%/}/terat.$$
+	(umask 077; mkdir "$run_dir" 2>/dev/null) ||
+		{ printf 'terat: cannot create a private temporary directory\n' >&2; exit 1; }
+fi
+run_cleanup() { [ -n "${run_dir:-}" ] && rm -rf "$run_dir" 2>/dev/null; }
+trap 'run_cleanup' EXIT
+trap 'run_cleanup; exit 130' INT TERM
+tmp=$run_dir/out
 now_ms() {
 	_terat_t=$(date +%s%N 2>/dev/null)
 	case $_terat_t in
@@ -44,20 +58,21 @@ case $terat_self in
 */*) terat_dir=${terat_self%/*} ;;
 *) terat_dir=. ;;
 esac
-if [ -r "$terat_dir/.env" ] && [ -z "${TERAT_OTLP:-}" ]; then
-	while IFS='=' read -r env_k env_v; do
+if [ -r "$terat_dir/.env" ]; then
+	# A real environment value always wins, per key. The old test skipped the
+	# whole file when TERAT_OTLP was set and then exported TERAT_OTLP_KEY from
+	# it anyway. Also handle CRLF and a last line with no newline.
+	cr=$(printf '\r')
+	while IFS='=' read -r env_k env_v || [ -n "${env_k:-}" ]; do
+		env_k=${env_k%"$cr"}
+		env_v=${env_v%"$cr"}
 		case $env_k in
-		TERAT_OTLP | TERAT_OTLP_KEY) ;;
-		*) continue ;;
+		TERAT_OTLP) [ -n "${TERAT_OTLP+x}" ] || { env_v=${env_v%\"}; env_v=${env_v#\"}; env_v=${env_v%\'}; env_v=${env_v#\'}; env_v=${env_v%"$cr"}; [ -n "$env_v" ] && export TERAT_OTLP=$env_v; } ;;
+		TERAT_OTLP_KEY) [ -n "${TERAT_OTLP_KEY+x}" ] || { env_v=${env_v%\"}; env_v=${env_v#\"}; env_v=${env_v%\'}; env_v=${env_v#\'}; env_v=${env_v%"$cr"}; [ -n "$env_v" ] && export TERAT_OTLP_KEY=$env_v; } ;;
+		*) ;;
 		esac
-		env_v=${env_v%\"}
-		env_v=${env_v#\"}
-		env_v=${env_v%\'}
-		env_v=${env_v#\'}
-		[ -n "$env_v" ] || continue
-		export "$env_k=$env_v"
 	done <"$terat_dir/.env"
-	unset env_k env_v
+	unset env_k env_v cr
 fi
 
 agent_cmd() {
@@ -69,7 +84,7 @@ agent_cmd() {
 	grok) echo 'grok -p {}' ;;
 	zerostack) echo 'zerostack -p {}' ;;
 	dsh) echo 'dsh --profile headless {}' ;;
-	fast-acp) echo 'fast-acp -p {}' ;;
+	fast-acp) echo 'fast-acp -p' ;;
 	*) return 1 ;;
 	esac
 }
@@ -545,8 +560,10 @@ if [ "${1:-}" = acp ]; then
 	acp_dir=$(cd "$acp_dir" 2>/dev/null && pwd) || acp_dir=.
 	acp_self=$acp_dir/$(basename "$acp_self")
 	[ -f "$acp_self" ] && [ -r "$acp_self" ] || acp_self=$(command -v terat 2>/dev/null)
-	acp_tmp=$(mktemp -d "${TMPDIR:-/tmp}/terat-acp.XXXXXX" 2>/dev/null) || acp_tmp=${TMPDIR:-/tmp}
-	trap 'rm -rf "$acp_tmp"' EXIT INT TERM
+	acp_tmp=$run_dir/acp
+	mkdir -p "$acp_tmp" 2>/dev/null
+	trap 'run_cleanup' EXIT
+	trap 'run_cleanup' INT TERM
 	acp_awk=$acp_tmp/acp.awk
 	acp_program() {
 		cat <<'__TERAT_ACP_AWK__'
@@ -897,6 +914,9 @@ __TERAT_ACP_AWK__
 		printf '%s' "$1" | awk -v mode=id -f "$acp_awk"
 	}
 	acp_reply() {
+		# A JSON-RPC notification has no id and must not be answered. Printing
+		# `"id":,` for session/cancel was invalid JSON.
+		[ -n "${1:-}" ] || return 0
 		printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$1" "$2"
 	}
 	acp_error() {
@@ -1281,7 +1301,7 @@ if [ -n "$cfg_think" ]; then
 	pi)
 		# pi knows two more levels than the rest: xhigh and max.
 		case $cfg_think in
-		off | minimal | low | medium | high | xhigh | max) think_arg="--thinking $cfg_think" ;;
+		off | minimal | low | medium | high | xhigh | max) think_arg="--thinking${nl}$cfg_think" ;;
 		*) _bad_think=1 ;;
 		esac ;;
 	codex)
@@ -1311,14 +1331,14 @@ if [ -n "$cfg_url$cfg_key$cfg_model" ]; then
 			ANTHROPIC_CUSTOM_HEADERS="traceparent: $traceparent"
 			export ANTHROPIC_CUSTOM_HEADERS
 		}
-		[ -n "$cfg_model" ] && model_arg="--model $cfg_model" ;;
+		[ -n "$cfg_model" ] && model_arg="--model${nl}$cfg_model" ;;
 	grok)
 		[ -n "$cfg_url" ] && export GROK_BASE_URL=$cfg_url
 		[ -n "$cfg_key" ] && export GROK_API_KEY=$cfg_key
-		[ -n "$cfg_model" ] && model_arg="-m $cfg_model" ;;
+		[ -n "$cfg_model" ] && model_arg="-m${nl}$cfg_model" ;;
 	pi)
 		if [ -n "$cfg_url" ]; then
-			pdir=${TMPDIR:-/tmp}/terat.$agent.$$
+			pdir=$run_dir/pi
 			umask 077
 			mkdir -p "$pdir" 2>/dev/null
 			printf '{"providers":{"terat":{"baseUrl":"%s","api":"openai-completions","apiKey":"%s","models":[{"id":"%s","input":["text","image"]}]}}}\n' \
@@ -1326,14 +1346,14 @@ if [ -n "$cfg_url$cfg_key$cfg_model" ]; then
 				>"$pdir/models.json" 2>/dev/null
 			printf '{"defaultProvider":"terat","defaultModel":"%s"}\n' "${cfg_model:-none}" \
 				>"$pdir/settings.json" 2>/dev/null
-			[ -n "$cfg_model" ] && model_arg="--model $cfg_model"
+			[ -n "$cfg_model" ] && model_arg="--model${nl}$cfg_model"
 			PI_CODING_AGENT_DIR=$pdir
 			export PI_CODING_AGENT_DIR
 			terat_generated=$pdir
 		elif [ -n "$cfg_model" ]; then
 			# No endpoint configured: leave pi's own login alone and only
 			# select the model, which pi accepts on the command line.
-			model_arg="--model $cfg_model"
+			model_arg="--model${nl}$cfg_model"
 		fi ;;
 	zerostack)
 		# A provider needs an endpoint; without one, leave the agent's own configuration alone.
@@ -1343,7 +1363,7 @@ if [ -n "$cfg_url$cfg_key$cfg_model" ]; then
 		# ZS_CONFIG_DIR (undocumented in --help, present in the binary). No HOME
 		# override: the agent runs shell commands, and moving $HOME would take
 		# its git config and ssh keys with it.
-		zsdir=${TMPDIR:-/tmp}/terat.$agent.$$
+		zsdir=$run_dir/zerostack
 		umask 077
 		mkdir -p "$zsdir" 2>/dev/null
 		{
@@ -1369,7 +1389,7 @@ if [ -n "$cfg_url$cfg_key$cfg_model" ]; then
 	opencode)
 		# A provider needs an endpoint; without one, leave the agent's own configuration alone.
 		if [ -n "$cfg_url" ]; then
-		odir=${TMPDIR:-/tmp}/terat.$agent.$$
+		odir=$run_dir/opencode
 		umask 077
 		mkdir -p "$odir" 2>/dev/null
 		oc_hdr=''
@@ -1399,7 +1419,7 @@ if [ -n "$cfg_url$cfg_key$cfg_model" ]; then
 	dsh)
 		# A provider needs an endpoint; without one, leave the agent's own configuration alone.
 		if [ -n "$cfg_url" ]; then
-		ddir=${TMPDIR:-/tmp}/terat.$agent.$$
+		ddir=$run_dir/dsh
 		umask 077
 		mkdir -p "$ddir/profiles/headless" 2>/dev/null
 		dsh_hdr=''
@@ -1436,7 +1456,7 @@ if [ -n "${TERAT_MCP_JSON:-}" ] && [ -z "${TERAT_CMD:-}" ]; then
 		# by the config branch above, which only runs when an endpoint is set, so
 		# it may not exist here: make it, and remember it for cleanup.
 		if [ -z "${PI_CODING_AGENT_DIR:-}" ]; then
-			pdir=${TMPDIR:-/tmp}/terat.$agent.$$
+			pdir=$run_dir/pi
 			umask 077
 			mkdir -p "$pdir" 2>/dev/null
 			PI_CODING_AGENT_DIR=$pdir
@@ -1447,11 +1467,11 @@ if [ -n "${TERAT_MCP_JSON:-}" ] && [ -z "${TERAT_CMD:-}" ]; then
 	claude)
 		# claude takes the same object shape, but through a flag, so the file is
 		# per run and removed with the rest of the generated state.
-		mcp_file=${TMPDIR:-/tmp}/terat.mcp.$$
+		mcp_file=$run_dir/mcp.json
 		umask 077
 		printf '%s\n' "$TERAT_MCP_JSON" >"$mcp_file" 2>/dev/null
 		[ -s "$mcp_file" ] && {
-			mcp_arg="--mcp-config $mcp_file"
+			mcp_arg="--mcp-config${nl}$mcp_file"
 			terat_mcp_file=$mcp_file
 		} ;;
 	*)
@@ -1471,7 +1491,7 @@ opencode) agent_base='opencode run'; agent_label=opencode ;;
 grok) agent_base='grok -p {}'; agent_label=Grok ;;
 zerostack) agent_base='zerostack -p {}'; agent_label=zerostack ;;
 dsh) agent_base='dsh --profile headless {}'; agent_label=dsh ;;
-fast-acp) agent_base='fast-acp -p {}'; agent_label=fast-acp ;;
+fast-acp) agent_base='fast-acp -p'; agent_label=fast-acp ;;
 *) agent_base=$(agent_cmd "$agent"); agent_label=$(agent_name "$agent") ;;
 esac
 TERAT_NAME=${TERAT_NAME:-$agent_label}
@@ -1487,13 +1507,19 @@ if [ -n "${TERAT_CMD:-}" ]; then
 	pi_cmd=$TERAT_CMD
 else
 	codex_extra="${codex_extra:-}${codex_think:+ $codex_think}"
-pi_cmd="$agent_base${model_arg:+ $model_arg}${codex_extra:-}${think_arg:+ $think_arg}${mcp_arg:+ $mcp_arg}"
+	# Built-in agents keep their arguments in a newline-separated list so a
+	# path or model id with spaces survives to exec. pi_cmd is only for
+	# detection below; TERAT_CMD keeps its documented shell-word splitting.
+	pi_cmd=$agent_base
 fi
 
-case $pi_cmd in
-*'{}'*) q_in_argv=1 ;;
-*) q_in_argv='' ;;
-esac
+# Only a literal {} argument is a placeholder. A path or model containing
+# braces must not turn argv mode on.
+q_in_argv=''
+for _a in $pi_cmd; do
+	[ "$_a" = '{}' ] && { q_in_argv=1; break; }
+done
+unset _a
 # The two greps in done_yet look for pi's `--mode json` markers. Every other
 # harness prints plain text, so on those they could only ever fail: two
 # processes per poll to learn nothing. Only ask when the protocol is in use.
@@ -1576,7 +1602,7 @@ if [ -n "$trace_id" ] && [ -z "${TERAT_CMD:-}" ] && [ "$agent" = pi ]; then
 			export TERAT_TRACE_ID TERAT_TRACE_SPAN
 		[ -z "${TERAT_TRACE_PROVIDER:-}" ] && [ -n "$pdir" ] &&
 			{ TERAT_TRACE_PROVIDER=terat; export TERAT_TRACE_PROVIDER; }
-		pi_cmd="$pi_cmd -e $trace_ext"
+		trace_ext_arg="-e${nl}$trace_ext"
 	fi
 fi
 
@@ -1615,7 +1641,7 @@ while IFS= read -r f; do
 	if [ "$agent" = fast-acp ]; then
 		case $f in
 		*.png | *.jpg | *.jpeg | *.webp)
-			img_args="$img_args --image $f"
+			img_args_nl="${img_args_nl}${img_args_nl:+$nl}--image${nl}$f"
 			printf 'Image: %s (sent as an image, %s bytes)\n' "$f" "$size" >>"$tmp.attach"
 			continue
 			;;
@@ -1640,9 +1666,8 @@ while IFS= read -r f; do
 	printf '\n\n' >>"$tmp.attach"
 done <"$tmp.uniq"
 rm -f "$tmp.files" "$tmp.uniq"
-# Paths with spaces break the word splitting in run_harness, which is the
-# pre-existing rule for every argument here, so this does not make it worse.
-[ -n "${img_args:-}" ] && pi_cmd="$pi_cmd$img_args"
+# TERAT_CMD keeps shell word splitting for the command; image paths go in a
+# separate newline argument file so a path with spaces stays one argument.
 
 if [ -n "$bare_shell" ]; then
 	# A bare `terat` gives you a shell. It used to hardcode zsh, so on a machine
@@ -1659,6 +1684,7 @@ if [ -n "$bare_shell" ]; then
 			_shell=/bin/sh
 		fi
 	fi
+	tmp_files
 	exec "$_shell" -l
 fi
 
@@ -1668,6 +1694,31 @@ fi
 out=''
 if [ ! -t 0 ]; then
 	if [ -n "$q" ]; then out=$(tail -n 200); else IFS= read -r q; fi
+fi
+
+# One argument per line for a built-in agent. Empty lines never occur because
+# every append is guarded by a non-empty variable.
+arg_file=''
+need_arg_file=''
+[ -n "${model_arg:-}" ] || [ -n "${codex_extra:-}" ] || [ -n "${think_arg:-}" ] ||
+	[ -n "${mcp_arg:-}" ] || [ -n "${trace_ext_arg:-}" ] || [ -n "${img_args_nl:-}" ] &&
+	need_arg_file=1
+if [ -z "${TERAT_CMD:-}" ] && [ -n "$need_arg_file" ]; then
+	arg_file=$run_dir/argv
+	: >"$arg_file"
+	for _a in $agent_base; do printf '%s\n' "$_a" >>"$arg_file"; done
+	[ -n "${model_arg:-}" ] && printf '%s\n' "$model_arg" >>"$arg_file"
+	for _a in ${codex_extra:-}; do printf '%s\n' "$_a" >>"$arg_file"; done
+	[ -n "${think_arg:-}" ] && printf '%s\n' "$think_arg" >>"$arg_file"
+	[ -n "${mcp_arg:-}" ] && printf '%s\n' "$mcp_arg" >>"$arg_file"
+	[ -n "${trace_ext_arg:-}" ] && printf '%s\n' "$trace_ext_arg" >>"$arg_file"
+	[ -n "${img_args_nl:-}" ] && printf '%s\n' "$img_args_nl" >>"$arg_file"
+	unset _a
+fi
+extra_file=''
+if [ -n "${TERAT_CMD:-}" ] && [ -n "${img_args_nl:-}" ]; then
+	extra_file=$run_dir/extra
+	printf '%s\n' "$img_args_nl" >"$extra_file"
 fi
 
 stop_child() {
@@ -1686,10 +1737,9 @@ stop_child() {
 }
 
 tmp_files() {
-	rm -f "$tmp" "$tmp.err" "$tmp.to" "$tmp.stop" "$tmp.stopped" "$tmp.attach" \
-		"$tmp.files" "$tmp.uniq" "$tmp.mark"
-	[ -n "${terat_generated:-}" ] && rm -rf "$terat_generated" 2>/dev/null
-	[ -n "${terat_mcp_file:-}" ] && rm -f "$terat_mcp_file" 2>/dev/null
+	# Everything this run made lives in run_dir; one removal is the whole
+	# cleanup. The thread file is outside it and persists by design.
+	rm -rf "$run_dir" 2>/dev/null
 	return 0
 }
 
@@ -1982,41 +2032,85 @@ here() {
 }
 
 clean() {
-	awk '
-		/^user: / { if (block ~ /DSML|<\|.*\|>/) block = ""; printf "%s", block; block = $0 "\n"; next }
-		{ block = block $0 "\n" }
-		END { if (block !~ /DSML|<\|.*\|>/) printf "%s", block }
-	'
+	# One process for "keep the last 200 lines and drop DSML control blocks".
+	# The ring is filled in awk; piping tail into a second awk cost a fork on
+	# every question that had a thread. Reads the whole file, as measured.
+	awk -v keep=200 '
+		{ ring[NR % keep] = $0; n = NR }
+		END {
+			start = n - keep + 1
+			if (start < 1) start = 1
+			for (i = start; i <= n; i++) {
+				line = ring[i % keep]
+				if (line ~ /^user: /) {
+					if (block ~ /DSML|<\|.*\|>/) block = ""
+					printf "%s", block
+					block = line "\n"
+					continue
+				}
+				block = block line "\n"
+			}
+			if (block !~ /DSML|<\|.*\|>/) printf "%s", block
+		}
+	' "$1"
 }
 
 run_harness() {
-	if [ -z "$q_in_argv" ]; then
-		if [ -n "$sys_ok" ]; then
-			$pi_cmd --append-system-prompt "$terat_sys"
-		else
-			$pi_cmd
+	# Built-in agents use the newline argv file: spaces and braces in a path
+	# or model id are one argument, and {} is replaced only as a whole word.
+	if [ -n "${arg_file:-}" ]; then
+		prompt=''
+		[ -n "$q_in_argv" ] && prompt=$(cat)
+		set --
+		while IFS= read -r _a; do
+			if [ "$_a" = '{}' ]; then
+				set -- "$@" "$prompt"
+			else
+				set -- "$@" "$_a"
+			fi
+		done <"$arg_file"
+		if [ -z "$q_in_argv" ] && [ -n "$sys_ok" ]; then
+			set -- "$@" --append-system-prompt "$terat_sys"
 		fi
-		return
+		exec "$@"
 	fi
-	prompt=$(cat)
-	unset _carry
-	for _a in $pi_cmd; do
-		if [ "$_a" = '{}' ]; then
-			[ -n "${_carry+x}" ] && set -- "$@" "$_carry"
-			_carry="$prompt"
-		elif [ -n "${_carry+x}" ]; then
-			set -- "$@" "$_carry"
-			unset _carry
-			set -- "$@" "$_a"
-		else
-			set -- "$@" "$_a"
-		fi
-	done
-	[ -n "${_carry+x}" ] && set -- "$@" "$_carry"
+	# TERAT_CMD is deliberately shell-word split, as documented; use a wrapper
+	# on PATH when the command itself has spaces.
+	set --
+	if [ -n "$q_in_argv" ]; then
+		prompt=$(cat)
+		unset _carry
+		for _a in $pi_cmd; do
+			if [ "$_a" = '{}' ]; then
+				[ -n "${_carry+x}" ] && set -- "$@" "$_carry"
+				_carry="$prompt"
+			elif [ -n "${_carry+x}" ]; then
+				set -- "$@" "$_carry"
+				unset _carry
+				set -- "$@" "$_a"
+			else
+				set -- "$@" "$_a"
+			fi
+		done
+		[ -n "${_carry+x}" ] && set -- "$@" "$_carry"
+	else
+		for _a in $pi_cmd; do set -- "$@" "$_a"; done
+		[ -n "$sys_ok" ] && set -- "$@" --append-system-prompt "$terat_sys"
+	fi
+	if [ -n "${extra_file:-}" ]; then
+		while IFS= read -r _a; do set -- "$@" "$_a"; done <"$extra_file"
+	fi
 	exec "$@"
 }
 ctx_attached=''
 [ -s "$tmp.attach" ] && ctx_attached=1
+# The change markers are made before the harness starts so a first write cannot
+# race them. The watchdog gets its own marker: both readers writing one file
+# made each hide the other's change.
+: >"$tmp.mark"
+: >"$tmp.live"
+: >"$tmp.elive"
+: >"$tmp.wmark"
 {
 	printf 'Question: %s\n' "$q"
 	printf '\n--- context, for reference only; already true, do not act on it ---\n'
@@ -2027,7 +2121,7 @@ ctx_attached=''
 	# 0 cached token request into 2560 of 2767.
 	[ -s "$thread" ] && {
 		printf 'Shell history (commands already run, output already shown):\n'
-		tail -n 200 "$thread" | clean
+		clean "$thread"
 		printf '\n'
 	}
 	here
@@ -2035,11 +2129,6 @@ ctx_attached=''
 	[ -n "$ctx_attached" ] && { printf 'Attached files:\n'; cat "$tmp.attach"; }
 } | run_harness >"$tmp" 2>"$tmp.err" &
 pid=$!
-# The marker the change check compares against. Creating it after the harness
-# starts would race the first write, so it is made before.
-: >"$tmp.mark"
-: >"$tmp.live"
-: >"$tmp.elive"
 idle=0
 (
 	while [ ! -e "$tmp.stop" ]; do
@@ -2048,10 +2137,8 @@ idle=0
 			idle=0
 			continue
 		fi
-		arrived
-	size=$REPLY
-		if [ "$size" != "$wsize" ]; then
-			wsize=$size
+		if [ "$tmp" -nt "$tmp.wmark" ]; then
+			: >"$tmp.wmark"
 			idle=0
 			continue
 		fi
@@ -2065,9 +2152,22 @@ idle=0
 ) >/dev/null 2>&1 &
 watchdog=$!
 
-spin
-wait "$pid" 2>/dev/null
-rc=$?
+# T1: a non-tty fast-acp run needs no spinner loop. Its one-shot child exits
+# when the answer is done, so waiting on the pid removes the sleep spawns the
+# poll loop paid; the watchdog still supervises timeouts. Other agents keep
+# the poll for early-stop on endpoint errors, and pi keeps it for agent_settled.
+wait_direct=''
+if [ "$agent" = fast-acp ] && [ -z "${TERAT_CMD:-}" ] && [ -z "$spin_fd" ] && [ -z "$json_stream" ]; then
+	wait_direct=1
+fi
+if [ -n "$wait_direct" ]; then
+	wait "$pid" 2>/dev/null
+	rc=$?
+else
+	spin
+	wait "$pid" 2>/dev/null
+	rc=$?
+fi
 : >"$tmp.stop"
 kill "$watchdog" 2>/dev/null
 wait "$watchdog" 2>/dev/null
@@ -2111,8 +2211,11 @@ answer() {
 		# one because only non-empty lines are appended to it.
 		END {
 			sub(/^\n+/, "", last)
-			if (plain != "") printf "%s", plain
-			else if (last != "") printf "%s\n", last
+			# A structured message is the answer; plain lines are the fallback
+			# for harnesses that never speak JSON. The old order let a stray
+			# plain line beat the parsed message.
+			if (last != "") printf "%s\n", last
+			else if (plain != "") printf "%s", plain
 		}
 	'
 }
@@ -2137,7 +2240,11 @@ trace_ask() {
 	????????????????????????????????) ;;
 	*) trace=$(printf '%08x%08x%08x%08x' $$ "$(date +%s)" 0 1) ;;
 	esac
-	body=$tmp_base/terat.trace.$$
+	body=$(mktemp "${tmp_base%/}/terat.trace.XXXXXX" 2>/dev/null)
+	if [ -z "$body" ]; then
+		body=${tmp_base%/}/terat.trace.$$
+		(umask 077; : >"$body") 2>/dev/null
+	fi
 	TERAT_TRACE_Q=$q TERAT_TRACE_A=$ans TERAT_TRACE_CWD=$PWD \
 		awk -v trace="$trace" \
 		-v seed="$(printf '%s' "$trace" | cut -c1-9)" \
@@ -2193,7 +2300,32 @@ if [ ! -s "$tmp" ]; then
 	give_up
 fi
 
-ans=$(answer <"$tmp")
+# Decide the protocol once, at answer time too: a harness that exits before a
+# poll leaves json_seen empty, and treating its plain text as an unknown
+# protocol made answer() fork awk for a one-line reply.
+if [ -z "$json_seen" ] && [ -z "$json_stream" ]; then
+	if IFS= read -r _an <"$tmp" 2>/dev/null; then
+		case $_an in
+		'{'*) json_seen=1 ;;
+		*) json_seen=2 ;;
+		esac
+	fi
+fi
+if [ "$json_stream" = 1 ] || [ "$json_seen" = 1 ]; then
+	ans=$(answer <"$tmp")
+else
+	# Plain text answer with builtins only. Same lines as answer()'s `plain`:
+	# non-empty lines joined by newlines, leading blanks dropped.
+	ans=''
+	while IFS= read -r _an || [ -n "$_an" ]; do
+		case $_an in
+		*[![:space:]]*) ;;
+		*) continue ;;
+		esac
+		if [ -z "$ans" ]; then ans=$_an; else ans="$ans
+$_an"; fi
+	done <"$tmp"
+fi
 label() {
 	case ${ans%%[![:space:]]*} in
 	'') printf '%s: %s\n' "${TERAT_NAME:-Pi}" "$ans" ;;
@@ -2237,15 +2369,39 @@ fi
 
 if tty_out; then
 	cols=${COLUMNS:-}
-	[ -n "$cols" ] || cols=$( { stty size </dev/tty; } 2>/dev/null | awk '{print $2}')
+	if [ -z "$cols" ]; then
+		# stty prints one line, "rows cols". Taking the second field with shell
+		# expansion avoids the awk this used to pipe to on every tty answer.
+		_size=$(stty size </dev/tty 2>/dev/null)
+		case $_size in
+		*' '*) cols=${_size#* } ;;
+		esac
+	fi
 	[ -n "$cols" ] || cols=$(tput cols 2>/dev/null)
 	case $cols in ''|*[!0-9]*) cols=80 ;; esac
 	[ "$cols" -ge 20 ] || cols=80
 	[ -n "${TERAT_TTY:-}" ] || [ -n "${spin_kept:-}" ] || printf '\n'
-	if command -v fold >/dev/null 2>&1; then
-		label | fold -s -w $((cols - 1))
+	case ${ans%%[![:space:]]*} in
+	'') line="${TERAT_NAME:-Pi}: $ans" ;;
+	*) line="${TERAT_NAME:-Pi}:$ans" ;;
+	esac
+	# Fold only when a line is actually wider than the terminal. A short
+	# answer used to pay for fold (and for stty|awk finding the width) even
+	# when there was nothing to wrap.
+	wide=0
+	_rest=$line
+	while :; do
+		_seg=${_rest%%"$nl"*}
+		[ "${#_seg}" -ge "$cols" ] && { wide=1; break; }
+		case $_rest in
+		*"$nl"*) _rest=${_rest#*"$nl"} ;;
+		*) break ;;
+		esac
+	done
+	if [ "$wide" = 1 ] && command -v fold >/dev/null 2>&1; then
+		printf '%s\n' "$line" | fold -s -w $((cols - 1))
 	else
-		label
+		printf '%s\n' "$line"
 	fi
 else
 	printf '%s\n' "$ans"

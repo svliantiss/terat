@@ -188,12 +188,12 @@ comment and a paragraph, not a feature.
 
 Pi requires `session_shutdown` for anything long-lived (its doc has a dedicated
 section, "Long-lived resources and shutdown"). We have the failure already:
-`terat-hints` takes over Tab (`bindkey '^I'`), replaces the `zle-line-init` and
-`zle-line-pre-redraw` widgets, adds a `precmd_functions` entry, and sets
-`POSTDISPLAY`. Turning it off is not a variable: `extras/README.md:81` records
-that `unset _terat_fix` did not work, "precmd rebuilds the flag", and that is why
-a 13-line `_terat_hint_uninstall` exists at all, restoring `^I` and deleting
-three widgets by hand.
+`terat-hints` binds `^I`, hooks `zle-line-init` and `zle-line-pre-redraw`, adds
+a `precmd_functions` entry, and sets `POSTDISPLAY`. It now saves the previous
+Tab widget and chains the pre-redraw hook, but turning it off is still not a
+variable: `extras/README.md:81` records that `unset _terat_fix` did not work,
+"precmd rebuilds the flag", and that is why a 13-line `_terat_hint_uninstall`
+exists at all, restoring `^I` and removing the hooks it added.
 
 Standardise that as a rule rather than a per-extension rediscovery: a manifest
 entry names its `removes`, and the suite asserts that after removal the function

@@ -252,7 +252,9 @@ terat's `session/cancel` is a `case` branch that calls `acp_reply` with an empty
 
 This is the single strongest argument for terat validating its own output: the
 Rust server makes the bug unrepresentable, terat makes it one forgotten `if`.
-The fix is `[ -n "$acp_id" ] && acp_reply ...`, and the durable fix is the JSON
+**Fixed 2026-12-16**: `acp_reply` now skips an empty id, and the suite sends a
+cancel notification and asserts no invalid frame. The durable fix is still the
+JSON
 parse claim in `docs/acpx-review.md` §4.2.
 
 ### 3.2 Capabilities are announced honestly

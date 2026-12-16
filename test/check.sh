@@ -626,10 +626,10 @@ fi
 cat >/tmp/fakepi <<'SH'
 #!/bin/sh
 cat >/dev/null
-printf 'EXT=%s\n' "$(printf '%s' "$*" | grep -c 'terat-trace.js')"
-printf 'TRACEID=%s\n' "${TERAT_TRACE_ID:-unset}"
-printf 'PROV=%s\n' "${TERAT_TRACE_PROVIDER:-unset}"
-printf '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"X"}]}}\n'
+# A harness can write diagnostics and a JSON answer; terat trusts the parsed
+# message over the plain lines, so carry the probe data in the message text.
+text="EXT=$(printf '%s' "$*" | grep -c 'terat-trace.js') TRACEID=${TERAT_TRACE_ID:-unset} PROV=${TERAT_TRACE_PROVIDER:-unset} X"
+printf '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"%s"}]}}\n' "$text"
 printf '{"type":"agent_settled"}\n'
 SH
 chmod +x /tmp/fakepi
@@ -2778,6 +2778,147 @@ _inset=$(printf '%s\n' "$_ispin" | cut -d' ' -f2)
 [ "${_ileft:-0}" -gt 0 ] ||
 	fail "the installer spinner drew no frames at all, so this claim would be vacuous; screen was [$(LC_ALL=C tr '\r' '\n' </tmp/ihspin.txt | grep -a 'downloading' | head -2 | cat -v | tr '\n' '|')]"
 note="$note+install-spin"
+
+
+# --- speed and lifecycle regressions from the three-repo review -----------
+# A structured JSON answer beats stray plain lines (answer precedence).
+cat > "$D/mixans" <<'SH'
+#!/bin/sh
+cat >/dev/null
+printf '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"PARSED_ANSWER"}]}}\n'
+printf 'stray plain line\n'
+printf '{"type":"agent_settled"}\n'
+SH
+chmod +x "$D/mixans"
+out=$(cd /tmp && TERAT_CMD="$D/mixans" TERAT_THREAD=/tmp/thmix TERAT_TRACE=off "$D/terat" q </dev/null 2>/dev/null)
+[ "$out" = "PARSED_ANSWER" ] ||
+	fail "a stray plain line beat the parsed JSON answer: [$out]"
+note="$note+answer-precedence"
+
+# fast-acp is asked with -p only; the prompt arrives on stdin (T9).
+rm -rf /tmp/tfast9 && mkdir -p /tmp/tfast9/home /tmp/tfast9/cfg
+cat > /tmp/tfast9/fast-acp <<'SH'
+#!/bin/sh
+printf 'argc=%s\n' "$#"
+sed -n '1p'
+SH
+chmod +x /tmp/tfast9/fast-acp
+out=$(cd /tmp && HOME=/tmp/tfast9/home XDG_CONFIG_HOME=/tmp/tfast9/cfg \
+	TERAT_THREAD=/tmp/tfast9/thread TERAT_TRACE=off TERAT_URL= TERAT_KEY= TERAT_MODEL= TERAT_CMD= \
+	PATH=/tmp/tfast9:$PATH "$D/terat" fast-acp q </dev/null 2>/dev/null)
+case $out in
+argc=1*'Question: q'*) ;;
+*) fail "fast-acp got the prompt on argv instead of stdin: [$out]" ;;
+esac
+note="$note+fast-acp-stdin"
+
+# A path with a space is one argument for a built-in agent and for TERAT_CMD.
+printf '\211PNG\r\n\032\n' > '/tmp/tfast9/a b.png'
+cat > /tmp/tfast9/fast-acp <<'SH'
+#!/bin/sh
+printf 'argc=%s\n' "$#"
+for a in "$@"; do printf 'ARG[%s]\n' "$a"; done
+sed -n '1p'
+SH
+chmod +x /tmp/tfast9/fast-acp
+out=$(cd /tmp && HOME=/tmp/tfast9/home XDG_CONFIG_HOME=/tmp/tfast9/cfg \
+	TERAT_THREAD=/tmp/tfast9/thread TERAT_TRACE=off TERAT_URL= TERAT_KEY= TERAT_MODEL= TERAT_CMD= \
+	PATH=/tmp/tfast9:$PATH "$D/terat" fast-acp q '#/tmp/tfast9/a b.png' </dev/null 2>/dev/null)
+case $out in
+*'argc=3'*'ARG[--image]'*'ARG[/tmp/tfast9/a b.png]'*) ;;
+*) fail "an image path with a space was split: [$out]" ;;
+esac
+out=$(cd /tmp && HOME=/tmp/tfast9/home XDG_CONFIG_HOME=/tmp/tfast9/cfg \
+	TERAT_THREAD=/tmp/tfast9/thread TERAT_TRACE=off TERAT_CMD='fast-acp -p' \
+	PATH=/tmp/tfast9:$PATH "$D/terat" fast-acp q '#/tmp/tfast9/a b.png' </dev/null 2>/dev/null)
+case $out in
+*'argc=3'*'ARG[--image]'*'ARG[/tmp/tfast9/a b.png]'*) ;;
+*) fail "an image path with a space was split for TERAT_CMD: [$out]" ;;
+esac
+note="$note+argv-space"
+
+# The checkout .env is read per key: a real environment value wins, the other
+# key still comes from the file, CRLF and a last line with no newline work.
+rm -rf /tmp/tenv && mkdir -p /tmp/tenv/home
+cp "$D/terat" /tmp/tenv/terat
+printf 'TERAT_OTLP=http://from-file\r\nTERAT_OTLP_KEY=filekey' >/tmp/tenv/.env
+cat > /tmp/tenv/envstub <<'SH'
+#!/bin/sh
+cat >/dev/null
+printf 'OTLP=[%s] KEY=[%s]\n' "${TERAT_OTLP:-}" "${TERAT_OTLP_KEY:-}"
+SH
+chmod +x /tmp/tenv/envstub
+out=$(cd /tmp && (unset TERAT_OTLP_KEY; TERAT_OTLP=http://from-env \
+	TERAT_THREAD=/tmp/tenv/thread TERAT_TRACE=off TERAT_CMD=/tmp/tenv/envstub \
+	/tmp/tenv/terat q </dev/null 2>/dev/null))
+case $out in
+*'OTLP=[http://from-env]'*'KEY=[filekey]'*) ;;
+*) fail ".env did not let the environment win per key: [$out]" ;;
+esac
+note="$note+env-precedence"
+
+# A short tty answer does not call fold (T8).
+rm -rf /tmp/tfold && mkdir -p /tmp/tfold
+cat > /tmp/tfold/fold <<'SH'
+#!/bin/sh
+: > /tmp/tfold/called
+exec /usr/bin/fold "$@"
+SH
+chmod +x /tmp/tfold/fold
+rm -f /tmp/tfold/called
+out=$(cd /tmp && TERAT_TTY=1 COLUMNS=80 TERAT_THREAD=/tmp/tfold/thread \
+	TERAT_TRACE=off TERAT_CMD="$D/mixans" PATH=/tmp/tfold:$PATH "$D/terat" q </dev/null 2>/dev/null)
+[ ! -e /tmp/tfold/called ] || fail "a short tty answer called fold"
+note="$note+short-tty"
+
+# The thread context is read by one awk, not tail | awk (T3).
+rm -rf /tmp/ttail && mkdir -p /tmp/ttail
+i=1; while [ $i -le 300 ]; do echo "cmd: echo $i"; i=$((i+1)); done >/tmp/ttail/thread
+cat > /tmp/ttail/tail <<'SH'
+#!/bin/sh
+printf '%s\n' "$*" >> /tmp/ttail/calls
+exec /usr/bin/tail "$@"
+SH
+chmod +x /tmp/ttail/tail
+: >/tmp/ttail/calls
+out=$(cd /tmp && TERAT_THREAD=/tmp/ttail/thread TERAT_TRACE=off \
+	TERAT_CMD="$D/echoall" PATH=/tmp/ttail:$PATH "$D/terat" q </dev/null 2>/dev/null)
+grep -q '/tmp/ttail/thread' /tmp/ttail/calls &&
+	fail "the thread context still pipes through tail: [$(cat /tmp/ttail/calls)]"
+note="$note+thread-one-awk"
+
+# Hints save and restore the host's Tab binding and chain line-pre-redraw.
+rm -rf /tmp/thint && mkdir -p /tmp/thint
+hout=$(cd /tmp && HOME=/tmp/thint zsh -fc '
+zmodload zsh/zle
+my_tab() { :; }
+my_pre() { :; }
+zle -N my_tab; bindkey "^I" my_tab
+zle -N zle-line-pre-redraw my_pre
+source "$1/terat.zsh"
+source "$1/extras/terat-hints.zsh"
+_terat_hint_install
+print -r -- "azhw=${_terat_hint_azhw:-0} prev=$_terat_hint_prev_tab tab=$(bindkey "^I" | sed -n "1s/.* //p")"
+_terat_hint_uninstall
+print -r -- "after=$(bindkey "^I" | sed -n "1s/.* //p")"
+' _ "$D" 2>&1)
+case $hout in
+*'azhw=1'*'prev=_terat_tab'*'tab=_terat_hint_tab'*'after=_terat_tab'*) ;;
+*) fail "hints clobbered the host Tab/pre-redraw: [$hout]" ;;
+esac
+note="$note+hint-host"
+
+# A session/cancel notification is not a request and must get no reply (the
+# old path printed `"id":,`).
+acp_nc=$(printf '%s\n' \
+	'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}' \
+	'{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp"}}' \
+	'{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"sess_1"}}' |
+	XDG_CONFIG_HOME="$D/home" sh "$D/terat" acp 2>/dev/null)
+case $acp_nc in
+*'"id":,'*) fail "session/cancel notification was answered with invalid JSON: [$acp_nc]" ;;
+esac
+note="$note+acp-cancel-notification"
 
 echo "  note=$note"
 if [ "$skipped" -gt 0 ] && [ "${TERAT_TEST_ALLOW_SKIP:-0}" != 1 ]; then
