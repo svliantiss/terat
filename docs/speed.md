@@ -80,6 +80,20 @@ general direct wait would lose it.
 - The checkout `.env` is parsed per key; a real environment value wins for that
   key, and CRLF and a final line without a newline are handled.
 
+### 7. Hints typo search passes the candidate array directly (H1)
+
+The old path built the known-command list with `print -l | sort -u` in the
+caller and piped it through another `print -l | awk` in `_terat_hint_closest`.
+The caller now deduplicates the zsh array and passes it in the environment;
+`awk` splits it itself, so neither `print` nor `sort` runs. A here-string was
+tried first: it avoids the two old processes but creates a temp file, and moving
+the array through the environment measured slightly faster still (`awk -v`
+cannot carry the newlines). Measured interleaved on this machine (median of 9
+batches of 20 runs, `zsh -f`, `gti` against the full name set): the full typo
+rule went **18.5 ms → 15.7 ms** with the base PATH (1,416 command names) and
+**24.7 ms → 22.2 ms** with Homebrew on PATH (2,221 names). The correction stays
+`git status`.
+
 ## What is left
 
 The answer path for a plain fast-acp question no longer forks awk, tail, cat or
@@ -88,7 +102,7 @@ starting the agent is the largest part, and a real model call is orders of
 magnitude above both.
 
 On this machine a process spawn is about 2.7 ms and `/bin/sh -c :` is about
-5.1 ms. A 28.6 ms question cannot become 100x faster: 100x is 0.29 ms, roughly
+5.1 ms. A 29.0 ms question cannot become 100x faster: 100x is 0.29 ms, roughly
 ten times below one process spawn and twenty times below starting the shell.
 The floor is the process model, not terat's shell code. The answer extraction
 itself is still one awk for JSON streams, and the private run directory pays one
@@ -105,4 +119,4 @@ principle behind that conclusion.
 same construct as the table (median of five, after a warmup). The suite also
 asserts the changes above where they are deterministic (answer precedence, T9
 stdin, argv spaces, `.env` precedence, no fold for a short tty answer, one awk
-for the thread, host-safe Tab/re-redraw) so a regression fails the gate.
+for the thread, host-safe Tab/re-redraw, and the H1 answer) so a regression fails the gate.

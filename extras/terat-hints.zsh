@@ -168,10 +168,11 @@ _terat_hint_closest() {
 	# One child for all candidates. `dist=$(_terat_editdist ...)` inside the
 	# loop forked a subshell per candidate: 1429 candidates was ~530 ms on
 	# command-not-found, the slowest thing in the whole shell layer. The same
-	# Damerau-Levenshtein DP and tie-break run in awk in a few ms. The array
-	# goes straight into a here-string; print -l piped to awk and sort -u in
-	# the caller were two more processes on every typo (H1, measured).
-	awk -v want="$want" -v max="$_TERAT_TYPO_MAX" '
+	# Damerau-Levenshtein DP and tie-break run in awk in a few ms. The
+	# candidate array goes through the environment: print -l piped to awk and
+	# sort -u in the caller were processes on every typo, and a here-string
+	# adds a temp file in this zsh (H1, measured).
+	_terat_cand="${(F)words}" awk -v want="$want" -v max="$_TERAT_TYPO_MAX" '
 		function anagram(a, b,    i, n, c, p, y) {
 			if (length(a) != length(b)) return 0
 			y = b
@@ -205,27 +206,31 @@ _terat_hint_closest() {
 			minlen = length(want) - max
 			maxlen = length(want) + max
 			bestd = 99
-		}
-		{
-			w = $0
-			if (w == "" || w == want) next
-			n = length(w)
-			# A one letter candidate is never a useful repair: `sl` was being
-			# "corrected" to `l`. The old guard, kept.
-			if (n < 2 || n < minlen || n > maxlen) next
-			dist = ed(want, w)
-			if (dist < bestd) { bestd = dist; best = w; next }
-			if (dist == bestd && best != "") {
-				# Tie break, in order: anagram first (sl to ls), then shorter,
-				# then lexicographic, so the answer never depends on hash order.
-				wan = anagram(want, w)
-				ban = anagram(want, best)
-				if (wan > ban) best = w
-				else if (wan == ban && (n < length(best) || (n == length(best) && w < best))) best = w
+			# The candidate array arrives in the environment and is split
+			# here. A here-string adds a temp file and awk -v cannot carry a
+			# newline; an environment value avoids both.
+			count = split(ENVIRON["_terat_cand"], arr, "\n")
+			for (idx = 1; idx <= count; idx++) {
+				w = arr[idx]
+				if (w == "" || w == want) continue
+				n = length(w)
+				# A one letter candidate is never a useful repair: `sl` was being
+				# "corrected" to `l`. The old guard, kept.
+				if (n < 2 || n < minlen || n > maxlen) continue
+				dist = ed(want, w)
+				if (dist < bestd) { bestd = dist; best = w; continue }
+				if (dist == bestd && best != "") {
+					# Tie break, in order: anagram first (sl to ls), then shorter,
+					# then lexicographic, so the answer never depends on hash order.
+					wan = anagram(want, w)
+					ban = anagram(want, best)
+					if (wan > ban) best = w
+					else if (wan == ban && (n < length(best) || (n == length(best) && w < best))) best = w
+				}
 			}
+			if (bestd <= max) print best
 		}
-		END { if (bestd <= max) print best }
-	' <<< "${(F)words}"
+	'
 	return 0
 }
 

@@ -2898,12 +2898,13 @@ zle -N zle-line-pre-redraw my_pre
 source "$1/terat.zsh"
 source "$1/extras/terat-hints.zsh"
 _terat_hint_install
+print -r -- "h1=$(_terat_hint_closest gti git gt gtail git ls cat sl)"
 print -r -- "azhw=${_terat_hint_azhw:-0} prev=$_terat_hint_prev_tab tab=$(bindkey "^I" | sed -n "1s/.* //p")"
 _terat_hint_uninstall
 print -r -- "after=$(bindkey "^I" | sed -n "1s/.* //p")"
 ' _ "$D" 2>&1)
 case $hout in
-*'azhw=1'*'prev=_terat_tab'*'tab=_terat_hint_tab'*'after=_terat_tab'*) ;;
+*'h1=git'*'azhw=1'*'prev=_terat_tab'*'tab=_terat_hint_tab'*'after=_terat_tab'*) ;;
 *) fail "hints clobbered the host Tab/pre-redraw: [$hout]" ;;
 esac
 note="$note+hint-host"
