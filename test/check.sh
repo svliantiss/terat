@@ -1,19 +1,36 @@
 #!/bin/sh
 set -u
-fail() { echo "  FAIL $*"; echo RESULT=FAIL; exit 0; }
+# A failed claim must fail the process, not just the text: a caller that trusts
+# the exit status (CI, `&&`, make) used to be green on RESULT=FAIL.
+fail() { echo "  FAIL $*"; echo RESULT=FAIL; exit 1; }
+
+# The gate checks the gate: extract fail() from this file and prove a failed
+# claim is a nonzero exit. A suite that cannot fail is not a gate.
+_gate_def=$(sed -n '/^fail() /{p;q;}' "$0")
+if [ -z "$_gate_def" ] || printf '%s\nfail gate-probe\n' "$_gate_def" | sh >/dev/null 2>&1; then
+	echo "  FAIL this suite's fail() exits 0, so RESULT=FAIL would be a lie"
+	echo RESULT=FAIL
+	exit 2
+fi
+
+# A missing tool is not a pass. The claim is counted and the run fails at the
+# end unless TERAT_TEST_ALLOW_SKIP=1 says the skipped claims are acceptable.
+skipped=0
+skip() { skipped=$((skipped + 1)); printf '  SKIP %s\n' "$*"; }
+note=''
 
 echo "  zsh=$(zsh --version 2>/dev/null | cut -d' ' -f1-2)"
 echo "  sh=$(readlink -f /bin/sh 2>/dev/null | sed 's|.*/||')"
 
-if [ "${TERAT_TEST_HOME:-}" != '' ]; then
-	HOME=$TERAT_TEST_HOME
-	export HOME
-	mkdir -p "$HOME"
-elif [ -e ~/.zshrc ] && ! grep -q 'TERAT-TEST-HOME' ~/.zshrc 2>/dev/null; then
-	printf '  SKIP installed-home zshrc exists and is not ours: %s\n' ~/.zshrc
-	printf 'RESULT=SKIP\n'
-	exit 0
+if [ -z "${TERAT_TEST_HOME:-}" ]; then
+	printf '  FAIL TERAT_TEST_HOME is not set; refusing to touch %s\n' "$HOME"
+	printf 'RESULT=FAIL\n'
+	exit 2
 fi
+HOME=$TERAT_TEST_HOME
+export HOME
+mkdir -p "$HOME"
+command -v zsh >/dev/null 2>&1 || fail "zsh is required for the suite"
 : >>~/.zshrc
 printf '# TERAT-TEST-HOME\n' >>~/.zshrc
 
@@ -21,6 +38,9 @@ case $0 in
 */*) src=$(cd "${0%/*}/.." && pwd) ;;
 *) src=$(pwd) ;;
 esac
+# In the container matrix the suite is mounted at /check.sh and the checkout at
+# /src, so the directory above $0 is not the checkout.
+[ -n "${TERAT_TEST_SRC:-}" ] && src=$TERAT_TEST_SRC
 [ -f "$src/terat" ] || fail "cannot find terat beside $src"
 D=$HOME/Projects/terat
 mkdir -p "$D"
@@ -44,7 +64,7 @@ cat > $D/pi <<'SH'
 cat >/dev/null
 printf '{"type":"session","cwd":"/t"}\n'
 printf '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"ANSWER_OK"}]}}\n'
-printf '{"type":"agent_end"}\n'
+printf '{"type":"agent_settled"}\n'
 SH
 chmod +x $D/pi
 export PATH="$D:$PATH"
@@ -86,7 +106,7 @@ if command -v tmux >/dev/null 2>&1; then
 		i=$((i + 1))
 	done
 	grep -q 'TERAT_READY' /tmp/scrready.txt || fail "pty: terat.zsh never loaded in the shell"
-	tmux send-keys -t T '@hello' Enter
+	tmux send-keys -t T '@@ hello' Enter
 	i=0
 	while [ $i -lt 60 ]; do
 		sleep 1
@@ -102,7 +122,7 @@ if command -v tmux >/dev/null 2>&1; then
 	awk '/Pi:/ && !a { a = NR } /🟅/ && !a { q = NR } END {
 		if (!a || !q || a != q + 1) exit 1
 	}' /tmp/scr.txt ||
-		fail "pty: the answer is not on the line under the question; screen was [$(grep -n -A2 -B2 'Pi:' /tmp/scr.txt | sed 's/^[[:space:]]*$/·/' | tr '\n' '|')]"
+		fail "pty: the answer is not on the line under the question; screen was [$(grep -n -A2 -B2 'Pi:' /tmp/scr.txt | sed 's/^[[:space:]]*$/~/' | tr '\n' '|')]"
 	grep -qE '^⠋|^⠙|^⠹|^⠸|^⠼|^⠴|^⠦|^⠧|^⠇|^⠏' /tmp/scr.txt &&
 		fail "pty: a spinner frame was left on the screen after the answer"
 	note=pty+glyph+label
@@ -111,7 +131,7 @@ cat > $D/slowpi <<'SH'
 cat >/dev/null
 sleep 3
 printf '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"SLOW_OK"}]}}\n'
-printf '{"type":"agent_end"}\n'
+printf '{"type":"agent_settled"}\n'
 SH
 chmod +x $D/slowpi
 cat > $D/starship <<'SH'
@@ -158,7 +178,7 @@ grep -q 'SLOW_OK' /tmp/scrslow.txt || fail "pty: a slow answer never arrived"
 awk '/SLOW_OK/ && !a { a = NR } /hello/ && !a { q = NR } END {
 	if (!a || !q || a != q + 1) exit 1
 }' /tmp/scrslow.txt ||
-	fail "pty: a tall prompt left a gap or the answer elsewhere; screen was [$(tail -8 /tmp/scrslow.txt | sed 's/^[[:space:]]*$/·/' | tr '\n' '|')]"
+	fail "pty: a tall prompt left a gap or the answer elsewhere; screen was [$(tail -8 /tmp/scrslow.txt | sed 's/^[[:space:]]*$/~/' | tr '\n' '|')]"
 note=pty+glyph+label+layout+spinner
 	tmux new-session -d -s W -x 100 -y 30 "zsh -i"
 	i=0
@@ -180,7 +200,7 @@ note=pty+glyph+label+layout+spinner
 	grep -q 'Pi:' /tmp/word.txt && fail "a bare terat was asked of the model instead of flipping"
 	note=$note+word
 else
-	note=no-tmux
+	skip "pty claims (tmux missing)"
 fi
 
 cat > $D/plainh <<'SH'
@@ -210,7 +230,7 @@ cat > $D/stubborn <<'SH'
 #!/bin/sh
 cat >/dev/null
 printf '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"STUBBORN_OK"}]}}\n'
-printf '{"type":"agent_end"}\n'
+printf '{"type":"agent_settled"}\n'
 sleep 600
 SH
 chmod +x $D/stubborn
@@ -287,7 +307,7 @@ esac
 cat > $D/lingh <<'SH'
 #!/bin/sh
 cat >/dev/null
-printf '{"type":"agent_end"}\n'
+printf '{"type":"agent_settled"}\n'
 sleep 5
 SH
 chmod +x $D/lingh
@@ -295,7 +315,28 @@ t0=$(date +%s%N)
 (cd /tmp && TERAT_CMD=lingh terat 'q' </dev/null >/dev/null 2>&1)
 t1=$(date +%s%N)
 ling_ms=$(( (t1 - t0) / 1000000 ))
-[ "$ling_ms" -lt 3000 ] || fail "a harness that hangs after agent_end took ${ling_ms}ms; the spin loop is not supervising"
+[ "$ling_ms" -lt 3000 ] || fail "a harness that hangs after agent_settled took ${ling_ms}ms; the spin loop is not supervising"
+
+# pi can close a low-level run and still retry: agent_end is not the end for
+# that protocol. Stopping there returned the retry's partial answer and killed
+# the second run. Wait for agent_settled instead.
+cat > $D/retryh <<'SH'
+#!/bin/sh
+cat >/dev/null
+printf '{"type":"session","cwd":"/t"}\n'
+printf '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"first"}]}}\n'
+printf '{"type":"agent_end","messages":[],"willRetry":true}\n'
+sleep 1
+printf '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"second"}]}}\n'
+printf '{"type":"agent_settled","aborted":false}\n'
+SH
+chmod +x $D/retryh
+rout=$(cd /tmp && TERAT_CMD=retryh terat 'q' </dev/null 2>&1)
+case $rout in
+*second*) ;;
+*) fail "a pi retry was cut off at agent_end: [$rout]" ;;
+esac
+note="$note+retry-wait"
 
 err=$(cd /tmp && PATH=/usr/bin:/bin TERAT_CMD= ~/Projects/terat/terat q </dev/null 2>&1)
 case $err in
@@ -409,7 +450,7 @@ cat > $D/pi <<'SH'
 cat >/dev/null
 cp "$PI_CODING_AGENT_DIR/models.json" /tmp/mj.txt 2>/dev/null
 printf '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"X"}]}}\n'
-printf '{"type":"agent_end"}\n'
+printf '{"type":"agent_settled"}\n'
 SH
 chmod +x $D/pi
 rm -f /tmp/mj.txt
@@ -427,7 +468,7 @@ cat > $D/pi <<'SH'
 cat >/dev/null
 printf '{"type":"session","cwd":"/t"}\n'
 printf '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"ANSWER_OK"}]}}\n'
-printf '{"type":"agent_end"}\n'
+printf '{"type":"agent_settled"}\n'
 SH
 chmod +x $D/pi
 
@@ -436,7 +477,7 @@ cat > $D/opencode <<'SH'
 cat >/dev/null
 cp "$OPENCODE_CONFIG_DIR/opencode.json" /tmp/ocj.txt 2>/dev/null
 printf '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"X"}]}}\n'
-printf '{"type":"agent_end"}\n'
+printf '{"type":"agent_settled"}\n'
 SH
 chmod +x $D/opencode
 rm -f /tmp/ocj.txt
@@ -463,7 +504,7 @@ cat >/dev/null
 ls -ld "$PI_CODING_AGENT_DIR" "$PI_CODING_AGENT_DIR/models.json" 2>/dev/null |
 	awk '{print $1}' | tr -d '@' > /tmp/perm.txt
 printf '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"X"}]}}\n'
-printf '{"type":"agent_end"}\n'
+printf '{"type":"agent_settled"}\n'
 SH
 chmod +x $D/pi
 rm -f /tmp/perm.txt
@@ -486,7 +527,7 @@ cat > $D/pi <<'SH'
 cat >/dev/null
 printf '{"type":"session","cwd":"/t"}\n'
 printf '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"ANSWER_OK"}]}}\n'
-printf '{"type":"agent_end"}\n'
+printf '{"type":"agent_settled"}\n'
 SH
 chmod +x $D/pi
 if command -v nc >/dev/null 2>&1; then
@@ -577,6 +618,8 @@ CSH
 	grep -q 'no endpoint' /tmp/mnone.txt || fail "terat models did not name the missing endpoint"
 	rm -rf "$XDG_CONFIG_HOME"
 	unset XDG_CONFIG_HOME
+else
+	skip "terat models claims (nc missing)"
 fi
 
 
@@ -587,7 +630,7 @@ printf 'EXT=%s\n' "$(printf '%s' "$*" | grep -c 'terat-trace.js')"
 printf 'TRACEID=%s\n' "${TERAT_TRACE_ID:-unset}"
 printf 'PROV=%s\n' "${TERAT_TRACE_PROVIDER:-unset}"
 printf '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"X"}]}}\n'
-printf '{"type":"agent_end"}\n'
+printf '{"type":"agent_settled"}\n'
 SH
 chmod +x /tmp/fakepi
 rm -rf /tmp/fakeagent && mkdir -p /tmp/fakeagent
@@ -658,7 +701,7 @@ done
 printf 'HDR=%s\n' "$ids"
 printf 'ARGV=%s\n' "$*"
 printf '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"X"}]}}\n'
-printf '{"type":"agent_end"}\n'
+printf '{"type":"agent_settled"}\n'
 SH
 chmod +x /tmp/whichhdr
 for who in claude codex opencode dsh; do
@@ -690,7 +733,7 @@ cat >/tmp/whichoff <<'SH'
 cat >/dev/null
 printf 'HDR=%s\n' "${TERAT_TRACEPARENT:-}${ANTHROPIC_CUSTOM_HEADERS:-}"
 printf '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"X"}]}}\n'
-printf '{"type":"agent_end"}\n'
+printf '{"type":"agent_settled"}\n'
 SH
 chmod +x /tmp/whichoff
 rm -rf /tmp/offagent && mkdir -p /tmp/offagent
@@ -719,7 +762,7 @@ if command -v tmux >/dev/null 2>&1; then
 cat >/tmp/q.txt
 printf '{"type":"session","cwd":"/t"}\n'
 printf '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"ANSWER_OK"}]}}\n'
-printf '{"type":"agent_end"}\n'
+printf '{"type":"agent_settled"}\n'
 SH
 	chmod +x $D/pi
 	tmux new-session -d -s C -x 110 -y 30 "zsh -i"
@@ -747,6 +790,8 @@ SH
 	[ "$before" = "$after" ] ||
 		fail "typing moved the transcript ($before -> $after)"
 	note="$note+capture+stable"
+else
+	skip "transcript capture claims (tmux missing)"
 fi
 
 cat > /tmp/spinpty.py <<'PY'
@@ -815,6 +860,8 @@ if command -v python3 >/dev/null 2>&1; then
 	verdict=$(cd /tmp && python3 /tmp/spinpty.py ~/Projects/terat/terat 2>&1)
 	[ "$verdict" = OK ] || fail "spinner is not below the question: $verdict"
 	note="$note+spin"
+else
+	skip "spinner pty claim (python3 missing)"
 fi
 
 cat >/tmp/acpstub.sh <<'SH'
@@ -1063,6 +1110,8 @@ if command -v script >/dev/null 2>&1; then
 	*) fail "acp did not refuse a terminal: $acp_out" ;;
 	esac
 	note="$note+acp-tty"
+else
+	skip "acp tty refusal (script missing)"
 fi
 
 acp_neutral=$D/neutral
@@ -1378,15 +1427,29 @@ alias tail='tail -r'
 alias sed='sed -u'
 alias wc='wc -l'
 source $1
-n=$(functions _terat_grab _terat_strip _terat_capture 2>/dev/null | command grep -c 'command tail\|command sed\|command wc\|command tr\|command grep')
-builtin print -r -- "GUARDED=[$n]"
+# This script is not interactive, but zsh still runs preexec here, so the
+# setup commands would write their own `cmd:` lines into the thread and the
+# comparison would be against harness noise rather than this function. Turn
+# the hook off for the assertion; the real shell has it on for real commands.
+preexec_functions=()
+TERAT_RAW=/tmp/aliasraw.$$
+# Drive the real function rather than counting guarded strings: the slicing is
+# now done with zsh builtins, so only the one `command tail` remains to guard.
+printf 'a\nb\nc\n' >"$TERAT_RAW"
+TERAT_THREAD=/tmp/aliasthread.$$
+: >"$TERAT_THREAD"
+_terat_off=0
+_terat_last=''
+TERAT_OUT=40
+_terat_grab
+builtin print -r -- "GRAB=[$(command cat "$TERAT_THREAD" | command tr '\n' '|')]"
+command rm -f "$TERAT_RAW" "$TERAT_THREAD"
 ZSH
 	aliasout=$(zsh "$D/aliasprobe.zsh" "$D/terat.zsh" 2>&1)
-	guardn=$(printf '%s' "$aliasout" | sed -n 's/.*GUARDED=\[\([0-9]*\)\].*/\1/p')
-	# 4 guarded calls across those three functions (measured). A drop to 0 means
-	# every one of them went back to a bare name an alias can rewrite.
-	[ "${guardn:-0}" -ge 4 ] 2>/dev/null ||
-		fail "terat.zsh's output helpers are not alias-proof: ${aliasout:-no output}"
+	case $aliasout in
+	*'GRAB=[out:|  a|  b|  c|]'*) ;;
+	*) fail "terat.zsh's output helpers are not alias-proof: ${aliasout:-no output}" ;;
+	esac
 	atout=$(TERAT_CMD='printf x' zsh "$D/atdrive.zsh" "$D/terat.zsh" 2>&1)
 	# @@ is the way in. It must switch the mode on and ask nothing itself.
 	case $atout in
@@ -1622,8 +1685,10 @@ PYX
 		*'1;35'*) ;;
 		*) fail "ask mode still draws the arrow's module (no 1;35 purple glyph): starship did not see TERAT_ON" ;;
 		esac
+		note="$note+askui-colour"
+	else
+		skip "ask-mode colour claim (starship or starship.toml missing)"
 	fi
-	note="$note+askui-colour"
 	# !cmd inside ask mode printed the command twice and did not repaint the
 	# prompt, and every line of its output was doubled in height. None of that is
 	# visible in the widget's own variables: it is what the terminal does after
@@ -1876,6 +1941,8 @@ if command -v tmux >/dev/null 2>&1; then
 	tmux kill-session -t B 2>/dev/null
 	[ "$got" -gt 0 ] ||
 		fail "terat did not start a shell before an agent was installed"
+else
+	skip "bare-shell claim (tmux missing)"
 fi
 note="$note+bare-shell"
 
@@ -1977,6 +2044,8 @@ PY
 	*) fail "queued questions were not all answered: ${qv:-no verdict}" ;;
 	esac
 	note="$note+queue"
+else
+	skip "queue claim (python3 missing)"
 fi
 
 rm -rf /tmp/ihm && mkdir -p /tmp/ihm
@@ -2198,11 +2267,18 @@ printf '' >/tmp/ud/.zshrc
 printf 'agent=pi\n' >/tmp/ud/.config/terat/settings
 printf 'user: hello\n' >/tmp/ud/.terat/thread.1
 HOME=/tmp/ud TERAT_SRC_DIR="$D" sh "$D/install.sh" >/dev/null 2>&1
-HOME=/tmp/ud TERAT_SRC_DIR="$D" sh "$D/install.sh" --uninstall >/dev/null 2>&1
+HOME=/tmp/ud TERAT_SRC_DIR="$D" sh "$D/install.sh" --uninstall >/tmp/ud.log 2>&1
+[ -e /tmp/ud/.config/terat/settings ] ||
+	fail "uninstall deleted the settings file without being asked"
+[ -f /tmp/ud/.terat/thread.1 ] ||
+	fail "uninstall deleted saved conversations without being asked"
+grep -q 'kept the settings file' /tmp/ud.log ||
+	fail "uninstall did not say it kept the settings: $(cat /tmp/ud.log)"
+HOME=/tmp/ud TERAT_SRC_DIR="$D" sh "$D/install.sh" --uninstall --purge >/tmp/ud.log 2>&1
 [ -e /tmp/ud/.config/terat/settings ] &&
-	fail "uninstall left the settings file, which holds the user's endpoint"
+	fail "purge left the settings file"
 [ -d /tmp/ud/.terat ] &&
-	fail "uninstall left saved conversations in ~/.terat"
+	fail "purge left saved conversations in ~/.terat"
 note="$note+uninstall-state"
 
 # The same has to hold for `terat uninstall`, which is a second implementation of
@@ -2219,12 +2295,25 @@ printf 'user: again\n' >/tmp/ud2/.terat/thread.2
 HOME=/tmp/ud2 TERAT_SRC_DIR="$D" sh "$D/install.sh" >/dev/null 2>&1
 HOME=/tmp/ud2 sh /tmp/ud2/.local/bin/terat uninstall >/tmp/ud2.log 2>&1 ||
 	fail "terat uninstall failed: $(tail -2 /tmp/ud2.log | tr '\n' '|')"
+[ -e /tmp/ud2/.config/terat/settings ] ||
+	fail "terat uninstall deleted the settings file without being asked"
+[ -d /tmp/ud2/.terat ] ||
+	fail "terat uninstall deleted saved conversations without being asked"
+grep -q 'kept 2 saved conversation' /tmp/ud2.log ||
+	fail "terat uninstall did not say it kept the conversations: $(cat /tmp/ud2.log)"
+HOME=/tmp/ud2 sh "$D/terat" uninstall --purge >/tmp/ud2p.log 2>&1 ||
+	fail "terat uninstall --purge failed: $(tail -2 /tmp/ud2p.log | tr '\n' '|')"
 [ -e /tmp/ud2/.config/terat/settings ] &&
-	fail "terat uninstall left the settings file, which holds the user's key"
+	fail "terat uninstall --purge left the settings file"
 [ -d /tmp/ud2/.terat ] &&
-	fail "terat uninstall left saved conversations in ~/.terat"
-grep -q 'removed 2 saved conversation' /tmp/ud2.log ||
-	fail "terat uninstall deleted conversations without saying how many"
+	fail "terat uninstall --purge left saved conversations in ~/.terat"
+# A custom settings path must never take its parent directory with it.
+rm -rf /tmp/ud3 && mkdir -p /tmp/ud3/cfg /tmp/ud3/bin
+printf 'agent=pi\n' >/tmp/ud3/cfg/settings
+: >/tmp/ud3/cfg/keep
+HOME=/tmp/ud3 TERAT_CONFIG=/tmp/ud3/cfg/settings sh "$D/terat" uninstall --purge >/dev/null 2>&1
+[ -f /tmp/ud3/cfg/keep ] ||
+	fail "uninstall deleted a file beside the configured settings"
 note="$note+uninstall-state-cmd"
 
 # A shell that was already open when terat was uninstalled used to print
@@ -2691,4 +2780,10 @@ _inset=$(printf '%s\n' "$_ispin" | cut -d' ' -f2)
 note="$note+install-spin"
 
 echo "  note=$note"
+if [ "$skipped" -gt 0 ] && [ "${TERAT_TEST_ALLOW_SKIP:-0}" != 1 ]; then
+	printf '  FAIL %s claim group(s) skipped; set TERAT_TEST_ALLOW_SKIP=1 to accept\n' "$skipped"
+	echo RESULT=FAIL
+	exit 1
+fi
+echo "  skipped=$skipped"
 echo RESULT=PASS

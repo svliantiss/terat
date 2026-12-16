@@ -1,6 +1,14 @@
 #!/bin/sh
 set -eu
 
+# The installer writes under HOME. Refuse a missing or relative HOME instead of
+# silently targeting /.local/bin or a path relative to the cwd.
+case ${HOME:-} in
+'') printf 'HOME is not set; set HOME to an absolute directory\n' >&2; exit 1 ;;
+/*) ;;
+*) printf 'HOME must be an absolute path, not %s\n' "$HOME" >&2; exit 1 ;;
+esac
+
 base=${TERAT_BASE_URL:-https://raw.githubusercontent.com/svliantiss/terat/main}
 bindir=${TERAT_BIN:-$HOME/.local/bin}
 zshrc=${ZDOTDIR:-$HOME}/.zshrc
@@ -83,7 +91,7 @@ rat() {
 	[ -t 1 ] || return 0
 	cat <<'ART'
    (\_/)
-  ( •_•)   te(r)at — Terminal At / Terminal Rat
+  ( •_•)   te(r)at - Terminal At / Terminal Rat
   / > @    Type @@ to add AI to your terminal
 
 ART
@@ -130,7 +138,10 @@ drop_rc() {
 		"source $bindir/terat-correct.zsh"; do
 		grep -qF "$_drop" "$zshrc" || continue
 		grep -vF "$_drop" "$zshrc" >"$zshrc.terat.tmp" || :
-		mv "$zshrc.terat.tmp" "$zshrc"
+		# Write through the target: mv would replace a symlinked .zshrc with a
+		# regular file and lose its mode.
+		cat "$zshrc.terat.tmp" >"$zshrc" 2>/dev/null || :
+		rm -f "$zshrc.terat.tmp"
 	done
 }
 
@@ -143,7 +154,8 @@ rex_conf=${XDG_CONFIG_HOME:-$HOME/.config}/rex/init.lua
 # The names match the runtime exactly (terat:3 and terat:22) so an override in
 # the environment takes the cleanup to the same place it sent the writes.
 cfg_dir=${XDG_CONFIG_HOME:-$HOME/.config}/terat
-state_dir=${HOME:-.}/.terat
+state_dir=${TERAT_STATE:-${HOME:-.}/.terat}
+cfg_file=${TERAT_CONFIG:-$cfg_dir/settings}
 ghostty_key='keybind = ctrl+shift+i=text:\x1b[105;6u'
 
 add_keybind() {
@@ -166,12 +178,14 @@ drop_keybind() {
 	grep -vF "$ghostty_key" "$ghostty_conf" |
 		grep -viE '^[[:space:]]*#.*ctrl\+shift\+i' |
 		grep -viE '^[[:space:]]*#.*ctrl\+i is the tab byte' >"$ghostty_conf.terat.tmp" || :
-	mv "$ghostty_conf.terat.tmp" "$ghostty_conf"
+	cat "$ghostty_conf.terat.tmp" >"$ghostty_conf" 2>/dev/null || :
+	rm -f "$ghostty_conf.terat.tmp"
 	# The block was appended with a leading blank line, so removing it leaves one
 	# (or more) behind at the end of the file.
 	while [ -s "$ghostty_conf" ] && [ -z "$(tail -n 1 "$ghostty_conf")" ]; do
 		sed -e '$d' "$ghostty_conf" >"$ghostty_conf.terat.tmp" || break
-		mv "$ghostty_conf.terat.tmp" "$ghostty_conf"
+		cat "$ghostty_conf.terat.tmp" >"$ghostty_conf" 2>/dev/null || break
+		rm -f "$ghostty_conf.terat.tmp"
 	done
 	rm -f "$ghostty_conf.terat.tmp"
 }
@@ -228,7 +242,8 @@ drop_rex() {
 		esac
 	done <"$rex_conf"
 	if [ -n "$_terat_changed" ]; then
-		mv "$rex_conf.terat.tmp" "$rex_conf"
+		cat "$rex_conf.terat.tmp" >"$rex_conf" 2>/dev/null || :
+		rm -f "$rex_conf.terat.tmp"
 		say "commented out the Rex dofile: its terat.lua is gone, and a dofile on a missing path stops all of Rex"
 	else
 		rm -f "$rex_conf.terat.tmp"
@@ -236,6 +251,10 @@ drop_rex() {
 	unset _terat_changed _line _res
 }
 
+purge=0
+for arg in "${1:-}" "${2:-}" "${3:-}" "${0:-}"; do
+	[ "$arg" = "--purge" ] && purge=1
+done
 for arg in "${1:-}" "${0:-}"; do
 	if [ "$arg" = "--uninstall" ]; then
 		drop_rc
@@ -244,27 +263,40 @@ for arg in "${1:-}" "${0:-}"; do
 			"$bindir/terat-trace.awk" "$bindir/terat-trace.js" \
 			"$bindir/terat-hints.zsh" "$bindir/terat-correct.zsh"
 		drop_rex
-		# The conversations are the user's, not the program's: say how many were
-		# there rather than deleting them silently, and keep the directory itself
-		# unless it is empty. A thread file is named after a pid, so these pile up
-		# invisibly -- 300 of them and 1.2 MB on the machine that reported this.
+		# The conversations and the settings are the user's, not the program's.
+		# Uninstall keeps both by default and says where they are; --purge is the
+		# explicit request to delete them. Neither path ever rm -rf's a parent: an
+		# override like TERAT_CONFIG=/tmp/settings used to take /tmp with it.
 		threads=0
 		if [ -d "$state_dir" ]; then
 			for f in "$state_dir"/thread.*; do
 				[ -f "$f" ] && threads=$((threads + 1))
 			done
 		fi
-		rm -rf "$state_dir" 2>/dev/null
-		rm -rf "$cfg_dir" 2>/dev/null
-		[ "$threads" -gt 0 ] &&
-			say "removed $threads saved conversation(s) from $state_dir"
+		if [ "$purge" = 1 ]; then
+			rm -f "$cfg_file" 2>/dev/null
+			rmdir "${cfg_file%/*}" 2>/dev/null
+			if [ "$threads" -gt 0 ]; then
+				rm -f "$state_dir"/thread.* 2>/dev/null
+				rmdir "$state_dir" 2>/dev/null
+				say "removed $threads saved conversation(s) from $state_dir"
+			fi
+			[ -e "$cfg_file" ] || say "removed the settings file $cfg_file"
+		else
+			[ -e "$cfg_file" ] && say "kept the settings file $cfg_file"
+			[ "$threads" -gt 0 ] &&
+				say "kept $threads saved conversation(s) in $state_dir"
+			if [ -e "$cfg_file" ] || [ "$threads" -gt 0 ]; then
+				say "to remove them too: terat uninstall --purge"
+			fi
+		fi
 		say "removed terat from $bindir"
 		exit 0
 	fi
 done
 
 tmp=$(mktemp -d 2>/dev/null || mktemp -d -t terat)
-trap 'rm -rf "$tmp"' EXIT
+trap 'spin_stop; rm -rf "$tmp"' EXIT
 trap 'spin_stop; rm -rf "$tmp"; exit 130' INT TERM
 
 spin_start 'downloading terat'
@@ -274,8 +306,10 @@ get terat.zsh >"$tmp/terat.zsh" || exit 1
 spin_start 'downloading terat.lua'
 get terat.lua >"$tmp/terat.lua" || exit 1
 spin_start 'downloading tracers'
-get terat-trace.awk >"$tmp/terat-trace.awk" 2>/dev/null || :
-get terat-trace.js >"$tmp/terat-trace.js" 2>/dev/null || :
+# Optional: `get` would exit the installer on a 404 inside the function, and
+# `|| :` cannot catch an `exit`. try_get is the non-fatal fetch.
+try_get terat-trace.awk >"$tmp/terat-trace.awk" 2>/dev/null || :
+try_get terat-trace.js >"$tmp/terat-trace.js" 2>/dev/null || :
 spin_stop
 
 # The terat hints extension ships by default: after a failed command it
@@ -316,7 +350,7 @@ if [ -s "$tmp/terat-trace.awk" ] && grep -qF 'TERAT_TRACE_Q' "$tmp/terat-trace.a
 	chmod 644 "$tmp/terat-trace.awk"
 	mv "$tmp/terat-trace.awk" "$bindir/terat-trace.awk"
 fi
-if [ -s "$tmp/terat-trace.js" ]; then
+if [ -s "$tmp/terat-trace.js" ] && grep -qE 'TERAT_TRACE_ID|traceparent' "$tmp/terat-trace.js"; then
 	chmod 644 "$tmp/terat-trace.js"
 	mv "$tmp/terat-trace.js" "$bindir/terat-trace.js"
 fi
@@ -358,7 +392,8 @@ if command -v zsh >/dev/null 2>&1; then
 	# gone by now, so the line is dead either way: take it out here.
 	if [ -f "$zshrc" ] && grep -qF "source $bindir/terat-correct.zsh" "$zshrc"; then
 		grep -vF "source $bindir/terat-correct.zsh" "$zshrc" >"$zshrc.terat.tmp" || :
-		mv "$zshrc.terat.tmp" "$zshrc"
+		cat "$zshrc.terat.tmp" >"$zshrc" 2>/dev/null || :
+		rm -f "$zshrc.terat.tmp"
 		say "removed the old terat-correct.zsh line from $zshrc"
 	fi
 	if [ -s "$bindir/terat-hints.zsh" ]; then

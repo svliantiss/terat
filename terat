@@ -166,6 +166,19 @@ cfg_load
 # uninstalled, not to complain about what is not there.
 case ${1:-} in
 uninstall | --uninstall)
+	# The uninstaller edits dotfiles under HOME. Refuse a missing or relative
+	# HOME rather than deleting files under a path relative to the cwd.
+	case ${HOME:-} in
+	'')
+		printf 'terat: HOME is not set; set HOME to an absolute directory\n' >&2
+		exit 1 ;;
+	/*) ;;
+	*)
+		printf 'terat: HOME must be an absolute path, not %s\n' "$HOME" >&2
+		exit 1 ;;
+	esac
+	_purge=''
+	[ "${2:-}" = --purge ] && _purge=1
 	_bindir=${TERAT_BIN:-$HOME/.local/bin}
 	_zshrc=${ZDOTDIR:-$HOME}/.zshrc
 	_ghostty=${XDG_CONFIG_HOME:-$HOME/.config}/ghostty/config
@@ -179,7 +192,7 @@ uninstall | --uninstall)
 		[ -f "$_zshrc" ] || break
 		grep -q "$_pat" "$_zshrc" 2>/dev/null || continue
 		grep -v "$_pat" "$_zshrc" >"$_zshrc.terat.tmp" 2>/dev/null &&
-			mv "$_zshrc.terat.tmp" "$_zshrc" && _dropped_rc=1
+			cat "$_zshrc.terat.tmp" >"$_zshrc" 2>/dev/null && _dropped_rc=1
 		rm -f "$_zshrc.terat.tmp" 2>/dev/null
 	done
 	[ -n "$_dropped_rc" ] && printf 'removed the terat line from %s\n' "$_zshrc"
@@ -191,14 +204,15 @@ uninstall | --uninstall)
 		grep -vF 'keybind = ctrl+shift+i=text:' "$_ghostty" 2>/dev/null |
 			grep -viE '^[[:space:]]*#.*ctrl\+shift\+i' 2>/dev/null |
 			grep -viE '^[[:space:]]*#.*ctrl\+i is the tab byte' >"$_ghostty.terat.tmp" 2>/dev/null
-		mv "$_ghostty.terat.tmp" "$_ghostty" 2>/dev/null &&
+		cat "$_ghostty.terat.tmp" >"$_ghostty" 2>/dev/null &&
 			printf 'removed the ctrl+shift+i keybind from %s\n' "$_ghostty"
 		rm -f "$_ghostty.terat.tmp" 2>/dev/null
 		# The block was appended after a blank line, so removing it leaves one at
 		# the end of the file.
 		while [ -s "$_ghostty" ] && [ -z "$(tail -n 1 "$_ghostty")" ]; do
 			sed -e '$d' "$_ghostty" >"$_ghostty.terat.tmp" 2>/dev/null || break
-			mv "$_ghostty.terat.tmp" "$_ghostty" 2>/dev/null
+			cat "$_ghostty.terat.tmp" >"$_ghostty" 2>/dev/null || break
+			rm -f "$_ghostty.terat.tmp" 2>/dev/null
 		done
 		rm -f "$_ghostty.terat.tmp" 2>/dev/null
 	fi
@@ -206,31 +220,39 @@ uninstall | --uninstall)
 	# Files first, then the Rex dofile: the dofile is only commented out once its
 	# target is genuinely gone, because a dofile on a missing path stops all of
 	# Rex, and a live checkout's dofile should be left alone.
-	for _f in terat terat.zsh terat.lua terat-trace.awk terat-trace.js terat-hints.zsh; do
+	for _f in terat terat.zsh terat.lua terat-trace.awk terat-trace.js terat-hints.zsh terat-correct.zsh; do
 		rm -f "$_bindir/$_f" 2>/dev/null
 	done
 	printf 'removed terat from %s\n' "$_bindir"
 
 	# The settings file holds the user's endpoint and key, and every run leaves a
-	# thread.<pid> in ~/.terat. install.sh --uninstall removed both; this path
-	# never did, so `terat uninstall` left the key on disk and the conversations
-	# behind. Count the threads instead of deleting them silently: they are the
-	# user's own transcripts.
+	# thread.<pid> in ~/.terat. Both are the user's, so uninstall keeps them and
+	# says where they are; --purge is the explicit request to delete them. No
+	# rm -rf: a custom TERAT_CONFIG/TERAT_STATE could name a parent directory.
 	_terat_state=${TERAT_STATE:-${HOME:-.}/.terat}
-	_terat_cfgdir=${terat_cfg%/*}
 	_terat_threads=0
 	if [ -d "$_terat_state" ]; then
 		for _f in "$_terat_state"/thread.*; do
 			[ -f "$_f" ] && _terat_threads=$((_terat_threads + 1))
 		done
 	fi
-	# Only ever remove a path that actually contains a separator. A bare name
-	# would mean a relative TERAT_STATE or TERAT_CONFIG, and `rm -rf` on a bare
-	# name deletes a directory in whatever the user's cwd happens to be.
-	case $_terat_state in */*) rm -rf "$_terat_state" 2>/dev/null ;; esac
-	case $_terat_cfgdir in */*) rm -rf "$_terat_cfgdir" 2>/dev/null ;; esac
-	if [ "$_terat_threads" -gt 0 ]; then
-		printf 'removed %s saved conversation(s) from %s\n' "$_terat_threads" "$_terat_state"
+	if [ -n "$_purge" ]; then
+		rm -f "$terat_cfg" 2>/dev/null
+		rmdir "${terat_cfg%/*}" 2>/dev/null
+		if [ "$_terat_threads" -gt 0 ]; then
+			rm -f "$_terat_state"/thread.* 2>/dev/null
+			rmdir "$_terat_state" 2>/dev/null
+			printf 'removed %s saved conversation(s) from %s\n' "$_terat_threads" "$_terat_state"
+		fi
+		[ -e "$terat_cfg" ] || printf 'removed the settings file %s\n' "$terat_cfg"
+	else
+		[ -e "$terat_cfg" ] && printf 'kept the settings file %s\n' "$terat_cfg"
+		if [ "$_terat_threads" -gt 0 ]; then
+			printf 'kept %s saved conversation(s) in %s\n' "$_terat_threads" "$_terat_state"
+		fi
+		if [ -e "$terat_cfg" ] || [ "$_terat_threads" -gt 0 ]; then
+			printf 'to remove them too: terat uninstall --purge\n'
+		fi
 	fi
 
 	if [ -f "$_rex" ] && grep -q 'terat\.lua' "$_rex" 2>/dev/null; then
@@ -265,7 +287,8 @@ uninstall | --uninstall)
 			esac
 		done <"$_rex"
 		if [ -n "$_changed" ]; then
-			mv "$_rex.terat.tmp" "$_rex"
+			cat "$_rex.terat.tmp" >"$_rex" 2>/dev/null || :
+			rm -f "$_rex.terat.tmp" 2>/dev/null
 			printf 'commented out the Rex dofile: its terat.lua is gone, and a dofile on a missing path stops all of Rex\n'
 		else
 			rm -f "$_rex.terat.tmp" 2>/dev/null
@@ -354,11 +377,12 @@ set)
 		printf 'terat: set key <api key>\n' >&2
 		printf 'terat: set model <model id>   (terat models shows them)\n' >&2
 		printf 'terat: set trace on | off      trace every question\n' >&2
+		printf 'terat: set think <level>       off, minimal, low, medium, high, xhigh or max\n' >&2
 		printf 'terat: set live on | off       show the thinking line under the spinner\n' >&2
 		exit 2 ;;
 	*)
 		printf 'terat: cannot set: %s\n' "$key" >&2
-		printf 'terat: try agent, url, key, model or trace\n' >&2
+		printf 'terat: try agent, url, key, model, trace, think or live\n' >&2
 		exit 2 ;;
 	esac ;;
 config)
@@ -1204,7 +1228,7 @@ if [ -z "$trace_want" ]; then
 	1) trace_want=1 ;;
 	0 | off) trace_want=off ;;
 	*)
-		case $(cfg_get trace) in
+		case $cfg_trace in
 		on) trace_want=1 ;;
 		off) trace_want=off ;;
 		esac ;;
@@ -1243,9 +1267,8 @@ if [ "$trace_want" != off ] && [ -n "${TERAT_TRACE_ID:-}" ]; then
 	traceparent="00-${TERAT_TRACE_ID}-${trace_span}-01"
 fi
 
-cfg_url=$(cfg_get url)
-cfg_key=$(cfg_get key)
-cfg_model=$(cfg_get model)
+# cfg_load already put the file into cfg_*; the extra command substitutions
+# forked a subshell for each key before any agent work happened.
 cfg_url=${TERAT_URL:-$cfg_url}
 cfg_key=${TERAT_KEY:-$cfg_key}
 cfg_model=${TERAT_MODEL:-$cfg_model}
@@ -1294,19 +1317,27 @@ if [ -n "$cfg_url$cfg_key$cfg_model" ]; then
 		[ -n "$cfg_key" ] && export GROK_API_KEY=$cfg_key
 		[ -n "$cfg_model" ] && model_arg="-m $cfg_model" ;;
 	pi)
-		pdir=${TMPDIR:-/tmp}/terat.$agent.$$
-		umask 077
-		mkdir -p "$pdir" 2>/dev/null
-		printf '{"providers":{"terat":{"baseUrl":"%s","api":"openai-completions","apiKey":"%s","models":[{"id":"%s","input":["text","image"]}]}}}\n' \
-			"${cfg_url:-http://127.0.0.1:1/v1}" "${cfg_key:-none}" "${cfg_model:-none}" \
-			>"$pdir/models.json" 2>/dev/null
-		printf '{"defaultProvider":"terat","defaultModel":"%s"}\n' "${cfg_model:-none}" \
-			>"$pdir/settings.json" 2>/dev/null
-		[ -n "$cfg_model" ] && model_arg="--model $cfg_model"
-		PI_CODING_AGENT_DIR=$pdir
-		export PI_CODING_AGENT_DIR
-		terat_generated=$pdir ;;
+		if [ -n "$cfg_url" ]; then
+			pdir=${TMPDIR:-/tmp}/terat.$agent.$$
+			umask 077
+			mkdir -p "$pdir" 2>/dev/null
+			printf '{"providers":{"terat":{"baseUrl":"%s","api":"openai-completions","apiKey":"%s","models":[{"id":"%s","input":["text","image"]}]}}}\n' \
+				"$cfg_url" "${cfg_key:-none}" "${cfg_model:-none}" \
+				>"$pdir/models.json" 2>/dev/null
+			printf '{"defaultProvider":"terat","defaultModel":"%s"}\n' "${cfg_model:-none}" \
+				>"$pdir/settings.json" 2>/dev/null
+			[ -n "$cfg_model" ] && model_arg="--model $cfg_model"
+			PI_CODING_AGENT_DIR=$pdir
+			export PI_CODING_AGENT_DIR
+			terat_generated=$pdir
+		elif [ -n "$cfg_model" ]; then
+			# No endpoint configured: leave pi's own login alone and only
+			# select the model, which pi accepts on the command line.
+			model_arg="--model $cfg_model"
+		fi ;;
 	zerostack)
+		# A provider needs an endpoint; without one, leave the agent's own configuration alone.
+		if [ -n "$cfg_url" ]; then
 		# Its config lives in a platform directory that XDG variables do not
 		# move on macOS, so the one way to hand it a private endpoint is
 		# ZS_CONFIG_DIR (undocumented in --help, present in the binary). No HOME
@@ -1327,26 +1358,30 @@ if [ -n "$cfg_url$cfg_key$cfg_model" ]; then
 			printf '[custom_providers.terat]\n'
 			printf 'provider_type = "openai"\n'
 			printf 'api_style = "completions"\n'
-			printf 'base_url = "%s"\n' "${cfg_url:-http://127.0.0.1:1/v1}"
+			printf 'base_url = "%s"\n' "$cfg_url"
 			printf 'api_key_env = "TERAT_KEY"\n'
 		} >"$zsdir/config.toml" 2>/dev/null
 		[ -n "$cfg_key" ] && { TERAT_KEY=$cfg_key; export TERAT_KEY; }
 		ZS_CONFIG_DIR=$zsdir
 		export ZS_CONFIG_DIR
-		terat_generated=$zsdir ;;
+		terat_generated=$zsdir
+		fi ;;
 	opencode)
+		# A provider needs an endpoint; without one, leave the agent's own configuration alone.
+		if [ -n "$cfg_url" ]; then
 		odir=${TMPDIR:-/tmp}/terat.$agent.$$
 		umask 077
 		mkdir -p "$odir" 2>/dev/null
 		oc_hdr=''
 		[ -n "$traceparent" ] && oc_hdr=",\"headers\":{\"traceparent\":\"$traceparent\"}"
 		printf '{"$schema":"https://opencode.ai/config.json","provider":{"terat":{"npm":"@ai-sdk/openai-compatible","name":"terat","options":{"baseURL":"%s","apiKey":"%s"%s},"models":{"%s":{"name":"%s","modalities":{"input":["text","image"]}}}}},"model":"terat/%s"}\n' \
-			"${cfg_url:-http://127.0.0.1:1/v1}" "${cfg_key:-none}" "$oc_hdr" \
+			"$cfg_url" "${cfg_key:-none}" "$oc_hdr" \
 			"${cfg_model:-none}" "${cfg_model:-none}" "${cfg_model:-none}" \
 			>"$odir/opencode.json" 2>/dev/null
 		OPENCODE_CONFIG_DIR=$odir
 		export OPENCODE_CONFIG_DIR
-		terat_generated=$odir ;;
+		terat_generated=$odir
+		fi ;;
 	codex)
 		extra=''
 		[ -n "$cfg_url" ] && extra="$extra -c model_providers.terat.base_url=$cfg_url"
@@ -1362,6 +1397,8 @@ if [ -n "$cfg_url$cfg_key$cfg_model" ]; then
 		}
 		codex_extra=$extra ;;
 	dsh)
+		# A provider needs an endpoint; without one, leave the agent's own configuration alone.
+		if [ -n "$cfg_url" ]; then
 		ddir=${TMPDIR:-/tmp}/terat.$agent.$$
 		umask 077
 		mkdir -p "$ddir/profiles/headless" 2>/dev/null
@@ -1371,13 +1408,14 @@ if [ -n "$cfg_url$cfg_key$cfg_model" ]; then
           traceparent: $traceparent
 "
 		printf -- '- id: llm-pi-ai\n  config:\n    providers:\n      terat:\n        displayName: terat\n        apiKeyEnv: TERAT_KEY\n        api: openai-completions\n        baseURL: %s\n%s        models:\n          - id: %s\n            name: %s\n            input: ["text", "image"]\n- id: agent-default-model\n  config:\n    provider: terat\n    model: %s\n' \
-			"${cfg_url:-http://127.0.0.1:1/v1}" "$dsh_hdr" "${cfg_model:-none}" \
+			"$cfg_url" "$dsh_hdr" "${cfg_model:-none}" \
 			"${cfg_model:-none}" "${cfg_model:-none}" \
 			>"$ddir/profiles/headless/cordis.patch.yml" 2>/dev/null
 		[ -n "$cfg_key" ] && { TERAT_KEY=$cfg_key; export TERAT_KEY; }
 		DSH_HOME=$ddir
 		export DSH_HOME
-		terat_generated=$ddir ;;
+		terat_generated=$ddir
+		fi ;;
 	*)
 		[ -n "$cfg_url" ] && { TERAT_URL=$cfg_url; export TERAT_URL; }
 		[ -n "$cfg_key" ] && { TERAT_KEY=$cfg_key; export TERAT_KEY; }
@@ -1424,7 +1462,19 @@ if [ -n "${TERAT_MCP_JSON:-}" ] && [ -z "${TERAT_CMD:-}" ]; then
 	esac
 fi
 
-TERAT_NAME=${TERAT_NAME:-$(agent_name "$agent")}
+# One case lookup instead of two `$(agent_cmd)` / `$(agent_name)` forks.
+case $agent in
+pi) agent_base='pi -p --mode json'; agent_label=Pi ;;
+claude) agent_base='claude -p'; agent_label=Claude ;;
+codex) agent_base='codex exec --skip-git-repo-check'; agent_label=Codex ;;
+opencode) agent_base='opencode run'; agent_label=opencode ;;
+grok) agent_base='grok -p {}'; agent_label=Grok ;;
+zerostack) agent_base='zerostack -p {}'; agent_label=zerostack ;;
+dsh) agent_base='dsh --profile headless {}'; agent_label=dsh ;;
+fast-acp) agent_base='fast-acp -p {}'; agent_label=fast-acp ;;
+*) agent_base=$(agent_cmd "$agent"); agent_label=$(agent_name "$agent") ;;
+esac
+TERAT_NAME=${TERAT_NAME:-$agent_label}
 TERAT_AGENT=$agent
 export TERAT_NAME TERAT_AGENT
 # terat promises the model a shell ("if checking something is quicker than
@@ -1437,7 +1487,7 @@ if [ -n "${TERAT_CMD:-}" ]; then
 	pi_cmd=$TERAT_CMD
 else
 	codex_extra="${codex_extra:-}${codex_think:+ $codex_think}"
-pi_cmd="$(agent_cmd "$agent")${model_arg:+ $model_arg}${codex_extra:-}${think_arg:+ $think_arg}${mcp_arg:+ $mcp_arg}"
+pi_cmd="$agent_base${model_arg:+ $model_arg}${codex_extra:-}${think_arg:+ $think_arg}${mcp_arg:+ $mcp_arg}"
 fi
 
 case $pi_cmd in
@@ -1484,7 +1534,7 @@ export PATH
 unset _p
 
 if [ -z "${TERAT_CMD:-}" ] && [ -z "$bare_shell" ]; then
-	bin=$(agent_cmd "$agent" | awk '{print $1}')
+	bin=${agent_base%% *}
 	if ! command -v "$bin" >/dev/null 2>&1; then
 		printf 'terat: %s is not installed, and it is what answers the question\n' "$bin" >&2
 		printf 'terat: install it, point TERAT_CMD at another harness, or ask a different agent: %s\n' "$agents" >&2
@@ -1493,10 +1543,16 @@ if [ -z "${TERAT_CMD:-}" ] && [ -z "$bare_shell" ]; then
 	fi
 fi
 
-if [ "$trace_want" = 1 ] && [ -z "$trace_id" ]; then
+# One id from mint to traceparent to the pi extension. This used to mint a
+# second id here even when traceparent had already been built from the first,
+# so the router's trace and its spans did not join.
+if [ -z "$trace_id" ] && [ "$trace_want" != off ] && [ -n "${TERAT_TRACE_ID:-}" ]; then
+	trace_id=$TERAT_TRACE_ID
+fi
+if [ -z "$trace_id" ] && [ "$trace_want" = 1 ]; then
 	trace_id=$(od -An -tx1 -N16 /dev/urandom 2>/dev/null | tr -d ' \n')
 fi
-trace_id=${trace_id:-${TERAT_TRACE_ID:-}}
+# trace_want off and no supplied id: no trace, and no pi extension either.
 dir_of() {
 	case $1 in
 	*/*) (cd "${1%/*}" 2>/dev/null && pwd) ;;
@@ -1553,22 +1609,22 @@ while IFS= read -r f; do
 	[ -n "$f" ] || continue
 	size=$(wc -c <"$f" 2>/dev/null | tr -d ' ')
 	size=${size:-0}
-	if od -An -tx1 -N1024 "$f" 2>/dev/null | tr -d ' \n' | grep -q '00'; then
-		# A picture is not inlined as bytes and never was: it used to reach the
-		# harness as a note saying a binary file existed, so a model with eyes
-		# answered "I cannot see the image". fast-acp takes the path instead and
-		# sends the pixels.
-		case $agent in
-		fast-acp)
-			case $f in
-			*.png | *.jpg | *.jpeg | *.webp)
-				img_args="$img_args --image $f"
-				printf 'Image: %s (sent as an image, %s bytes)\n' "$f" "$size" >>"$tmp.attach"
-				continue
-				;;
-			esac
+	# A known image goes to fast-acp before the binary test, by extension: a
+	# small PNG with no zero byte in its first 1024 bytes is rare, but it would
+	# otherwise be inlined as text and the model would never see it.
+	if [ "$agent" = fast-acp ]; then
+		case $f in
+		*.png | *.jpg | *.jpeg | *.webp)
+			img_args="$img_args --image $f"
+			printf 'Image: %s (sent as an image, %s bytes)\n' "$f" "$size" >>"$tmp.attach"
+			continue
 			;;
 		esac
+	fi
+	# Keep od's spaces and look for a byte that is exactly 00. Concatenating the
+	# hex made `10 0a` read as `100a`, which contains 00: ordinary text was
+	# classified as binary and dropped from the model's context.
+	if od -An -tx1 -N1024 "$f" 2>/dev/null | grep -qE '( |^)00($| )'; then
 		printf 'File: %s (binary, %s bytes, not inlined)\n' "$f" "$size" >>"$tmp.attach"
 		continue
 	fi
@@ -1589,7 +1645,21 @@ rm -f "$tmp.files" "$tmp.uniq"
 [ -n "${img_args:-}" ] && pi_cmd="$pi_cmd$img_args"
 
 if [ -n "$bare_shell" ]; then
-	exec "${TERAT_SHELL_BIN:-/bin/zsh}" -l
+	# A bare `terat` gives you a shell. It used to hardcode zsh, so on a machine
+	# without zsh (a bare VPS or container) the command exited instead. Prefer an
+	# explicit TERAT_SHELL_BIN, then zsh, then the user's own login shell, and a
+	# plain sh as the last resort.
+	_shell=${TERAT_SHELL_BIN:-}
+	if [ -z "$_shell" ]; then
+		if [ -x /bin/zsh ]; then
+			_shell=/bin/zsh
+		elif [ -n "${SHELL:-}" ] && [ -x "$SHELL" ]; then
+			_shell=$SHELL
+		else
+			_shell=/bin/sh
+		fi
+	fi
+	exec "$_shell" -l
 fi
 
 [ -z "$q" ] && IFS= read -r q
@@ -1604,7 +1674,12 @@ stop_child() {
 	[ -n "${pid:-}" ] || return 0
 	pkill -TERM -P "$pid" 2>/dev/null
 	kill -TERM "$pid" 2>/dev/null
-	sleep 0.2 2>/dev/null
+	# Only pay the wait when the child is still there. Most runs have already
+	# exited when bye() gets here, and this used to add 200 ms to every
+	# completed question for a kill that had nothing left to kill.
+	if kill -0 "$pid" 2>/dev/null; then
+		sleep 0.2 2>/dev/null
+	fi
 	pkill -KILL -P "$pid" 2>/dev/null
 	kill -KILL "$pid" 2>/dev/null
 	return 0
@@ -1673,7 +1748,7 @@ spin() {
 	# gray and pulsing slowly, and kept on its own row instead of being wiped
 	# when the answer arrives: it used to flash for a frame and vanish.
 	# `terat set live off` or TERAT_LIVE=off gives the plain spinner back.
-	live_want=${TERAT_LIVE:-$(cfg_get live)}
+	live_want=${TERAT_LIVE:-$cfg_live}
 	case ${live_want:-on} in
 	off | 0 | no | false) show_live=0 ;;
 	*) show_live=1 ;;
@@ -1800,7 +1875,7 @@ arrived() {
 		: >"$tmp.mark"
 		arr_version=$((arr_version + 1))
 	fi
-	printf '%s' "$arr_version"
+	REPLY=$arr_version
 }
 
 # Harnesses say "the endpoint is not there" in their first line and then keep
@@ -1837,10 +1912,15 @@ done_yet() {
 		fi
 	fi
 	if [ -n "$json_stream" ] || [ "$json_seen" = 1 ]; then
-		grep -q '"type":"agent_end"' "$tmp" 2>/dev/null && return 0
+		# agent_end only closes one low-level run; pi documents automatic
+		# retry, compaction recovery and queued follow-ups after it. agent_settled
+		# is the event that means "no more work". If an older pi never sends
+		# it, the loop still stops when the child exits.
+		grep -q '"type":"agent_settled"' "$tmp" 2>/dev/null && return 0
 		grep -q '"type":"session"' "$tmp" 2>/dev/null && return 1
 	fi
-	size=$(arrived)
+	arrived
+	size=$REPLY
 	[ "$size" -gt 0 ] || { last=0; g=0; return 1; }
 	[ "$size" = "$last" ] || { last=$size; g=0; return 1; }
 	# Counted in milliseconds, not polls: the poll interval now changes during a
@@ -1968,7 +2048,8 @@ idle=0
 			idle=0
 			continue
 		fi
-		size=$(arrived)
+		arrived
+	size=$REPLY
 		if [ "$size" != "$wsize" ]; then
 			wsize=$size
 			idle=0
@@ -2155,8 +2236,8 @@ if [ -z "$ans" ]; then
 fi
 
 if tty_out; then
-	cols=$( { stty size </dev/tty; } 2>/dev/null | awk '{print $2}')
-	[ -n "$cols" ] || cols=${COLUMNS:-}
+	cols=${COLUMNS:-}
+	[ -n "$cols" ] || cols=$( { stty size </dev/tty; } 2>/dev/null | awk '{print $2}')
 	[ -n "$cols" ] || cols=$(tput cols 2>/dev/null)
 	case $cols in ''|*[!0-9]*) cols=80 ;; esac
 	[ "$cols" -ge 20 ] || cols=80

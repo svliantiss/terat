@@ -27,12 +27,22 @@ typeset -g TERAT_THREAD=${TERAT_THREAD:-$HOME/.terat/thread.$$}
 export TERAT_THREAD
 command mkdir -p "${TERAT_THREAD:h}" 2>/dev/null
 find "${TERAT_THREAD:h}" -name 'thread.[0-9]*' -mtime +1 -delete 2>/dev/null
+# The size of the capture file is read on every prompt and before every
+# command. `wc -c` was two processes and a subshell each time; zstat is a
+# builtin, so this is the difference between ~3 ms and ~0 ms per command.
+zmodload -F zsh/stat b:zstat 2>/dev/null
 
 
 _terat_cmd() {
 	_terat_off=''
 	[[ -n $TERAT_RAW && ! -e $TERAT_RAW ]] && _terat_raw
-	_terat_off=$(_terat_bytes)
+	# Only an interactive shell with a capture file has an offset to take.
+	# Assigning a command substitution unconditionally forked a subshell on
+	# every command even when the file did not exist.
+	if [[ -n $TERAT_RAW ]]; then
+		_terat_bytes
+		_terat_off=$REPLY
+	fi
 	[[ $1 == terat* || $1 == _terat* ]] && return
 	# The directory can vanish under a running shell: `terat uninstall` removes
 	# ~/.terat, and so does anything that clears it. Without this, every command
@@ -127,7 +137,17 @@ _terat_capture_on() {
 _terat_capture_off() { (( _terat_out_fd )) && exec 1>&$_terat_out_fd 2>&$_terat_err_fd }
 
 _terat_bytes() {
-	[[ -n $TERAT_RAW && -e $TERAT_RAW ]] && command wc -c <"$TERAT_RAW" 2>/dev/null | command tr -d ' '
+	REPLY=''
+	[[ -n $TERAT_RAW && -e $TERAT_RAW ]] || return 0
+	local st
+	if zstat -A st +size -- "$TERAT_RAW" 2>/dev/null; then
+		REPLY=$st
+	else
+		# The module is loadable in stock zsh; if it is not, keep the answer
+		# correct rather than the speed: one wc instead of wc|tr.
+		REPLY=$(command wc -c <"$TERAT_RAW" 2>/dev/null)
+	fi
+	return 0
 }
 
 _terat_rc() {
@@ -148,20 +168,34 @@ _terat_strip() {
 
 _terat_grab() {
 	[[ -s $TERAT_RAW && -n $_terat_off ]] || return 0
-	local now=$(_terat_bytes)
+	_terat_bytes
+	local now=$REPLY
 	(( now > _terat_off )) || return 0
-	local out=$(
-		command tail -c +$((_terat_off + 1)) "$TERAT_RAW" 2>/dev/null |
-			command grep -avxF -- "$_terat_last" | command sed '/^[[:space:]]*$/d'
-	)
+	local out
+	out=$(command tail -c +$((_terat_off + 1)) "$TERAT_RAW" 2>/dev/null)
+	# Slice before stripping: this used to strip every escape in the whole
+	# capture (a 5 MB log took >700 ms) and only then keep the last 40 lines.
+	local -a lines keep
+	lines=("${(@f)out}")
+	local l
+	for l in "${lines[@]}"; do
+		[[ -n $l && $l != "$_terat_last" && -n ${l//[[:space:]]/} ]] && keep+=("$l")
+	done
+	local n=${#keep} cap=${TERAT_OUT:-40}
+	(( n )) || return 0
+	(( n > cap )) && keep=("${(@)keep[-cap,-1]}")
+	out="${(F)keep}"
 	_terat_strip "$out"
 	out=$REPLY
 	[[ -n $out ]] || return 0
-	local cap=${TERAT_OUT:-40} n=$(builtin print -r -- "$out" | command wc -l | command tr -d ' ')
 	[[ -d ${TERAT_THREAD:h} ]] || command mkdir -p "${TERAT_THREAD:h}" 2>/dev/null
-	print -r -- "out:" >>"$TERAT_THREAD" 2>/dev/null
-	(( n > cap )) && print -r -- "  (last $cap of $n lines)" >>"$TERAT_THREAD" 2>/dev/null
-	builtin print -r -- "$out" | command tail -n "$cap" | command sed 's/^/  /' >>"$TERAT_THREAD" 2>/dev/null
+	{
+		print -r -- "out:"
+		(( n > cap )) && print -r -- "  (last $cap of $n lines)"
+		for l in "${(@f)out}"; do
+			[[ -n $l ]] && print -r -- "  $l"
+		done
+	} >>"$TERAT_THREAD" 2>/dev/null
 }
 typeset -g _terat_pending=0 _terat_off='' _terat_last=''
 typeset -g _terat_out_fd=${_terat_out_fd:-0} _terat_err_fd=${_terat_err_fd:-0} _terat_tee_fd=${_terat_tee_fd:-0}

@@ -35,31 +35,68 @@
 # The rule that satisfies both: take the most recent cmd line, and report it
 # only if an exit line follows it with a nonzero status.
 _terat_hint_failed() {
+	_terat_failed_rc='' _terat_failed_cmd=''
 	[[ -s ${TERAT_THREAD:-} ]] || return 1
-	tail -n 40 "$TERAT_THREAD" 2>/dev/null | awk '
-		/^cmd: /  { cmd = substr($0, 6); rc = ""; next }
-		/^exit: / { rc = substr($0, 7); next }
-		END {
-			if (cmd == "" || rc == "") exit 1
-			if (rc + 0 == 0) exit 1
-			print rc "\t" cmd
-		}
-	'
+	# Read with builtins only. This ran on every prompt and paid `tail | awk`
+	# (~4 ms) even when there was nothing to correct. The file is bounded in
+	# practice, and `$(<file)` is a builtin in zsh, so this is ~0 ms.
+	local -a lines
+	local _size=0
+	zmodload -F zsh/stat b:zstat 2>/dev/null
+	zstat -A _size +size -- "$TERAT_THREAD" 2>/dev/null
+	if (( _size > 131072 )); then
+		# $() reads the whole file. For the rare transcript that has grown
+		# past 128 KB, take the tail instead of loading all of it at every
+		# prompt.
+		lines=("${(@f)$(command tail -n 40 "$TERAT_THREAD" 2>/dev/null)}")
+	else
+		lines=("${(@f)$(<"$TERAT_THREAD")}")
+	fi
+	local i cmd='' rc='' l
+	for (( i = ${#lines}; i >= 1; i-- )); do
+		l=${lines[i]}
+		case $l in
+		'exit: '*)
+			[[ -n $rc ]] || rc=${l#exit: } ;;
+		'cmd: '*)
+			cmd=${l#cmd: }
+			break ;;
+		esac
+	done
+	[[ -n $cmd && -n $rc ]] || return 1
+	[[ $rc == 0 ]] && return 1
+	[[ $rc == <-> ]] || return 1
+	_terat_failed_rc=$rc
+	_terat_failed_cmd=$cmd
+	return 0
 }
 
 # The output a failed command printed, with escapes removed. Reimplemented
 # rather than calling _terat_grab, which also writes to the ask-mode thread.
 _terat_hint_output() {
-	local out
+	REPLY=''
 	[[ -s $TERAT_RAW && -n $_terat_off ]] || return 1
-	local now=$(_terat_bytes 2>/dev/null)
+	_terat_bytes
+	local now=$REPLY
 	[[ -n $now ]] && (( now > _terat_off )) || return 1
-	out=$(
-		tail -c +$((_terat_off + 1)) "$TERAT_RAW" 2>/dev/null |
-			grep -avxF -- "$_terat_last" 2>/dev/null
-	)
+	local out
+	# The last 40 lines, taken by tail: a build that printed 10 MB should not be
+	# loaded into a shell string and split into an array just to look at its end.
+	out=$(command tail -c +$((_terat_off + 1)) "$TERAT_RAW" 2>/dev/null |
+		command tail -n 40)
+	# Keep the last 40 lines and drop the echoed command before stripping:
+	# stripping a megabyte of build output only then to look at its tail was
+	# the most expensive thing a failed command could do.
+	local -a lines keep
+	lines=("${(@f)out}")
+	local l
+	for l in "${lines[@]}"; do
+		[[ -n $l && $l != "$_terat_last" ]] && keep+=("$l")
+	done
+	(( ${#keep} > 40 )) && keep=("${(@)keep[-40,-1]}")
+	out="${(F)keep}"
 	_terat_strip "$out"
-	print -r -- "$REPLY"
+	return 0
 }
 
 # --- matching a mistyped command -----------------------------------------
@@ -125,41 +162,68 @@ _terat_is_anagram() {
 # Prints the cheapest candidate within _TERAT_TYPO_MAX edits, or nothing.
 _terat_hint_closest() {
 	setopt localoptions extendedglob
-	local want=$1 w dist best='' bestd=99
+	local want=$1
 	local -a words
 	words=(${(f)2})
-	local minlen=$(( ${#want} - _TERAT_TYPO_MAX ))
-	local maxlen=$(( ${#want} + _TERAT_TYPO_MAX ))
-	for w in "${words[@]}"; do
-		[[ -n $w && $w != "$want" ]] || continue
-		# A one letter candidate is never a useful repair of a typed command:
-		# `sl` was being "corrected" to `l`, which merely satisfied the edit
-		# budget. Measured, and it is the kind of suggestion that teaches the
-		# user to stop trusting the feature.
-		(( ${#w} >= 2 )) || continue
-		(( ${#w} >= minlen && ${#w} <= maxlen )) || continue
-		dist=$(_terat_editdist "$want" "$w")
-		if (( dist < bestd )); then
-			bestd=$dist
-			best=$w
-		elif (( dist == bestd )) && [[ -n $best ]]; then
-			# Tie break, in order, so the answer never depends on hash order.
-			# An anagram wins first: `sl` is one transposition from `ls` and
-			# also one substitution from `gl`, and alphabetical order picked
-			# `gl`, which is useless. Measured.
-			local w_an=0 b_an=0
-			_terat_is_anagram "$want" "$w" && w_an=1
-			_terat_is_anagram "$want" "$best" && b_an=1
-			if (( w_an > b_an )); then
-				best=$w
-			elif (( w_an == b_an )); then
-				if (( ${#w} < ${#best} )) || { (( ${#w} == ${#best} )) && [[ $w < $best ]]; }; then
-					best=$w
-				fi
-			fi
-		fi
-	done
-	(( bestd <= _TERAT_TYPO_MAX )) && print -r -- "$best"
+	# One child for all candidates. `dist=$(_terat_editdist ...)` inside the
+	# loop forked a subshell per candidate: 1429 candidates was ~530 ms on
+	# command-not-found, the slowest thing in the whole shell layer. The same
+	# Damerau-Levenshtein DP and tie-break run in awk in a few ms.
+	print -l -- "${words[@]}" 2>/dev/null | awk -v want="$want" -v max="$_TERAT_TYPO_MAX" '
+		function anagram(a, b,    i, n, c, p, y) {
+			if (length(a) != length(b)) return 0
+			y = b
+			for (i = 1; i <= length(a); i++) {
+				c = substr(a, i, 1)
+				p = index(y, c)
+				if (p == 0) return 0
+				y = substr(y, 1, p - 1) substr(y, p + 1)
+			}
+			return 1
+		}
+		function ed(a, b,    la, lb, i, j, t, best, c) {
+			split("", d)
+			la = length(a); lb = length(b)
+			for (i = 0; i <= la; i++) d[i SUBSEP 0] = i
+			for (j = 0; j <= lb; j++) d[0 SUBSEP j] = j
+			for (i = 1; i <= la; i++) for (j = 1; j <= lb; j++) {
+				t = (substr(a, i, 1) == substr(b, j, 1)) ? 0 : 1
+				best = d[(i - 1) SUBSEP j] + 1
+				c = d[i SUBSEP (j - 1)] + 1; if (c < best) best = c
+				c = d[(i - 1) SUBSEP (j - 1)] + t; if (c < best) best = c
+				if (i > 1 && j > 1 && substr(a, i, 1) == substr(b, j - 1, 1) && substr(a, i - 1, 1) == substr(b, j, 1)) {
+					c = d[(i - 2) SUBSEP (j - 2)] + 1
+					if (c < best) best = c
+				}
+				d[i SUBSEP j] = best
+			}
+			return d[la SUBSEP lb]
+		}
+		BEGIN {
+			minlen = length(want) - max
+			maxlen = length(want) + max
+			bestd = 99
+		}
+		{
+			w = $0
+			if (w == "" || w == want) next
+			n = length(w)
+			# A one letter candidate is never a useful repair: `sl` was being
+			# "corrected" to `l`. The old guard, kept.
+			if (n < 2 || n < minlen || n > maxlen) next
+			dist = ed(want, w)
+			if (dist < bestd) { bestd = dist; best = w; next }
+			if (dist == bestd && best != "") {
+				# Tie break, in order: anagram first (sl to ls), then shorter,
+				# then lexicographic, so the answer never depends on hash order.
+				wan = anagram(want, w)
+				ban = anagram(want, best)
+				if (wan > ban) best = w
+				else if (wan == ban && (n < length(best) || (n == length(best) && w < best))) best = w
+			}
+		}
+		END { if (bestd <= max) print best }
+	'
 	return 0
 }
 
@@ -176,31 +240,31 @@ _terat_hint_closest() {
 _terat_rule_no_such_dir_mkdir() {
 	[[ $_tc_head == mkdir ]] || return 1
 	[[ $_tc_cmd == *' -p'* || $_tc_cmd == -p* ]] && return 1
-	print -r -- "${_tc_cmd/mkdir/mkdir -p}"
+	_terat_reply=${_tc_cmd/mkdir/mkdir -p}; return 0
 }
 
 _terat_rule_no_such_dir_cd() {
 	[[ $_tc_head == cd ]] || return 1
-	print -r -- "mkdir -p ${_tc_cmd#cd } && $_tc_cmd"
+	_terat_reply="mkdir -p ${_tc_cmd#cd } && $_tc_cmd"; return 0
 }
 
 _terat_rule_grep_needs_r() {
 	[[ $_tc_head == grep ]] || return 1
 	[[ $_tc_cmd == *' -r'* || $_tc_cmd == *' -R'* || $_tc_cmd == *--recursive* ]] && return 1
 	[[ $_tc_out == *"is a directory"* ]] || return 1
-	print -r -- "${_tc_cmd/grep/grep -r}"
+	_terat_reply=${_tc_cmd/grep/grep -r}; return 0
 }
 
 _terat_rule_cat_is_dir() {
 	[[ $_tc_head == cat ]] || return 1
 	[[ $_tc_out == *"is a directory"* ]] || return 1
-	print -r -- "ls ${_tc_cmd#cat }"
+	_terat_reply="ls ${_tc_cmd#cat }"; return 0
 }
 
 _terat_rule_chmod_x() {
 	[[ $_tc_cmd == "chmod "* ]] && return 1
 	[[ $_tc_out == *"permission denied"* ]] || return 1
-	print -r -- "chmod +x ${_tc_cmd%% *}"
+	_terat_reply="chmod +x ${_tc_cmd%% *}"; return 0
 }
 
 _terat_rule_git_push_upstream() {
@@ -209,7 +273,7 @@ _terat_rule_git_push_upstream() {
 	local br
 	br=$(command git rev-parse --abbrev-ref HEAD 2>/dev/null) || return 1
 	[[ -n $br && $br != HEAD ]] || return 1
-	print -r -- "git push --set-upstream origin $br"
+	_terat_reply="git push --set-upstream origin $br"; return 0
 }
 
 _terat_rule_git_status_typo() {
@@ -219,7 +283,7 @@ _terat_rule_git_status_typo() {
 		"git stat"|"git stauts"|"git stats"|"git sta") ;;
 		*) return 1 ;;
 	esac
-	print -r -- "git status"
+	_terat_reply="git status"; return 0
 }
 
 _terat_rule_command_not_found() {
@@ -231,7 +295,7 @@ _terat_rule_command_not_found() {
 	known=$(print -l -- ${(k)commands} ${(k)aliases} ${(k)functions} ${(k)builtins} 2>/dev/null | sort -u)
 	want=$(_terat_hint_closest "$_tc_head" "$known")
 	[[ -n $want ]] || return 1
-	print -r -- "${_tc_cmd/#${_tc_head}/$want}"
+	_terat_reply=${_tc_cmd/#${_tc_head}/$want}; return 0
 }
 
 _terat_rules=(
@@ -361,10 +425,10 @@ _terat_hint_precmd() {
 	(( TERAT_MODE )) && { _terat_hint_dbg "skip: ask mode"; return 0; }
 	(( _terat_busy )) && { _terat_hint_dbg "skip: busy"; return 0; }
 
-	local line rc cmd
-	line=$(_terat_hint_failed) || { _terat_hint_dbg "skip: no failure"; return 0; }
-	rc=${line%%$'\t'*}
-	cmd=${line#*$'\t'}
+	local rc cmd
+	_terat_hint_failed || { _terat_hint_dbg "skip: no failure"; return 0; }
+	rc=$_terat_failed_rc
+	cmd=$_terat_failed_cmd
 	[[ -n $cmd ]] || return 0
 
 	# 130 is Ctrl-C and 141 is SIGPIPE, which is what a closed pager gives you.
@@ -377,20 +441,24 @@ _terat_hint_precmd() {
 	_tc_cmd=$cmd
 	_tc_head=${parts[1]:t}
 	_tc_rc=$rc
-	local raw
-	raw=$(_terat_hint_output 2>/dev/null)
-	_tc_out=${(L)raw}
+	# The function leaves its answer in REPLY, so this no longer pays a
+	# subshell per prompt just to capture a string already in memory.
+	_terat_hint_output 2>/dev/null
+	_tc_out=${(L)REPLY}
 
 	_terat_hint_dbg "failed rc=$rc cmd=[$cmd] head=[$_tc_head]"
 
 	local fix rule
 	for rule in "${_terat_rules[@]}"; do
-		fix=$($rule 2>/dev/null)
-		if [[ -n $fix ]]; then
+		# Each rule used to run in `$(...)`: eight subshells on every failed
+		# command even when the first rule was the only one that could match.
+		_terat_reply=''
+		"$rule" 2>/dev/null
+		if [[ -n $_terat_reply ]]; then
+			fix=$_terat_reply
 			_terat_hint_dbg "  $rule -> [$fix]"
 			break
 		fi
-		fix=''
 	done
 
 	if [[ -n $fix && $fix != "$cmd" ]]; then
@@ -423,5 +491,6 @@ typeset -g _TERAT_TYPO_MAX=2
 
 typeset -g _terat_fix=''
 typeset -g _tc_cmd='' _tc_head='' _tc_rc=0 _tc_out=''
+typeset -g _terat_reply='' _terat_failed_rc='' _terat_failed_cmd=''
 precmd_functions+=(_terat_hint_precmd)
 [[ -o interactive ]] && _terat_hint_install

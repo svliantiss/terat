@@ -34,3 +34,6 @@ archive/
 # public test suite runs on stubs alone.
 test/harnesses.sh
 test/real-pi.md
+
+# Audit notes and plans: working material, not content.
+research.local/
