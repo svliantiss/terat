@@ -46,7 +46,7 @@ new root.
 | One single binary, no runtime | `sh` + `awk` only, no build step |
 | Better defaults, not more flags | terat hints on by default |
 | One config file in XDG, env still wins | `~/.config/terat/settings`, `TERAT_*` wins |
-| Documented deviation from `ls` | encoded in `agent_cmd`, not yet documented |
+| Documented deviation from `ls` | encoded in `agent_cmd`; the call table is in [`harnesses.md`](harnesses.md), with stale rows still to fix |
 
 ### 1. Stay inside the host, and hand it back cleanly
 
@@ -54,7 +54,7 @@ This is the eza shape applied to a shell: terat registers zle widgets and gives
 the line back, rather than replacing the prompt.
 
 ```zsh
-# terat.zsh:316
+# terat.zsh:350
 zle -N _terat_tab
 bindkey '^I' _terat_tab
 ```
@@ -64,7 +64,7 @@ Ask mode takes over the prompt region, so it has to suppress the host's plugins
 while it is on, and restore exactly what the user had when it is off:
 
 ```zsh
-# terat.zsh:197
+# terat.zsh:231
 _terat_plugins() {
 	if (( TERAT_MODE )); then
 		_terat_hl=${(j: :)ZSH_HIGHLIGHT_HIGHLIGHTERS-}
@@ -78,6 +78,14 @@ _terat_plugins() {
 		[[ -n $_terat_hl ]] && ZSH_HIGHLIGHT_HIGHLIGHTERS=(${=_terat_hl})
 		[[ -n $_terat_as ]] && ZSH_AUTOSUGGEST_STRATEGY=(${=_terat_as})
 ```
+
+**Measured gap, 2026-12-16:** the shipped hints extension does not yet satisfy
+this section. Sourced by default, it rebinds `^I` without saving the previous
+widget, so completion stops (`echo #hel<Tab>` stays `#hel`), and it replaces
+`zle-line-pre-redraw` instead of chaining, so syntax highlighting is lost. That
+is the "extension that fights the host" failure this essay warns against, and
+it is the first fix before feature work: save and chain the previous Tab widget,
+chain the pre-redraw hook, or do not bind `^I` at all when there is no fix.
 
 An extension that fights the host loses. eza is a separate process and cannot
 fight; terat shares the shell and therefore has to be disciplined about it.
@@ -94,9 +102,13 @@ been installed for it.
 #!/bin/sh
 ```
 
-The cost is real and measured elsewhere: terat's own hot path now spawns one
-process for an answered question, where it used to spawn 29. See
-[`docs/speed.md`](speed.md). eza pays a compiler once; terat pays the kernel
+The cost is real and measured elsewhere: the answer extraction itself is one
+`awk` ([`docs/speed.md`](speed.md)), but a full run still starts the shell and
+the utilities around it. The 2026-12-16 audit measured about eleven external
+processes for a trivial stub question under a full PATH shim, while the zsh
+prompt path was cut to under 0.2 ms when nothing failed. Read "one process" in
+`docs/speed.md` as the extraction step, not the whole run; those numbers need a
+fresh measurement before they are quoted. eza pays a compiler once; terat pays the kernel
 every time. That trade is deliberate, and `docs/fx-performance.md` records what it
 buys and what it costs. It is not something to "fix" by adding a runtime.
 
@@ -107,9 +119,9 @@ capability, it is not making the user ask. terat moved the same way when the
 terat hints stopped being an opt-in extra:
 
 ```sh
-# install.sh:281
-want_correct=1
-[ -n "${TERAT_NO_HINTS:-}" ] && want_correct=''
+# install.sh:319
+want_hints=1
+[ -n "${TERAT_NO_HINTS:-}" ] && want_hints=''
 ```
 
 Default on, one environment variable to leave it out. The default is the product.
@@ -118,32 +130,45 @@ Default on, one environment variable to leave it out. The default is the product
 
 eza reads `theme.yml` from `$XDG_CONFIG_HOME/eza`, and keeps environment variables
 taking precedence for backwards compatibility. terat reached the same design
-independently: one `key=value` file, read by a single awk pass.
+independently: one `key=value` file, now read once by a builtin `read` loop in
+`cfg_load` (line 97), so no awk process is needed for the common path.
 
 ```sh
-# terat:85
-awk -v k="$1" '
-	index($0, k "=") == 1 { v = substr($0, length(k) + 2) }
-	END { if (v != "") print v }
-' "$terat_cfg"
+# terat:97 (cfg_load)
+while IFS= read -r _cfg || [ -n "$_cfg" ]; do
+	case $_cfg in
+	*=*)
+		case ${_cfg%%=*} in
+		url) cfg_url=${_cfg#*=} ;;
+		key) cfg_key=${_cfg#*=} ;;
+		model) cfg_model=${_cfg#*=} ;;
+		esac ;;
+	esac
+done <"$terat_cfg"
 ```
 
-with the environment layered on top so a one-off run needs no file edit:
+with the environment layered on top so a one-off run needs no file edit
+(line 1272):
 
 ```sh
-# terat:1113
 cfg_url=${TERAT_URL:-$cfg_url}
 cfg_key=${TERAT_KEY:-$cfg_key}
 cfg_model=${TERAT_MODEL:-$cfg_model}
 ```
 
+Environment-wins is also a loader rule, not just these three lines: the `.env`
+tracing loader must not override a value the caller already exported; that is
+not guaranteed by the current loader and is an open fix.
+
 ### 5. The gap: document where terat deviates
 
 eza documents its divergences from `ls`. terat's divergences from each agent's
-native CLI are encoded in one function and written down nowhere:
+native CLI are encoded in one function and have a first table in
+[`harnesses.md`](harnesses.md). That table and its agent counts are stale in
+places and still lack the reason behind each flag; this is the current case:
 
 ```sh
-# terat:57
+# terat:63
 agent_cmd() {
 	case $1 in
 	pi) echo 'pi -p --mode json' ;;
@@ -151,7 +176,9 @@ agent_cmd() {
 	codex) echo 'codex exec --skip-git-repo-check' ;;
 	opencode) echo 'opencode run' ;;
 	grok) echo 'grok -p {}' ;;
+	zerostack) echo 'zerostack -p {}' ;;
 	dsh) echo 'dsh --profile headless {}' ;;
+	fast-acp) echo 'fast-acp -p {}' ;;
 	*) return 1 ;;
 	esac
 }
@@ -159,7 +186,7 @@ agent_cmd() {
 
 Every line there is a decision about how to get machine-readable output out of a
 tool that was not designed to be driven. That is the most reusable knowledge in
-the repo and it is currently only readable by reading the case statement.
+the repo; writing the reason for each flag, not only the flag, is the docs pass.
 
 ## Why "replace zsh" is the one lesson eza does not teach
 
@@ -194,6 +221,8 @@ keep every extension loadable from one config with an escape hatch.
 ## Sources
 
 - eza README: https://github.com/eza-community/eza
+- `docs/harnesses.md` for the agent call table (the facts there are being
+  refreshed in the next docs pass)
 - `docs/shells.md` for the measured fish and nushell matrix
 - `docs/shell-ask-mode-research.md` for the porting analysis and `TERAT_SHELL_BIN`
 - `docs/fx-performance.md` for what the no-runtime choice costs per run
