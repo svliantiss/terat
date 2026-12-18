@@ -194,12 +194,58 @@ rule went **18.5 ms → 15.7 ms** with the base PATH (1,416 command names) and
 **24.7 ms → 22.2 ms** with Homebrew on PATH (2,221 names). The correction stays
 `git status`.
 
+## Third pass: the terminal renders the fast-acp stream (2026-12-18)
+
+The answer path used to wait for the harness to exit. fast-acp was already
+streaming chunks to stdout, but terat only printed the parsed answer at the end;
+with `TERAT_LIVE=off` nothing was visible until exit. fast-acp now writes a
+small framed stream (`L` complete line, `P` partial, `T` tool-turn end, `F`
+final end) to `FAST_ACP_FRAMES`, and a tty-only terat loop renders committed
+lines above the spinner as they arrive. A tool-turn preamble is retracted on
+`T`; the final answer is kept on `F`. Raw stdout remains the answer of record,
+and non-tty runs, other agents and `TERAT_CMD` do not set or read frames.
+
+Measured in a 90×24 pty, 6 interleaved runs each, a stub fast-acp that writes
+its first complete line at 0.3 s and its second at 1.9 s (so exit is about
+2.0 s):
+
+| path (pty, `TERAT_LIVE=off`) | first complete answer line | exit | line before exit |
+| --- | ---: | ---: | ---: |
+| old `414a908` | 2.00 s (1.98–2.05) | 2.01 s | 0.01 s |
+| new working tree | **0.46 s** (0.44–0.47) | 2.07 s | **1.61 s** |
+
+The old run printed the answer only at exit. The new run showed it 1.6 s before
+exit at the same total duration, which is the perceived-speed win: the answer
+is readable while the harness is still working.
+
+Fast-acp pays for the framed stream only when a terminal client asks for it.
+With the instant fake endpoint, 25 interleaved samples of `fast-acp -p q`:
+**5.07 ms** median without `FAST_ACP_FRAMES`, **5.27 ms** with it (min 4.61 vs
+4.79), a 0.20 ms cost on a tty streaming run; non-tty uses no frames. The
+`terat` pty test also asserts the final grid has the header once, both lines
+once, and that a tool-turn preamble is not left behind; it fails on the old
+terat.
+
+The fast-acp companion change in the same pass reuses one HTTP client across
+ACP prompts. The fake endpoint counted **2 connections for 2 prompts** before,
+and **1** after; `test/acp.py` asserts one. That removes a client build and a
+TCP/TLS handshake from every prompt after the first in an editor session. The
+one-shot startup profile is unchanged: `/usr/bin/true` 2.79 ms, `sh -c :`
+5.27 ms, fast-acp with the fake endpoint 5.07 ms median. Building at
+`opt-level = 3` measured 4.73 ms against 4.79 ms for `z` (noise) while the
+binary grew from 2.5 MB to 4.0 MB, so the profile stays `z`.
+
+Where `docs/issues.md` issue 0 stood: “the text arrives at 0.6 s but the
+spinner runs to the end.” This pass closes it for the one-shot fast-acp path;
+the pty test and the six-run measurement above are the evidence.
+
 ## What is left
 
 The answer path for a plain fast-acp question no longer forks awk, tail, cat or
-fold. The remaining unavoidable process cost is the shell itself and the agent:
-starting the agent is the largest part, and a real model call is orders of
-magnitude above both.
+fold, and a tty now prints streamed lines while the agent is running. The
+remaining unavoidable process cost is the shell itself and the agent: starting
+the agent is the largest part, and a real model call is orders of magnitude
+above both.
 
 On this machine a process spawn is about 2.7 ms and `/bin/sh -c :` is about
 5.1 ms. A 28.5 ms question cannot become 100x faster: 100x is 0.29 ms, roughly
@@ -224,5 +270,6 @@ stdin, argv spaces, `.env` precedence, no fold for a short tty answer, one awk
 for the thread, host-safe Tab/re-redraw, and the H1 answer), and now also that
 one answer spawns exactly one `rm`, startup spawns no `mkdir`/`find`, the relay
 starts only for a normal command, a bare hints install does not load the hook
-helper, and the prompt wrapper gives starship the caller's stdout. A regression
-fails the gate.
+helper, the prompt wrapper gives starship the caller's stdout, the first
+streamed line appears above the spinner before the harness exits, and a tool
+turn's preamble is retracted. A regression fails the gate.

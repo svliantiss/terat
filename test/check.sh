@@ -3030,6 +3030,174 @@ case $acp_nc in
 esac
 note="$note+acp-cancel-notification"
 
+# Progressive fast-acp display: a complete line must appear above the spinner
+# while the harness is still running, and a tool turn's preamble must be erased
+# before the final answer. TERAT_LIVE=off makes the old live preview irrelevant,
+# so the old path (which printed only at exit) fails the first claim; the grid
+# replay catches text that was written and then not retracted.
+if command -v python3 >/dev/null 2>&1; then
+	cat >"$D/fast-acp" <<'SH'
+#!/bin/sh
+cat >/dev/null
+if [ "${STREAM_TOOL:-}" = 1 ]; then
+	sleep 0.3
+	printf 'TOOL_PREAMBLE\n'
+	[ -n "${FAST_ACP_FRAMES:-}" ] && printf 'L TOOL_PREAMBLE\nP\n' >>"$FAST_ACP_FRAMES"
+	sleep 0.4
+	[ -n "${FAST_ACP_FRAMES:-}" ] && printf 'T\n' >>"$FAST_ACP_FRAMES"
+	sleep 0.5
+	printf 'STREAM_FINAL\n'
+	[ -n "${FAST_ACP_FRAMES:-}" ] && printf 'L STREAM_FINAL\nP\nF\n' >>"$FAST_ACP_FRAMES"
+	exit 0
+fi
+sleep 0.3
+printf 'STREAM_ONE\n'
+[ -n "${FAST_ACP_FRAMES:-}" ] && printf 'L STREAM_ONE\nP\n' >>"$FAST_ACP_FRAMES"
+sleep 1.6
+printf 'STREAM_TWO\n'
+[ -n "${FAST_ACP_FRAMES:-}" ] && printf 'L STREAM_TWO\nP\nF\n' >>"$FAST_ACP_FRAMES"
+SH
+	chmod +x "$D/fast-acp"
+	cat >"$D/streampty.py" <<'PY'
+import os, pty, fcntl, termios, struct, time, select, sys, re
+COLS, ROWS = 90, 24
+binary = sys.argv[1]
+stubdir = os.path.dirname(os.path.abspath(binary))
+
+def run(mode):
+    pid, fd = pty.fork()
+    if pid == 0:
+        env = os.environ.copy()
+        for k in ("TERAT_CMD", "FAST_ACP_FRAMES", "TERAT_TTY", "TERAT_GRACE_MS"):
+            env.pop(k, None)
+        env.update({
+            "TERM": "xterm-256color", "TERAT_LIVE": "off",
+            "TERAT_NAME": "StreamTest",
+            "TERAT_THREAD": "/tmp/terat-stream-%d-%s" % (os.getpid(), mode),
+            "TERAT_TRACE": "off",
+            "PATH": stubdir + ":" + env.get("PATH", "/usr/bin:/bin"),
+            "LC_ALL": "en_US.UTF-8",
+        })
+        if mode == "tool":
+            env["STREAM_TOOL"] = "1"
+        os.environ.clear()
+        os.environ.update(env)
+        os.execv("/bin/sh", ["sh", "-c", "cd /tmp && '" + binary + "' fast-acp q"])
+    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLS, 0, 0))
+    buf = b""
+    t0 = time.monotonic()
+    first = None
+    exit_at = None
+    while True:
+        r, _, _ = select.select([fd], [], [], 0.05)
+        if r:
+            try:
+                x = os.read(fd, 65536)
+            except OSError:
+                break
+            if not x:
+                break
+            buf += x
+            if mode == "stream" and first is None and b"STREAM_ONE" in buf:
+                first = time.monotonic() - t0
+        d, _ = os.waitpid(pid, os.WNOHANG)
+        if d:
+            exit_at = time.monotonic() - t0
+            while True:
+                r, _, _ = select.select([fd], [], [], 0.03)
+                if not r:
+                    break
+                try:
+                    x = os.read(fd, 65536)
+                except OSError:
+                    break
+                if not x:
+                    break
+                buf += x
+            break
+        if time.monotonic() - t0 > 8:
+            os.kill(pid, 9)
+            return "TIMEOUT"
+    if exit_at is None:
+        exit_at = time.monotonic() - t0
+    grid = [[" "] * COLS for _ in range(ROWS)]
+    r = c = 0
+    text = buf.decode("utf-8", "replace")
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if ch == "\x1b":
+            m = re.match(r"\x1b\[([0-9;?]*)([a-zA-Z])", text[i:])
+            if m:
+                args, cmd = m.group(1), m.group(2)
+                n = int(args) if args.isdigit() else 1
+                if cmd == "A":
+                    r = max(0, r - n)
+                elif cmd == "B":
+                    r = min(ROWS - 1, r + n)
+                elif cmd == "C":
+                    c = min(COLS - 1, c + n)
+                elif cmd == "D":
+                    c = max(0, c - n)
+                elif cmd == "K" and args in ("", "0"):
+                    for x in range(c, COLS):
+                        grid[r][x] = " "
+                elif cmd == "J" and args in ("", "0"):
+                    for x in range(c, COLS):
+                        grid[r][x] = " "
+                    for y in range(r + 1, ROWS):
+                        grid[y] = [" "] * COLS
+                i += m.end()
+                continue
+            m = re.match(r"\x1b\][^\x07\x1b]*(\x07|\x1b\\)", text[i:])
+            if m:
+                i += m.end()
+                continue
+            i += 1
+            continue
+        if ch == "\r":
+            c = 0
+        elif ch == "\n":
+            r = min(ROWS - 1, r + 1)
+        else:
+            if 0 <= r < ROWS and 0 <= c < COLS:
+                grid[r][c] = ch
+            c += 1
+        i += 1
+    rows = ["".join(row).rstrip() for row in grid]
+    if mode == "stream":
+        one = sum(row.count("STREAM_ONE") for row in rows)
+        two = sum(row.count("STREAM_TWO") for row in rows)
+        head = sum(row.count("StreamTest: STREAM_ONE") for row in rows)
+        if first is None:
+            return "LATE first=none exit=%.2f" % exit_at
+        if exit_at - first < 0.8:
+            return "LATE first=%.2f exit=%.2f gap=%.2f" % (first, exit_at, exit_at - first)
+        if one != 1 or two != 1 or head != 1:
+            return "DUP once=%d two=%d head=%d" % (one, two, head)
+        return "OK"
+    pre = sum(row.count("TOOL_PREAMBLE") for row in rows)
+    fin = sum(row.count("STREAM_FINAL") for row in rows)
+    head = sum(row.count("StreamTest: STREAM_FINAL") for row in rows)
+    if pre != 0 or fin != 1 or head != 1:
+        return "BAD pre=%d fin=%d head=%d" % (pre, fin, head)
+    return "OK"
+
+a = run("stream")
+b = run("tool")
+if a == "OK" and b == "OK":
+    print("OK")
+else:
+    print("stream=%s tool=%s" % (a, b))
+PY
+	sres=$(cd /tmp && python3 "$D/streampty.py" "$D/terat" 2>&1 | tail -1)
+	[ "$sres" = OK ] ||
+		fail "terat did not render/retract the fast-acp stream progressively: [$sres]"
+	note="$note+fast-stream-progressive"
+else
+	skip "fast-acp progressive stream claim (python3 missing)"
+fi
+
 echo "  note=$note"
 if [ "$skipped" -gt 0 ] && [ "${TERAT_TEST_ALLOW_SKIP:-0}" != 1 ]; then
 	printf '  FAIL %s claim group(s) skipped; set TERAT_TEST_ALLOW_SKIP=1 to accept\n' "$skipped"

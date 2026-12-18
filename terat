@@ -1767,11 +1767,143 @@ elif [ -n "${TERAT_TTY:-}" ] && ( : >/dev/tty ) 2>/dev/null; then
 	exec 9>/dev/tty && spin_fd=9
 fi
 
+# Progressive display for the one-shot fast-acp path. The child gets a path in
+# FAST_ACP_FRAMES and writes small line records while the answer streams:
+#   L <line>   a complete line of model text
+#   P <text>   the current incomplete line (replaces the previous P)
+#   P          no incomplete line
+#   T          the turn ended in tool calls; its text was only progress
+#   F          the final answer ended
+# Only a tty uses this. Non-tty output and every other harness keep the old
+# path byte for byte, and the raw stdout file is still the answer of record.
+stream_frames=''
+stream_off=0
+stream_partial=''
+stream_started=0
+stream_rows=0
+stream_final=''
+stream_cols=''
+stream_used=''
+if [ "$agent" = fast-acp ] && [ -z "${TERAT_CMD:-}" ] && [ -z "$json_stream" ] && [ -n "$spin_fd" ]; then
+	: >"$tmp.frames"
+	FAST_ACP_FRAMES=$tmp.frames
+	export FAST_ACP_FRAMES
+	stream_frames=1
+else
+	unset FAST_ACP_FRAMES
+fi
+
 spin_draw() {
 	[ -n "$spin_fd" ] || return 0
 	# The second argument is text, not a format: thinking can contain a
 	# backslash, and %b would eat it.
 	printf '%b%s' "$1" "${2-}" >&"$spin_fd" 2>/dev/null || :
+}
+
+# Text, not a format: answer lines must not have backslashes interpreted.
+stream_text() {
+	[ -n "$spin_fd" ] && printf '%s' "$1" >&"$spin_fd" 2>/dev/null || :
+}
+
+stream_cols_get() {
+	[ -n "$stream_cols" ] && return 0
+	stream_cols=${COLUMNS:-}
+	if [ -z "$stream_cols" ]; then
+		_st_sz=$(stty size </dev/tty 2>/dev/null)
+		case $_st_sz in *' '*) stream_cols=${_st_sz#* } ;; esac
+	fi
+	case $stream_cols in ''|*[!0-9]*) stream_cols=80 ;; esac
+	[ "$stream_cols" -ge 20 ] || stream_cols=80
+}
+
+# Print one committed answer line above the spinner. Leading blank lines are
+# ignored; later blank lines are kept. The header matches label()'s rule: a
+# space after the colon when the answer does not start with whitespace.
+stream_line() {
+	_st_line=$1
+	case $_st_line in
+	*[![:space:]]*) ;;
+	*) [ "$stream_started" = 1 ] || return 0 ;;
+	esac
+	spin_draw '\r\033[K'
+	if [ "$stream_started" = 0 ]; then
+		case ${_st_line%%[![:space:]]*} in
+		'') _st_head="${TERAT_NAME:-Pi}: " ;;
+		*) _st_head="${TERAT_NAME:-Pi}:" ;;
+		esac
+		stream_text "$_st_head"
+		stream_text "$_st_line"
+		_st_len=$(( ${#_st_head} + ${#_st_line} ))
+		stream_started=1
+	else
+		stream_text "$_st_line"
+		_st_len=${#_st_line}
+	fi
+	stream_text "$nl"
+	stream_cols_get
+	_st_rows=$(( (_st_len + stream_cols - 1) / stream_cols ))
+	[ "$_st_rows" -ge 1 ] || _st_rows=1
+	stream_rows=$(( stream_rows + _st_rows ))
+}
+
+# A tool turn's text is only a preamble. Put the cursor back where the spinner
+# was and clear every row this turn printed.
+stream_clear_turn() {
+	if [ "$stream_rows" -gt 0 ]; then
+		spin_draw '\r\033[K'
+		_st_i=0
+		while [ "$_st_i" -lt "$stream_rows" ]; do
+			spin_draw '\033[1A\r\033[K'
+			_st_i=$((_st_i + 1))
+		done
+	fi
+	stream_rows=0
+	stream_started=0
+	stream_partial=''
+	live=''
+	live_kind=''
+}
+
+stream_poll() {
+	[ "$stream_frames" = 1 ] || return 0
+	_st_sz=$(wc -c <"$tmp.frames" 2>/dev/null)
+	_st_sz=${_st_sz:-0}
+	[ "$_st_sz" -gt "$stream_off" ] || return 0
+	tail -c +$((stream_off + 1)) "$tmp.frames" >"$tmp.fchunk" 2>/dev/null || return 0
+	_st_n=$(wc -c <"$tmp.fchunk" 2>/dev/null)
+	_st_n=${_st_n:-0}
+	[ "$_st_n" -gt 0 ] || return 0
+	# A record is written as one line, but the reader can still see half of
+	# one between two polls. Wait for the newline instead of parsing a prefix.
+	_st_last=$(tail -c 1 "$tmp.fchunk" 2>/dev/null)
+	[ -n "$_st_last" ] && return 0
+	stream_off=$((stream_off + _st_n))
+	while IFS= read -r _st_rec; do
+		case $_st_rec in
+		'L '*)
+			stream_line "${_st_rec#L }"
+			;;
+		'L')
+			stream_line ''
+			;;
+		'P '*)
+			stream_partial=${_st_rec#P }
+			;;
+		'P')
+			stream_partial=''
+			;;
+		'T')
+			stream_clear_turn
+			;;
+		'F')
+			if [ -n "$stream_partial" ]; then
+				stream_line "$stream_partial"
+				stream_partial=''
+			fi
+			stream_final=1
+			;;
+		esac
+	done <"$tmp.fchunk"
 }
 
 wipe() {
@@ -1823,6 +1955,9 @@ spin() {
 	while kill -0 "$pid" 2>/dev/null; do
 		kill -0 "$pid" 2>/dev/null || break
 		if [ "$draw_at" -le 0 ]; then
+			if [ "$stream_frames" = 1 ]; then
+				stream_poll
+			fi
 			frame=$1
 			shift
 			set -- "$@" "$frame"
@@ -1830,7 +1965,10 @@ spin() {
 			if [ "$show_live" = 1 ]; then
 				new=''
 				new_kind=''
-				if [ "$tmp" -nt "$tmp.live" ]; then
+				if [ "$stream_frames" = 1 ]; then
+					new=${stream_partial:-}
+					[ -n "${new:-}" ] && new_kind=text
+				elif [ "$tmp" -nt "$tmp.live" ]; then
 					: >"$tmp.live"
 					new=$(tail -c 600 "$tmp" 2>/dev/null | sed -n 's/.*"text":"\([^"\\]*\).*/\1/p' | tail -n 1)
 					[ -z "${new:-}" ] && new=$(tail -c 240 "$tmp" 2>/dev/null | tail -n 1 | tr -d '\r' 2>/dev/null)
@@ -1853,6 +1991,12 @@ spin() {
 					fi
 					live=$new
 					live_kind=$new_kind
+				fi
+				# A complete line was just committed above the spinner, so the
+				# partial preview must not linger on the spinner row.
+				if [ "$stream_frames" = 1 ] && [ -z "${stream_partial:-}" ] && [ "$live_kind" = text ]; then
+					live=''
+					live_kind=''
 				fi
 			fi
 			if [ "$pulse_at" -le 0 ]; then
@@ -2178,6 +2322,16 @@ fi
 : >"$tmp.stop"
 kill "$watchdog" 2>/dev/null
 wait "$watchdog" 2>/dev/null
+if [ "$stream_frames" = 1 ]; then
+	stream_poll
+	if [ "$stream_final" = 1 ] && [ "$stream_started" = 1 ]; then
+		stream_used=1
+	else
+		# No final marker (an error or a killed run): retract any transient
+		# text and let the ordinary answer path report what happened.
+		stream_clear_turn
+	fi
+fi
 wipe
 
 answer() {
@@ -2375,40 +2529,42 @@ if [ -z "$ans" ]; then
 fi
 
 if tty_out; then
-	cols=${COLUMNS:-}
-	if [ -z "$cols" ]; then
-		# stty prints one line, "rows cols". Taking the second field with shell
-		# expansion avoids the awk this used to pipe to on every tty answer.
-		_size=$(stty size </dev/tty 2>/dev/null)
-		case $_size in
-		*' '*) cols=${_size#* } ;;
+	if [ "$stream_used" != 1 ]; then
+		cols=${COLUMNS:-}
+		if [ -z "$cols" ]; then
+			# stty prints one line, "rows cols". Taking the second field with shell
+			# expansion avoids the awk this used to pipe to on every tty answer.
+			_size=$(stty size </dev/tty 2>/dev/null)
+			case $_size in
+			*' '*) cols=${_size#* } ;;
+			esac
+		fi
+		[ -n "$cols" ] || cols=$(tput cols 2>/dev/null)
+		case $cols in ''|*[!0-9]*) cols=80 ;; esac
+		[ "$cols" -ge 20 ] || cols=80
+		[ -n "${TERAT_TTY:-}" ] || [ -n "${spin_kept:-}" ] || printf '\n'
+		case ${ans%%[![:space:]]*} in
+		'') line="${TERAT_NAME:-Pi}: $ans" ;;
+		*) line="${TERAT_NAME:-Pi}:$ans" ;;
 		esac
-	fi
-	[ -n "$cols" ] || cols=$(tput cols 2>/dev/null)
-	case $cols in ''|*[!0-9]*) cols=80 ;; esac
-	[ "$cols" -ge 20 ] || cols=80
-	[ -n "${TERAT_TTY:-}" ] || [ -n "${spin_kept:-}" ] || printf '\n'
-	case ${ans%%[![:space:]]*} in
-	'') line="${TERAT_NAME:-Pi}: $ans" ;;
-	*) line="${TERAT_NAME:-Pi}:$ans" ;;
-	esac
-	# Fold only when a line is actually wider than the terminal. A short
-	# answer used to pay for fold (and for stty|awk finding the width) even
-	# when there was nothing to wrap.
-	wide=0
-	_rest=$line
-	while :; do
-		_seg=${_rest%%"$nl"*}
-		[ "${#_seg}" -ge "$cols" ] && { wide=1; break; }
-		case $_rest in
-		*"$nl"*) _rest=${_rest#*"$nl"} ;;
-		*) break ;;
-		esac
-	done
-	if [ "$wide" = 1 ] && command -v fold >/dev/null 2>&1; then
-		printf '%s\n' "$line" | fold -s -w $((cols - 1))
-	else
-		printf '%s\n' "$line"
+		# Fold only when a line is actually wider than the terminal. A short
+		# answer used to pay for fold (and for stty|awk finding the width) even
+		# when there was nothing to wrap.
+		wide=0
+		_rest=$line
+		while :; do
+			_seg=${_rest%%"$nl"*}
+			[ "${#_seg}" -ge "$cols" ] && { wide=1; break; }
+			case $_rest in
+			*"$nl"*) _rest=${_rest#*"$nl"} ;;
+			*) break ;;
+			esac
+		done
+		if [ "$wide" = 1 ] && command -v fold >/dev/null 2>&1; then
+			printf '%s\n' "$line" | fold -s -w $((cols - 1))
+		else
+			printf '%s\n' "$line"
+		fi
 	fi
 else
 	printf '%s\n' "$ans"
