@@ -7,6 +7,9 @@ staying a plain extension that installs with `curl` and needs nothing new?
 The short answer is **yes for the protocol, no for the socket**, and the reason
 is worth reading before the design, because it decides the design.
 
+For the concrete `svlbox` box, including which parts below are shipped and
+which are still design, see [`svlbox.md`](svlbox.md).
+
 ## What Rex actually is, read from the installed app
 
 Not guessed. `rex --help` and `rex whoami --json` on this machine (`rex 1.0.1`,

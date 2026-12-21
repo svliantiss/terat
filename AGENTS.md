@@ -57,6 +57,7 @@ keeps their own shell under bare `terat`. It is documented in
 | ACP conformance and protocol behaviour | `docs/acp-compatibility.md` |
 | Automation, exit codes, headless use | `docs/automation.md` |
 | Remote prompting, and why there is no daemon | `docs/remote.md` |
+| Using the `svlbox` SSH box as a remote workspace or ACP endpoint | `docs/svlbox.md` |
 | The tunnel wrapper, and the kill-it-by-name trap | `docs/tunnel.md` |
 | Extensions, and what to borrow from Pi | `docs/extensions.md` |
 | Trying the hints extension, step by step | `docs/trying-hints.md`, `extras/README.md` |

@@ -441,6 +441,10 @@ There is no `terat serve` and no daemon; remote use is ssh plus `terat` or
 process lifetime rules that this tool does not implement; `docs/remote.md`
 records the reasoning.
 
+[docs/svlbox.md](docs/svlbox.md) is the concrete setup for the `svlbox` box:
+remote workspace over ssh, ACP over ssh, a local `TERAT_CMD` wrapper, and the
+ssh tunnel to use if an OpenAI-compatible model server is added there.
+
 ## Uninstall
 
 ```sh
@@ -532,6 +536,8 @@ are listed above.
   conformance, scripts, CLI registration, and editors.
 - [docs/tracing.md](docs/tracing.md), [docs/speed.md](docs/speed.md), and
   [docs/remote.md](docs/remote.md): OTLP, measurement method, and remote use.
+- [docs/svlbox.md](docs/svlbox.md): using the `svlbox` SSH box as a remote
+  workspace, ACP endpoint, or model endpoint.
 - [docs/shells.md](docs/shells.md) and [docs/trying-hints.md](docs/trying-hints.md):
   shell compatibility and the hints walkthrough.
 
