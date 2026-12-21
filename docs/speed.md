@@ -1,7 +1,7 @@
 # Speed
 
-What one question costs, what changed on 2026-12-16, and what the remaining
-floor is.
+What one question costs, what changed on 2026-12-16 through 2026-12-21, and
+what the remaining floor is.
 
 The numbers below are measured against the real `fast-acp` binary and its
 `examples/fake_model` endpoint, with tracing off, no `.env`, a 485-line thread
@@ -290,6 +290,111 @@ correct tail under 50 ms, plus a fixture whose bounded window starts
 mid-line. Removing either mid-line drop makes the test fail. The old
 `_terat_grab` keeps `(last 40 of 80000 lines)` and misses the 50 ms cap.
 
+## Fifth pass: real-model tasks, turn cost and two false prompt facts (2026-12-21)
+
+The owner asked for speed at every level for `zevo2/deepseek-v4.1-flash` on the
+local router, including the model and prompt side; that is a deliberate
+exception to the leaf-only scope in Plan 12 for this pass. These are real-model
+measurements, not the fake endpoint: `TERAT_URL=http://localhost:3201/v1`,
+`TERAT_MODEL=zevo2/deepseek-v4.1-flash`, the key in the environment, a fresh
+HOME, thread and working directory per trial, `TERAT_TRACE=0`,
+`TERAT_ENV_FILE=0`, the checkout `terat`, and `fast-acp` built from the working
+tree. The six tasks were the ones asked for: reply OK; weather in Brackenfell
+tomorrow; internet speed in Mb/s; create `w.txt` with 20 random words, one per
+line; capitalise the first letter of each word in it; remove it. Wall time is
+from launch to exit.
+
+The local router sometimes returned HTTP 500. The task harness retried an
+infrastructure failure from a clean directory; it did not retry a wrong or
+missing task answer. One such retry occurred (the third `terat-low` weather
+run); all other runs succeeded on the first attempt. The endpoint's latency
+moved by many seconds between identical runs, so only medians over 3 or 10 runs
+are quoted here, never one sample. Raw rows and the harness are in the
+gitignored `research.local/bench/results-2026-12-21/` and
+`research.local/bench/model-tasks.sh`.
+
+### 15. The policy refused ordinary redirections; now it checks them
+
+The create task exposed the cost. The model generated
+`awk '...' > w.txt && wc -l < w.txt && cat w.txt` (or the first two commands).
+`>` was allowed inside the working directory; `<` and `>>` were refused
+outright, and the old check looked only at the first `>`. The model then retried
+with `tee`, costing a whole model round trip: a verbose single probe took 3
+turns and 67.5 s before the policy change, and 2 turns and 8.5 s after it. The
+wall times are illustrative on a noisy router; the turn count is the
+deterministic part. In the 3-run task matrix every create run took exactly 2
+turns and succeeded, both through `terat` and directly, and no run needed
+another command to work around a refusal.
+
+`classify` now splits on unquoted `;`, newline, `&&`, `||` and `|`, refuses a
+single `&` as backgrounding, checks every redirection target, and permits
+`>`/`>>`/`<` only when the target is inside the working directory or
+`/dev/null`. It still refuses here-documents and process substitution. The
+command word is unquoted before it is checked; leading environment assignments
+are treated as data and the real command after them is checked; wrappers,
+reserved words, leading redirections and writes outside the working directory
+are refused. This also closes the shell-level escapes listed in Plan 07:
+`"touch" /tmp/x`, `command touch /tmp/x`, `. ./script.sh`,
+`echo x >> /tmp/outside`, `echo x > a > /tmp/outside`, `cat < /etc/passwd`,
+`PATH=. touch /tmp/x`, newline-separated commands, `if ...; then ...`,
+`> out touch /tmp/x`, and backgrounding. The 27 fast-acp unit tests also keep
+the false refusals fixed: `curl "...?a=1&b=2"`, `ls 2>&1`, `echo hi &>/dev/null`,
+`wc -l < w.txt`, `LC_ALL=C sort notes.txt` and `touch a > /dev/null` are
+allowed. This is still text inspection, not a sandbox; interpreters such as
+awk, perl and make can execute code, as fast-acp's README says.
+
+### 16. The speed hint was off by ten and asked for too much data
+
+The prompt fact used `bytes=10000000` and divided the reported bytes per second
+by `1250000`. One megabit is 125,000 bytes, not 1,250,000, so a 5 Mb/s line was
+reported as 0.5 Mb/s. The fact now uses `bytes=5000000` and `125000`; the
+smaller transfer also leaves headroom under the 15 s cap on this link. A
+verbose direct probe after the change finished in 14.1 s, 2 turns, with
+6.6 s in the tool, and answered `About 6.1 Mb/s down`
+(`761690 bytes/s / 125000 = 6.09`). The old
+divisor would have printed 0.61 for the same measurement. In the 2-run final
+internet matrix, `terat-new` took 19.7 s median and `direct-new` 15.5 s, both
+at 2 turns and with no failures. A fast-acp test now fails on the old divisor.
+
+### 17. Where the seconds actually go: model calls and turns
+
+Three interleaved runs per cell on the policy-fix build (a later prompt and
+assignment-prefix tweak changed two prompt bytes and added the assignment
+handling; the internet row and text A/B below are from the final build). Every
+answer was correct; one HTTP 500 retry is noted above. Median wall time and
+median turns:
+
+| task | `terat` + new fast-acp | turns | direct new fast-acp | turns | `terat-low` | turns |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| create | 15.3 s | 2 | 16.9 s | 2 | 16.2 s | 2 |
+| edit | 14.7 s | 3 | 10.7 s | 2 | 26.4 s | 3 |
+| remove | 7.1 s | 2 | 9.2 s | 2 | 7.7 s | 2 |
+| weather | 16.1 s | 2 | 11.5 s | 2 | 30.6 s | 3 |
+| internet (2 runs) | 19.7 s | 2 | 15.5 s | 2 | not run | - |
+
+The spread between identical runs is larger than the differences between
+`terat` and direct `fast-acp`; in the 5-run text sample the medians were 4.94 s
+through `terat` and 4.59 s direct, while individual runs ranged from 2.4 s to
+15.3 s. The context `terat` adds costs about 15 to 25 prompt tokens per call and
+did not add a turn by itself. Setting `FAST_ACP_REASONING_EFFORT=low` did not
+win reliably: it was slightly faster on the 5-run text sample, slower on edit
+and weather, and sometimes added a turn, so the default is unchanged. Removing
+the system prompt (`FAST_ACP_SYSTEM=`) also did not help: one text run then used
+the shell unnecessarily and took 29.4 s.
+
+The agent loop, not the shell wrapper, is the wall time. A useful turn is one
+full model call, so saving one refused or confirmatory command matters more
+than every millisecond of `terat`. Two costs remain visible. First, the model
+still sometimes verifies a successful edit: a verbose direct edit probe ran a
+second `awk` count and `head` after the file was already correct, taking 3
+turns and 43.2 s. The system prompt already says not to confirm; changing that
+behaviour safely needs another measured prompt or tool-loop change, not a
+guess. Second, for a pure text question the tool schema and fact lines cost 393
+prompt tokens (670 vs 277), but a 5-run sample that suggested offering no tools
+was faster did not replicate: in 10 interleaved runs direct with tools had a
+3.35 s median against 4.41 s without tools, both 1 turn. No keyword classifier
+or tools-off default was added on that evidence.
+
 ## What is left
 
 The answer path for a plain fast-acp question no longer forks awk, tail, cat or
@@ -312,6 +417,16 @@ model answer in the same setup was in the seconds. The harness, not terat's
 parsing, is the wall-clock that matters. See `docs/eza-lessons.md` for the leaf
 principle behind that conclusion.
 
+The fifth pass confirms that on the named real model the wall time is seconds
+per task and is dominated by model calls and tool turns. There, a saved turn is
+worth several seconds, while a saved fork or prompt token is worth milliseconds
+or nothing measurable. The next speed work is therefore turn-level: stop
+confirmatory tool calls after a successful write, and test any prompt or tool
+schema change with interleaved runs large enough to beat the multi-second
+variance. The policy fix already removed the create task's refusal turn and
+closed the old shell-level escapes; the interpreter escapes remain out of scope
+and are declared as such.
+
 ## The gate
 
 `test/check.sh` keeps an instant-answer gate of under **80 ms**, measured by the
@@ -326,3 +441,7 @@ caller's stdout, the first streamed line appears above the spinner before the
 harness exits, a tool turn's preamble is retracted, and 5 MB command output is
 kept by a bounded capture in under 50 ms (including a mid-line window start).
 A regression fails the gate.
+
+fast-acp's own 27 unit tests cover the policy changes (in-cwd `>`/`>>`/`<`,
+the refusal and escape cases above) and the speed-hint divisor; they live in
+the sibling fast-acp repo and are not part of `test/check.sh`.
