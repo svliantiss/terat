@@ -29,13 +29,15 @@ export TERAT_OTLP_KEY=pk_...                            # project API key
 ```
 
 Both can live in a `.env` next to the script instead of in `~/.zshrc`, and
-`terat` reads it itself — not only `terat.zsh`. A container or a bare VPS has no
-shell hook at all, and tracing that silently does not happen there is worse than
-none. The file is parsed rather than sourced: a file kept for one secret should
-not be able to run commands. Only `TERAT_OTLP` and `TERAT_OTLP_KEY` are taken. A
-value already set in the environment wins, so a one-off `TERAT_OTLP=... terat`
-still overrides the file. Keep `.env` out of git — the repo
-gitignores it.
+`terat` reads it itself — not only `terat.zsh`. That is now **opt-in**:
+`TERAT_ENV_FILE=1 terat ...` reads the file, while the default ignores it. The
+old default loaded `TERAT_OTLP` from the checkout and enabled tracing for every
+question, which measured **30 ms** per question (60.1 ms versus 30.0 ms median,
+20 interleaved runs with fast-acp and the fake endpoint). The file is parsed
+rather than sourced: a file kept for one secret should not be able to run
+commands. Only `TERAT_OTLP` and `TERAT_OTLP_KEY` are taken. A value already set
+in the environment wins, so `TERAT_ENV_FILE=1 TERAT_OTLP=... terat` still
+overrides the file. Keep `.env` out of git — the repo gitignores it.
 
 A self-hosted Laminar takes OTLP at `https://otlp.example.com/v1/traces`, and its
 UI is a separate host behind the same auth.

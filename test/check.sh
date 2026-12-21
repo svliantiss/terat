@@ -140,7 +140,9 @@ cat > $D/starship <<'SH'
 exit 0
 SH
 chmod +x $D/starship
-tmux new-session -d -s S -x 100 -y 30 "env TERM=xterm-256color PATH=$D:$PATH TERAT_CMD=slowpi zsh -f -i"
+# Quote the PATH value passed to env: a developer PATH can contain directories
+# with spaces (e.g. an app bundle), and env would split the unquoted path.
+tmux new-session -d -s S -x 100 -y 30 "env TERM=xterm-256color TERAT_CMD=slowpi \"PATH=$D:\$PATH\" zsh -f -i"
 sleep 2
 tmux send-keys -t S 'setopt prompt_subst' Enter
 sleep 1
@@ -149,8 +151,13 @@ sleep 1
 tmux send-keys -t S 'source '"$D"'/terat.zsh' Enter
 sleep 1
 tmux send-keys -t S 'print -r -- "_R=$PROMPT"' Enter
-sleep 1
-tmux capture-pane -pt S >/tmp/scrbr.txt 2>/dev/null
+i=0
+while [ $i -lt 20 ]; do
+	sleep 1
+	tmux capture-pane -pt S >/tmp/scrbr.txt 2>/dev/null
+	grep -q '_R=.*_terat_render' /tmp/scrbr.txt && break
+	i=$((i + 1))
+done
 grep -q '_R=.*_terat_render' /tmp/scrbr.txt ||
 	fail "pty: the starship branch was not taken, so the tall-prompt claims would be vacuous"
 script -q /dev/null sh -c "PATH=$D:\$PATH LC_ALL=en_US.UTF-8 TERAT_CMD=slowpi $D/terat q" >/tmp/scrspin.txt 2>&1
@@ -199,6 +206,10 @@ note=pty+glyph+label+layout+spinner
 	grep -q '🟅' /tmp/word.txt || fail "a bare terat did not flip the prompt to the glyph"
 	grep -q 'Pi:' /tmp/word.txt && fail "a bare terat was asked of the model instead of flipping"
 	note=$note+word
+	# This stub exists to prove the wrapper takes the starship branch. Left
+	# behind in $D (first on PATH) it shadows the real starship for the
+	# ask-mode colour claim later in this suite.
+	rm -f "$D/starship"
 else
 	skip "pty claims (tmux missing)"
 fi
@@ -2946,8 +2957,10 @@ case $out in
 esac
 note="$note+argv-space"
 
-# The checkout .env is read per key: a real environment value wins, the other
-# key still comes from the file, CRLF and a last line with no newline work.
+# The checkout .env is opt-in (TERAT_ENV_FILE=1) because loading TERAT_OTLP
+# from it enabled tracing on every checkout question (~30 ms). When opted in,
+# a real environment value wins per key, the key still comes from the file, and
+# CRLF plus a last line without a newline work.
 rm -rf /tmp/tenv && mkdir -p /tmp/tenv/home
 cp "$D/terat" /tmp/tenv/terat
 printf 'TERAT_OTLP=http://from-file\r\nTERAT_OTLP_KEY=filekey' >/tmp/tenv/.env
@@ -2957,13 +2970,40 @@ cat >/dev/null
 printf 'OTLP=[%s] KEY=[%s]\n' "${TERAT_OTLP:-}" "${TERAT_OTLP_KEY:-}"
 SH
 chmod +x /tmp/tenv/envstub
-out=$(cd /tmp && (unset TERAT_OTLP_KEY; TERAT_OTLP=http://from-env \
+out=$(cd /tmp && (unset TERAT_OTLP TERAT_OTLP_KEY TERAT_ENV_FILE; \
+	TERAT_THREAD=/tmp/tenv/thread TERAT_TRACE=off TERAT_CMD=/tmp/tenv/envstub \
+	/tmp/tenv/terat q </dev/null 2>/dev/null))
+case $out in
+*'OTLP=[] KEY=[]'*) ;;
+*) fail ".env was loaded without TERAT_ENV_FILE=1: [$out]" ;;
+esac
+out=$(cd /tmp && (unset TERAT_OTLP_KEY; TERAT_ENV_FILE=1 TERAT_OTLP=http://from-env \
 	TERAT_THREAD=/tmp/tenv/thread TERAT_TRACE=off TERAT_CMD=/tmp/tenv/envstub \
 	/tmp/tenv/terat q </dev/null 2>/dev/null))
 case $out in
 *'OTLP=[http://from-env]'*'KEY=[filekey]'*) ;;
 *) fail ".env did not let the environment win per key: [$out]" ;;
 esac
+out=$(cd /tmp && (unset TERAT_OTLP TERAT_OTLP_KEY; TERAT_ENV_FILE=1 \
+	TERAT_THREAD=/tmp/tenv/thread TERAT_TRACE=off TERAT_CMD=/tmp/tenv/envstub \
+	/tmp/tenv/terat q </dev/null 2>/dev/null))
+case $out in
+*'OTLP=[http://from-file]'*'KEY=[filekey]'*) ;;
+*) fail "opt-in .env did not provide both values: [$out]" ;;
+esac
+# The zsh loader follows the same opt-in contract.
+printf 'TERAT_OTLP=http://zfile\n' >"$D/.env"
+zout=$(cd /tmp && (unset TERAT_OTLP TERAT_ENV_FILE; zsh -f -c 'source "$1/terat.zsh"; print -r -- "Z=[${TERAT_OTLP:-}]"' _ "$D" 2>/dev/null))
+case $zout in
+*'Z=[]'*) ;;
+*) rm -f "$D/.env"; fail "terat.zsh loaded .env without TERAT_ENV_FILE=1: [$zout]" ;;
+esac
+zout=$(cd /tmp && (unset TERAT_OTLP; TERAT_ENV_FILE=1 zsh -f -c 'source "$1/terat.zsh"; print -r -- "Z=[${TERAT_OTLP:-}]"' _ "$D" 2>/dev/null))
+case $zout in
+*'Z=[http://zfile]'*) ;;
+*) rm -f "$D/.env"; fail "terat.zsh did not load an opt-in .env: [$zout]" ;;
+esac
+rm -f "$D/.env"
 note="$note+env-precedence"
 
 # A short tty answer does not call fold (T8).
@@ -3197,6 +3237,100 @@ PY
 else
 	skip "fast-acp progressive stream claim (python3 missing)"
 fi
+
+# Large-output capture must not stream and split megabytes. On old code a 5 MB
+# output made _terat_grab take ~2.8 s and the hints failure path took ~200 ms;
+# the bounded reads keep the last 40 lines and measure under 50 ms. The last
+# line and truncated note are checked too. A second fixture starts the bounded
+# window in the middle of a line: that fragment must not replace the full line.
+bigraw=/tmp/terat-bigraw.$$
+partialraw=/tmp/terat-partialraw.$$
+awk 'BEGIN{for (i=0;i<80000;i++) printf "line %05d abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ\n", i}' >"$bigraw"
+awk 'BEGIN{
+	for (i=0;i<40;i++) {
+		if (i==0) { p="FIRSTLINE000 "; n=1634 }
+		else { p=sprintf("L%03d ", i); n=1642 }
+		printf "%s", p
+		for (j=0;j<n;j++) printf "x"
+		printf "\n"
+	}
+}' >"$partialraw"
+cat >"$D/biggrab.zsh" <<'ZSH'
+zmodload zsh/datetime
+source $1 2>/dev/null
+source $4 2>/dev/null
+preexec_functions=(); precmd_functions=(); zshexit_functions=()
+TERAT_RAW=$2 TERAT_THREAD=$3 TERAT_OUT=40 TERAT_TRACE=off
+_terat_last='cmd: cat'
+gmax=0
+for i in 1 2 3; do
+	: >"$TERAT_THREAD"
+	_terat_off=0
+	t0=$EPOCHREALTIME
+	_terat_grab
+	t1=$EPOCHREALTIME
+	printf -v value '%.0f' "$(( (t1 - t0) * 1000 ))"
+	(( value > gmax )) && gmax=$value
+done
+gnote=$(command sed -n '2p' "$TERAT_THREAD")
+if [[ $gnote == '  (last'* ]]; then
+	gfirst=$(command sed -n '3p' "$TERAT_THREAD")
+else
+	gfirst=$gnote
+fi
+glast=$(command tail -n 1 "$TERAT_THREAD")
+hmax=0
+for i in 1 2 3; do
+	_terat_off=0
+	t0=$EPOCHREALTIME
+	_terat_hint_output
+	t1=$EPOCHREALTIME
+	printf -v value '%.0f' "$(( (t1 - t0) * 1000 ))"
+	(( value > hmax )) && hmax=$value
+done
+hfirst=${REPLY%%$'\n'*}
+hlast=${REPLY##*$'\n'}
+bthread=$3.bang
+TERAT_THREAD=$bthread
+: >"$TERAT_THREAD"
+_terat_bytes
+bigsize=$REPLY
+bmax=0
+for i in 1 2 3; do
+	: >"$TERAT_THREAD"
+	t0=$EPOCHREALTIME
+	_terat_bang_grab 0 "$bigsize"
+	t1=$EPOCHREALTIME
+	printf -v value '%.0f' "$(( (t1 - t0) * 1000 ))"
+	(( value > bmax )) && bmax=$value
+done
+bnote=$(command sed -n '1p' "$TERAT_THREAD")
+bfirst=$(command sed -n '2p' "$TERAT_THREAD")
+blast=$(command tail -n 1 "$TERAT_THREAD")
+print -r -- "GMAX=$gmax GNOTE=$gnote GFIRST=$gfirst GLAST=$glast HMAX=$hmax HFIRST=$hfirst HLAST=$hlast BMAX=$bmax BNOTE=$bnote BFIRST=$bfirst BLAST=$blast"
+ZSH
+bigout=$(zsh -f "$D/biggrab.zsh" "$D/terat.zsh" "$bigraw" "$bigraw.thread" "$D/extras/terat-hints.zsh" 2>&1)
+case $bigout in
+*'GNOTE=  (last 40 lines)'*'GFIRST=  line 79960 abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ'*'GLAST=  line 79999 abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ'*'HFIRST=line 79960 abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ'*'HLAST=line 79999 abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ'*'BNOTE=out: (last 40 lines)'*'BFIRST=  line 79960 abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ'*'BLAST=  line 79999 abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ'*) ;;
+*) rm -f "$bigraw" "$bigraw.thread" "$bigraw.thread.bang" "$partialraw"; fail "5 MB capture kept the wrong tail: [$bigout]" ;;
+esac
+for key in GMAX HMAX BMAX; do
+	val=${bigout#*$key=}
+	val=${val%% *}
+	case $val in ''|*[!0-9]*)
+		rm -f "$bigraw" "$bigraw.thread" "$bigraw.thread.bang" "$partialraw"
+		fail "5 MB capture did not report $key: [$bigout]" ;;
+	esac
+	[ "$val" -lt 50 ] ||
+		fail "5 MB capture $key took ${val}ms, over the 50 ms cap"
+done
+bigout=$(zsh -f "$D/biggrab.zsh" "$D/terat.zsh" "$partialraw" "$partialraw.thread" "$D/extras/terat-hints.zsh" 2>&1)
+case $bigout in
+*'GFIRST=  FIRSTLINE000'*'HFIRST=FIRSTLINE000'*'BFIRST=  FIRSTLINE000'*) ;;
+*) rm -f "$bigraw" "$bigraw.thread" "$bigraw.thread.bang" "$partialraw" "$partialraw.thread" "$partialraw.thread.bang"; fail "bounded capture kept a partial first line: [$bigout]" ;;
+esac
+rm -f "$bigraw" "$bigraw.thread" "$bigraw.thread.bang" "$partialraw" "$partialraw.thread" "$partialraw.thread.bang"
+note="$note+big-grab"
 
 echo "  note=$note"
 if [ "$skipped" -gt 0 ] && [ "${TERAT_TEST_ALLOW_SKIP:-0}" != 1 ]; then

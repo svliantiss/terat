@@ -178,7 +178,8 @@ general direct wait would lose it.
 - The watchdog has its own change marker, so it and the display loop no longer
   hide each other's changes. Markers are created before the child starts.
 - The checkout `.env` is parsed per key; a real environment value wins for that
-  key, and CRLF and a final line without a newline are handled.
+  key, and CRLF and a final line without a newline are handled. It is opt-in
+  since the fourth pass below.
 
 ### 7. Hints typo search passes the candidate array directly (H1)
 
@@ -239,6 +240,56 @@ Where `docs/issues.md` issue 0 stood: “the text arrives at 0.6 s but the
 spinner runs to the end.” This pass closes it for the one-shot fast-acp path;
 the pty test and the six-run measurement above are the evidence.
 
+## Fourth pass: checkout `.env` is opt-in and output capture is bounded (2026-12-21)
+
+Two costs were paid on paths that did not need them. Both are fixed without
+changing the answer or the thread format.
+
+### 13. The checkout `.env` no longer turns tracing on by default
+
+A `.env` next to the checkout used to be loaded on every question, so a
+developer's `TERAT_OTLP` turned tracing on for every run from the checkout.
+The parse itself is cheap; the tracing it enabled is not: `trace_ask` runs
+`od`, `mktemp`, an `awk` trace builder and a detached `curl` per question.
+Measured with fast-acp, the fake endpoint and the 485-line thread fixture,
+20 interleaved runs each side: **60.1 ms with `.env` loaded vs 30.0 ms with it
+ignored** (median), about **30 ms** saved.
+
+`.env` is now read only when `TERAT_ENV_FILE=1` (also `on`, `yes`, `true`).
+When opted in, the existing rules still hold: only `TERAT_OTLP` and
+`TERAT_OTLP_KEY` are taken, the file is parsed rather than sourced, a real
+environment value wins per key, and CRLF plus a last line without a newline
+are handled. The zsh loader uses the same opt-in. `test/check.sh` asserts that
+both loaders ignore `.env` by default and load it when opted in; the default
+check fails on the old code, which printed the file's values.
+
+### 14. Large command output is captured from a bounded tail
+
+`_terat_grab`, the hints failure-output reader, and the `!cmd` path streamed
+the whole slice from its capture offset with `tail -c +offset`, then split and
+stripped all of it before keeping the last 40 lines. A 5 MB output (80,000
+lines) cost, max of 3 runs on this machine:
+
+| helper | old | new |
+| --- | ---: | ---: |
+| `_terat_grab` | 3,144 ms | **15 ms** |
+| `_terat_hint_output` | 215 ms | **8 ms** |
+| `!cmd` capture | 792 ms | **15 ms** |
+
+All three now read only the last `TERAT_GRAB_BYTES` (default 65536) with
+`tail -c N`, which seeks from the end. If that window has fewer lines than
+needed (very long lines), they fall back to the full slice so the selection
+stays exact. A bounded window can start mid-line, so that fragment is dropped
+before the tail is kept. `_terat_grab` reports `(last N lines)` for a bounded
+read and `(last N of M lines)` only for the full-slice fallback. The `!cmd`
+path no longer writes a separate `.out` temp file: `_terat_bang_grab` writes
+straight to the thread.
+
+`test/check.sh` builds the 5 MB fixture and asserts all three helpers keep the
+correct tail under 50 ms, plus a fixture whose bounded window starts
+mid-line. Removing either mid-line drop makes the test fail. The old
+`_terat_grab` keeps `(last 40 of 80000 lines)` and misses the 50 ms cap.
+
 ## What is left
 
 The answer path for a plain fast-acp question no longer forks awk, tail, cat or
@@ -266,10 +317,12 @@ principle behind that conclusion.
 `test/check.sh` keeps an instant-answer gate of under **80 ms**, measured by the
 same construct as the table (median of five, after a warmup). The suite also
 asserts the changes above where they are deterministic (answer precedence, T9
-stdin, argv spaces, `.env` precedence, no fold for a short tty answer, one awk
-for the thread, host-safe Tab/re-redraw, and the H1 answer), and now also that
-one answer spawns exactly one `rm`, startup spawns no `mkdir`/`find`, the relay
-starts only for a normal command, a bare hints install does not load the hook
-helper, the prompt wrapper gives starship the caller's stdout, the first
-streamed line appears above the spinner before the harness exits, and a tool
-turn's preamble is retracted. A regression fails the gate.
+stdin, argv spaces, `.env` opt-in and precedence, no fold for a short tty
+answer, one awk for the thread, host-safe Tab/re-redraw, and the H1 answer),
+and now also that one answer spawns exactly one `rm`, startup spawns no
+`mkdir`/`find`, the relay starts only for a normal command, a bare hints
+install does not load the hook helper, the prompt wrapper gives starship the
+caller's stdout, the first streamed line appears above the spinner before the
+harness exits, a tool turn's preamble is retracted, and 5 MB command output is
+kept by a bounded capture in under 50 ms (including a mid-line window start).
+A regression fails the gate.

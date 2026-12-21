@@ -65,21 +65,29 @@ case $terat_self in
 */*) terat_dir=${terat_self%/*} ;;
 *) terat_dir=. ;;
 esac
+# A .env next to the checkout is opt-in. Loading TERAT_OTLP from it used to
+# turn tracing on for every question run from the checkout, costing ~30 ms
+# (60.1 vs 30.0 ms median, 20 interleaved runs); set TERAT_ENV_FILE=1 to read it.
 if [ -r "$terat_dir/.env" ]; then
-	# A real environment value always wins, per key. The old test skipped the
-	# whole file when TERAT_OTLP was set and then exported TERAT_OTLP_KEY from
-	# it anyway. Also handle CRLF and a last line with no newline.
-	cr=$(printf '\r')
-	while IFS='=' read -r env_k env_v || [ -n "${env_k:-}" ]; do
-		env_k=${env_k%"$cr"}
-		env_v=${env_v%"$cr"}
-		case $env_k in
-		TERAT_OTLP) [ -n "${TERAT_OTLP+x}" ] || { env_v=${env_v%\"}; env_v=${env_v#\"}; env_v=${env_v%\'}; env_v=${env_v#\'}; env_v=${env_v%"$cr"}; [ -n "$env_v" ] && export TERAT_OTLP=$env_v; } ;;
-		TERAT_OTLP_KEY) [ -n "${TERAT_OTLP_KEY+x}" ] || { env_v=${env_v%\"}; env_v=${env_v#\"}; env_v=${env_v%\'}; env_v=${env_v#\'}; env_v=${env_v%"$cr"}; [ -n "$env_v" ] && export TERAT_OTLP_KEY=$env_v; } ;;
-		*) ;;
-		esac
-	done <"$terat_dir/.env"
-	unset env_k env_v cr
+	case ${TERAT_ENV_FILE:-} in
+	1 | on | yes | true)
+		# A real environment value always wins, per key. The old test skipped
+		# the whole file when TERAT_OTLP was set and then exported
+		# TERAT_OTLP_KEY from it anyway. Handle CRLF and a final line with no
+		# newline too.
+		cr=$(printf '\r')
+		while IFS='=' read -r env_k env_v || [ -n "${env_k:-}" ]; do
+			env_k=${env_k%"$cr"}
+			env_v=${env_v%"$cr"}
+			case $env_k in
+			TERAT_OTLP) [ -n "${TERAT_OTLP+x}" ] || { env_v=${env_v%\"}; env_v=${env_v#\"}; env_v=${env_v%\'}; env_v=${env_v#\'}; env_v=${env_v%"$cr"}; [ -n "$env_v" ] && export TERAT_OTLP=$env_v; } ;;
+			TERAT_OTLP_KEY) [ -n "${TERAT_OTLP_KEY+x}" ] || { env_v=${env_v%\"}; env_v=${env_v#\"}; env_v=${env_v%\'}; env_v=${env_v#\'}; env_v=${env_v%"$cr"}; [ -n "$env_v" ] && export TERAT_OTLP_KEY=$env_v; } ;;
+			*) ;;
+			esac
+		done <"$terat_dir/.env"
+		unset env_k env_v cr
+		;;
+	esac
 fi
 
 agent_cmd() {

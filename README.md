@@ -275,7 +275,7 @@ mode and the hint extension; the bare shell falls back to sh.
 | `TERAT_THINKING` | override `think` for one run |
 | `TERAT_LIVE` | `off`, `0`, `no`, or `false` turns the thinking line off |
 | `TERAT_TRACE` | `1` turns tracing on; `0` or `off` turns it off |
-| `TERAT_OTLP`, `TERAT_OTLP_KEY`, `TERAT_OTLP_DEBUG` | OTLP collector, key, and debug log |
+| `TERAT_OTLP`, `TERAT_OTLP_KEY`, `TERAT_OTLP_DEBUG`, `TERAT_ENV_FILE` | OTLP collector, key, debug log; `TERAT_ENV_FILE=1` opts into the checkout `.env` |
 | `TERAT_ATTACH_MAX`, `TERAT_LIST` | total attachment budget (200000 bytes), listing limit (20) |
 | `TERAT_MAX` | idle seconds with no output before the run is treated as stuck, default 180 |
 | `TERAT_GRACE_MS` | quiet time before a plain-text agent is considered done |

@@ -4,7 +4,11 @@ typeset -g TERAT_SYMBOL=${TERAT_SYMBOL:-🟅}
 typeset -g TERAT_GLYPH=${TERAT_GLYPH:-❯}
 
 _terat_env=${${(%):-%x}:A:h}/.env
-if [[ -r $_terat_env ]]; then
+_terat_env_on=0
+case ${TERAT_ENV_FILE:-} in
+1 | on | yes | true) _terat_env_on=1 ;;
+esac
+if (( _terat_env_on )) && [[ -r $_terat_env ]]; then
 	while IFS='=' read -r _terat_k _terat_v; do
 		case $_terat_k in
 		TERAT_OTLP | TERAT_OTLP_KEY) ;;
@@ -18,7 +22,7 @@ if [[ -r $_terat_env ]]; then
 	done <"$_terat_env"
 	unset _terat_k _terat_v
 fi
-unset _terat_env
+unset _terat_env _terat_env_on
 
 typeset -g _terat_ask_bin=${_terat_ask_bin:-${${(%):-%x}:A:h}/terat}
 [[ -x $_terat_ask_bin ]] || _terat_ask_bin=terat
@@ -227,17 +231,36 @@ _terat_grab() {
 	_terat_bytes
 	local now=$REPLY
 	(( now > _terat_off )) || return 0
+	local new=$((now - _terat_off)) cap=${TERAT_OUT:-40}
+	# BSD tail -c +offset took ~200 ms just to emit a 5 MB slice, and splitting
+	# all of its lines took seconds. Only the last cap lines are kept, so read a
+	# bounded window from the end of the file first (tail -c N seeks instead of
+	# +offset streaming). If that window has fewer than cap lines (very long
+	# lines), fall back to the whole slice so the selection stays exact.
+	local window=${TERAT_GRAB_BYTES:-65536} take=$new bounded=0 partial=0
+	(( take > window )) && { take=$window; bounded=1; partial=1; }
 	local out
-	out=$(command tail -c +$((_terat_off + 1)) "$TERAT_RAW" 2>/dev/null)
-	# Slice before stripping: this used to strip every escape in the whole
-	# capture (a 5 MB log took >700 ms) and only then keep the last 40 lines.
+	out=$(command tail -c "$take" "$TERAT_RAW" 2>/dev/null)
 	local -a lines keep
-	lines=("${(@f)out}")
-	local l
-	for l in "${lines[@]}"; do
-		[[ -n $l && $l != "$_terat_last" && -n ${l//[[:space:]]/} ]] && keep+=("$l")
+	local l n
+	while :; do
+		lines=("${(@f)out}")
+		# tail -c reads from the end, so a bounded window can start in the
+		# middle of a line. Drop that fragment before keeping the tail; it is
+		# not part of the output the user saw.
+		(( partial && ${#lines} > 1 )) && lines=("${lines[@]:1}")
+		keep=()
+		for l in "${lines[@]}"; do
+			[[ -n $l && $l != "$_terat_last" && -n ${l//[[:space:]]/} ]] && keep+=("$l")
+		done
+		n=${#keep}
+		if (( bounded && n < cap )); then
+			out=$(command tail -c "$new" "$TERAT_RAW" 2>/dev/null)
+			bounded=0 partial=0
+			continue
+		fi
+		break
 	done
-	local n=${#keep} cap=${TERAT_OUT:-40}
 	(( n )) || return 0
 	(( n > cap )) && keep=("${(@)keep[-cap,-1]}")
 	out="${(F)keep}"
@@ -247,9 +270,64 @@ _terat_grab() {
 	[[ -d ${TERAT_THREAD:h} ]] || _terat_mkdir -p "${TERAT_THREAD:h}" 2>/dev/null
 	{
 		print -r -- "out:"
-		(( n > cap )) && print -r -- "  (last $cap of $n lines)"
+		if (( n > cap )); then
+			if (( bounded )); then
+				print -r -- "  (last $cap lines)"
+			else
+				print -r -- "  (last $cap of $n lines)"
+			fi
+		fi
 		for l in "${(@f)out}"; do
 			[[ -n $l ]] && print -r -- "  $l"
+		done
+	} >>"$TERAT_THREAD" 2>/dev/null
+}
+
+# Write the output of a `!cmd` run to the thread. Like _terat_grab, read a
+# bounded window from the end of the capture instead of streaming a large
+# output from its offset. The bang path has no echoed-command or blank-line
+# filter: it strips the whole window and keeps the last TERAT_OUT lines.
+_terat_bang_grab() {
+	local off=$1 now=$2 cap=${TERAT_OUT:-40}
+	local new=$((now - off)) window=${TERAT_GRAB_BYTES:-65536}
+	local take=$new bounded=0 partial=0
+	(( take > window )) && { take=$window; bounded=1; partial=1; }
+	local raw out l
+	local -a lines
+	local n=0
+	while :; do
+		raw=$(command tail -c "$take" "$TERAT_RAW" 2>/dev/null)
+		lines=("${(@f)raw}")
+		# The window can begin mid-line; drop that fragment before keeping a tail.
+		(( partial && ${#lines} > 1 )) && lines=("${lines[@]:1}")
+		out="${(F)lines}"
+		_terat_strip "$out"
+		out=$REPLY
+		# $(<file) used to drop trailing newlines, then print added one back.
+		while [[ $out == *$'\n' ]]; do out=${out%$'\n'}; done
+		lines=("${(@f)out}")
+		(( ${#lines} )) || lines=("")
+		n=${#lines}
+		if (( bounded && n < cap )); then
+			take=$new bounded=0 partial=0
+			continue
+		fi
+		break
+	done
+	[[ -n $raw || -n $out ]] || return 0
+	{
+		if (( n > cap )); then
+			if (( bounded )); then
+				print -r -- "out: (last $cap lines)"
+			else
+				print -r -- "out: (last $cap of $n lines)"
+			fi
+		else
+			print -r -- "out:"
+		fi
+		(( n > cap )) && lines=("${(@)lines[-cap,-1]}")
+		for l in "${lines[@]}"; do
+			print -r -- "  $l"
 		done
 	} >>"$TERAT_THREAD" 2>/dev/null
 }
@@ -578,14 +656,11 @@ _terat_accept() {
 			print -s -- "$cmd"
 			print -r -- ""
 			print -r -- "cmd: $cmd" >>"$TERAT_THREAD"
-			local out=$TERAT_THREAD.out
-			: >"$out"
 			if _terat_tui "$cmd"; then
 				local tio=$(stty -g </dev/tty 2>/dev/null)
 				eval -- "$cmd"
 				local rc=$?
 				[ -n "$tio" ] && stty "$tio" </dev/tty 2>/dev/null
-				_terat_rm -f "$out"
 				_terat_pending=0 _terat_off=''
 				_terat_apply
 				zle reset-prompt 2>/dev/null
@@ -608,17 +683,8 @@ _terat_accept() {
 				_terat_nap 2
 			done
 			if [[ -n $TERAT_RAW && -s $TERAT_RAW && $now -gt $off ]]; then
-				command tail -c +$((off + 1)) "$TERAT_RAW" >"$out" 2>/dev/null
-				_terat_strip "$(<$out)"
-				print -r -- "$REPLY" >"$out"
+				_terat_bang_grab "$off" "$now"
 			fi
-			if [[ -s $out ]]; then
-				local cap=${TERAT_OUT:-40} n=$(command wc -l <"$out" | command tr -d ' ')
-				(( n > cap )) && print -r -- "out: (last $cap of $n lines)" \
-					>>"$TERAT_THREAD" || print -r -- "out:" >>"$TERAT_THREAD"
-				command tail -n "$cap" "$out" | command sed 's/^/  /' >>"$TERAT_THREAD"
-			fi
-			_terat_rm -f "$out"
 			(( rc )) && print -r -- "exit: $rc" >>"$TERAT_THREAD"
 			_terat_pending=0 _terat_off=''
 			# The command's output went straight to the terminal, so the prompt

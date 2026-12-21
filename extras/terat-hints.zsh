@@ -80,16 +80,31 @@ _terat_hint_output() {
 	local now=$REPLY
 	[[ -n $now ]] && (( now > _terat_off )) || return 1
 	local out
-	# The last 40 lines, taken by tail: a build that printed 10 MB should not be
-	# loaded into a shell string and split into an array just to look at its end.
-	out=$(command tail -c +$((_terat_off + 1)) "$TERAT_RAW" 2>/dev/null |
-		command tail -n 40)
-	# Keep the last 40 lines and drop the echoed command before stripping:
-	# stripping a megabyte of build output only then to look at its tail was
-	# the most expensive thing a failed command could do.
+	local new=$((now - _terat_off)) window=${TERAT_GRAB_BYTES:-65536}
+	local take=$new bounded=0 partial=0
+	# The last 40 lines, taken from a bounded window at the end of the file.
+	# Streaming the slice from its offset through tail -n 40 read every byte a
+	# 10 MB build printed, even though only its tail is ever examined. tail -c N
+	# seeks from the end; fall back to the whole slice for very long lines.
+	(( take > window )) && { take=$window; bounded=1; partial=1; }
 	local -a lines keep
-	lines=("${(@f)out}")
 	local l
+	while :; do
+		out=$(command tail -c "$take" "$TERAT_RAW" 2>/dev/null)
+		lines=("${(@f)out}")
+		# A bounded window can start mid-line; that fragment is not output.
+		(( partial && ${#lines} > 1 )) && lines=("${lines[@]:1}")
+		if (( bounded && ${#lines} < 40 )); then
+			take=$new bounded=0 partial=0
+			continue
+		fi
+		(( ${#lines} > 40 )) && lines=("${(@)lines[-40,-1]}")
+		break
+	done
+	# Drop the echoed command before stripping: stripping a megabyte of build
+	# output only then to look at its tail was the most expensive thing a
+	# failed command could do.
+	keep=()
 	for l in "${lines[@]}"; do
 		[[ -n $l && $l != "$_terat_last" ]] && keep+=("$l")
 	done
