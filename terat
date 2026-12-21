@@ -1922,7 +1922,7 @@ wipe() {
 
 bye() {
 	stop_child
-	kill "$watchdog" 2>/dev/null
+	[ -n "${watchdog:-}" ] && kill "$watchdog" 2>/dev/null
 	wipe
 	tmp_files
 	exit "$1"
@@ -2272,6 +2272,26 @@ ctx_attached=''
 : >"$tmp.live"
 : >"$tmp.elive"
 : >"$tmp.wmark"
+# fast-acp is given the same limit as a wall-clock deadline in one-shot mode,
+# so it can enforce TERAT_MAX itself without terat spawning a watchdog subshell
+# and a sleep on every question. Other agents keep the watchdog: they have no
+# common deadline flag, and it also stops an agent that goes idle with no tool
+# running. A fast-acp build without FAST_ACP_DEADLINE_MS still has its own
+# per-request/tool limits; the deadline is not a sandbox. The variable has to
+# be exported before the harness child is forked.
+direct_fast=''
+if [ "$agent" = fast-acp ] && [ -z "${TERAT_CMD:-}" ]; then
+	case $max in
+	'' | *[!0-9]*) ;;
+	*)
+		if [ "$max" -gt 0 ]; then
+			FAST_ACP_DEADLINE_MS=$((max * 1000))
+			export FAST_ACP_DEADLINE_MS
+			direct_fast=1
+		fi
+		;;
+	esac
+fi
 {
 	printf 'Question: %s\n' "$q"
 	printf '\n--- context, for reference only; already true, do not act on it ---\n'
@@ -2290,28 +2310,32 @@ ctx_attached=''
 	[ -n "$ctx_attached" ] && { printf 'Attached files:\n'; cat "$tmp.attach"; }
 } | run_harness >"$tmp" 2>"$tmp.err" &
 pid=$!
-idle=0
-(
-	while [ ! -e "$tmp.stop" ]; do
-		sleep 1
-		if tool_busy; then
-			idle=0
-			continue
-		fi
-		if [ "$tmp" -nt "$tmp.wmark" ]; then
-			: >"$tmp.wmark"
-			idle=0
-			continue
-		fi
-		idle=$((idle + 1))
-		if [ "$idle" -ge "$max" ]; then
-			: >"$tmp.to"
-			stop_child
-			break
-		fi
-	done
-) >/dev/null 2>&1 &
-watchdog=$!
+if [ -n "$direct_fast" ]; then
+	watchdog=''
+else
+	idle=0
+	(
+		while [ ! -e "$tmp.stop" ]; do
+			sleep 1
+			if tool_busy; then
+				idle=0
+				continue
+			fi
+			if [ "$tmp" -nt "$tmp.wmark" ]; then
+				: >"$tmp.wmark"
+				idle=0
+				continue
+			fi
+			idle=$((idle + 1))
+			if [ "$idle" -ge "$max" ]; then
+				: >"$tmp.to"
+				stop_child
+				break
+			fi
+		done
+	) >/dev/null 2>&1 &
+	watchdog=$!
+fi
 
 # T1: a non-tty fast-acp run needs no spinner loop. Its one-shot child exits
 # when the answer is done, so waiting on the pid removes the sleep spawns the
@@ -2330,8 +2354,10 @@ else
 	rc=$?
 fi
 : >"$tmp.stop"
-kill "$watchdog" 2>/dev/null
-wait "$watchdog" 2>/dev/null
+if [ -n "${watchdog:-}" ]; then
+	kill "$watchdog" 2>/dev/null
+	wait "$watchdog" 2>/dev/null
+fi
 if [ "$stream_frames" = 1 ]; then
 	stream_poll
 	if [ "$stream_final" = 1 ] && [ "$stream_started" = 1 ]; then

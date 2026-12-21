@@ -134,8 +134,7 @@ _terat_pty() {
 	for i in 1 2; do
 		{ "${cmd[@]}" </dev/null 2>/dev/null } | tee -a "$TERAT_RAW" >&$_terat_out_fd &!
 		local job=$!
-		for i in {1..100}; do [[ -s $slv && -s $pidf ]] && break; _terat_nap 1; done
-		[[ -s $slv && -s $pidf ]] && break
+		_terat_wait_relay "$slv" "$pidf" && break
 		kill $job 2>/dev/null
 		cmd=(script -q -c "$body" /dev/null)
 	done
@@ -150,6 +149,28 @@ _terat_pty() {
 	kill ${_terat_relay:-$job} 2>/dev/null
 	_terat_relay=0
 	rm -f "$slv" "$pidf"
+	return 1
+}
+
+# Wait for script to write the slave path and pid. zselect's smallest timeout
+# is one hundredth of a second, so the old 10ms nap rounded the setup up to the
+# next 10ms tick even when the files were ready in between. Poll with a zero
+# timeout first (builtin, about 0.04ms a look), then fall back to the ordinary
+# 10ms nap so a slow machine still gets a full second. Systems without zselect
+# skip the busy part and keep the 10ms nap.
+_terat_wait_relay() {
+	_terat_load_files
+	local i
+	if (( ${+builtins[zselect]} )); then
+		for i in {1..500}; do
+			[[ -s $1 && -s $2 ]] && return 0
+			_terat_nap 0
+		done
+	fi
+	for i in {1..100}; do
+		[[ -s $1 && -s $2 ]] && return 0
+		_terat_nap 1
+	done
 	return 1
 }
 

@@ -2408,6 +2408,30 @@ case $zout in
 esac
 note="$note+lazy-raw-use"
 
+# The relay wait used to sleep in 10ms zselect ticks. The lock test only needs
+# a few looks, so the busy part must use a zero timeout; the old loop would
+# call _terat_nap 1 and pay the tick after the files were already there. The
+# stub creates the slave/pid files on the fifth look and records the argument.
+rm -rf /tmp/zrelaytest && mkdir -p /tmp/zrelaytest
+zout=$(HOME=/tmp/zrelaytest TMPDIR=/tmp/zrelaytest \
+	zsh -f -i -c '
+source "$1"
+_slv=/tmp/zrelaytest/slv _pidf=/tmp/zrelaytest/pid
+calls=0
+_terat_nap() {
+	calls=$((calls + 1))
+	if (( calls >= 5 )); then printf x >"$_slv"; printf x >"$_pidf"; fi
+	_nap_arg=$1
+}
+_terat_wait_relay "$_slv" "$_pidf"
+print -r -- "rc=$? calls=$calls arg=$_nap_arg"
+' _ "$D/terat.zsh" 2>&1)
+case $zout in
+*'rc=0 calls=5 arg=0'*) ;;
+*) fail "relay wait did not poll with a zero timeout: [$zout]" ;;
+esac
+note="$note+relay-zero-poll"
+
 # The prompt wrapper runs starship directly when not in ask mode. The old
 # command substitution gave starship a pipe or a temp file as stdout (zsh
 # uses either) even when the answer was printed unchanged; the fake checks
@@ -2931,6 +2955,35 @@ argc=1*'Question: q'*) ;;
 *) fail "fast-acp got the prompt on argv instead of stdin: [$out]" ;;
 esac
 note="$note+fast-acp-stdin"
+
+# fast-acp gets TERAT_MAX as a wall-clock deadline and no terat watchdog
+# subshell/sleep: the deadline is enforced in the harness, so the per-question
+# sleep spawn is not needed. A shim records any sleep the one-shot path makes;
+# the old watchdog made one every time. The stub also echoes the deadline, so
+# a build that drops the plumbing fails even if the sleep disappears.
+rm -rf /tmp/tdead && mkdir -p /tmp/tdead/bin /tmp/tdead/home
+_realsleep=$(command -v sleep)
+printf '#!/bin/sh\nprintf "sleep\\n" >>/tmp/tdead/log\nexec %s "$@"\n' "$_realsleep" >/tmp/tdead/bin/sleep
+chmod +x /tmp/tdead/bin/sleep
+cat > /tmp/tdead/bin/fast-acp <<'SH'
+#!/bin/sh
+cat >/dev/null
+"$REAL_SLEEP" 0.2
+printf 'DEADLINE=%s\n' "${FAST_ACP_DEADLINE_MS:-}"
+SH
+chmod +x /tmp/tdead/bin/fast-acp
+: >/tmp/tdead/log
+out=$(cd /tmp && HOME=/tmp/tdead/home TERAT_THREAD=/tmp/tdead/thread TERAT_TRACE=off \
+	TERAT_MAX=7 TERAT_CMD= TERAT_URL= TERAT_KEY= TERAT_MODEL= \
+	REAL_SLEEP="$_realsleep" \
+	PATH=/tmp/tdead/bin:$PATH "$D/terat" fast-acp q </dev/null 2>/dev/null)
+case $out in
+DEADLINE=7000*) ;;
+*) fail "fast-acp did not receive TERAT_MAX as FAST_ACP_DEADLINE_MS: [$out]" ;;
+esac
+[ ! -s /tmp/tdead/log ] ||
+	fail "the fast-acp one-shot path still spawned a watchdog sleep: [$(tr '\n' ' ' </tmp/tdead/log)]"
+note="$note+fast-acp-deadline-no-watchdog"
 
 # A path with a space is one argument for a built-in agent and for TERAT_CMD.
 printf '\211PNG\r\n\032\n' > '/tmp/tfast9/a b.png'

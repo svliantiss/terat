@@ -395,6 +395,104 @@ was faster did not replicate: in 10 interleaved runs direct with tools had a
 3.35 s median against 4.41 s without tools, both 1 turn. No keyword classifier
 or tools-off default was added on that evidence.
 
+## Sixth pass: stop cue, 2 MB sample, caps and two waits (2026-12-21)
+
+This pass used the selected endpoint model
+`ccsvl/deepseek/deepseek-v4.1-flash-ultrafast` on `http://localhost:3201/v1`,
+the same fresh-directory harness and interleaved direct fast-acp runs (n=10 per
+cell). No retry was needed; every run succeeded and every claim below was
+checked on disk. Raw rows are in the gitignored
+`research.local/bench/results-2026-12-21/stop-hint-*.tsv`.
+
+### 18. A successful command now says when to stop, in the result itself
+
+The system prompt already said not to confirm, yet a direct edit run still
+spent a third model call on a second `awk`/`head`. The stop condition now
+travels with the tool result: when `sh -c` exits 0, the result ends with
+"If it already did what the user asked, write the final answer now; do not run
+a verification command." A failed command gets only its error, so the model
+still reads and changes the command. The wording is conditional and the model
+can still make another call when the job is not done; this is a cue, not a
+hard turn cap.
+
+Interleaved direct A/B, same build with and without the cue:
+
+| task | turns, with cue | turns, old | wall, with cue | wall, old | fails |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| edit (n=10) | **2.0** | 3.0 | 3.63 s | 3.89 s | 0/10 both |
+| weather (n=10) | 2.0 | 2.0 | 2.82 s | 3.08 s | 0/10 both |
+| create (n=10) | 2.0 | 2.0 | 2.69 s | 2.56 s | 0/10 both |
+| remove (n=10) | 2.0 | 2.0 | 2.64 s | 2.42 s | 0/10 both |
+| text (n=10) | 1.0 | 1.0 | 0.99 s | 0.99 s | 0/10 both |
+
+The deterministic part is the edit turn count: 2.0 versus 3.0, with completion
+tokens 224 versus 266. Wall times moved by less than the router's own
+multi-second spread and the other tasks did not gain a turn, but none lost
+one or failed. A fast-acp test now runs `run_sh true` and `run_sh exit 1` and
+asserts that only the successful result carries the cue.
+
+### 19. The speed sample is 2 MB, and it is conservative
+
+The prompt now downloads `bytes=2000000` and divides by 125000, the correct
+byte-per-megabit divisor. Two direct real-model probes spent 2.08 s in the
+tool and both answered "7.7 Mb/s down"; the second also leaked the raw
+`968423 bytes/s` before the answer, and 968423 / 125000 is 7.75, so the number
+is right. The raw tool is about 2 seconds instead of the 6.6 seconds the 5 MB
+sample used in the fifth pass.
+
+Short samples are less precise, not more. Three paired raw curl runs on the
+same link gave 2 MB and 5 MB rates of 0.37/0.74, 0.68/1.11 and 0.86/1.16 MB/s:
+2 MB read lower every time, because the transfer pays the same TCP ramp over
+fewer bytes. A 2/3/4/5 MB sweep was not monotonic at all, which is the link's
+own variance. So 2 MB is the faster, conservative choice; a single number is
+still an estimate. The test fails on the old 5 MB and on the old divisor.
+
+### 20. One-shot limits are explicit and opt-in; no silent partial answer
+
+`FAST_ACP_MAX_TURNS` (1 to 64, default 8) and `FAST_ACP_DEADLINE_MS` (positive,
+capped at 24 hours; unset means off) bound a one-shot run. Previously 8 was
+hard-coded and reaching it returned whatever preamble had been said, which
+could be empty or a progress line. Now both limits fail with a clear error:
+`stopped after 2 turns without a final answer (FAST_ACP_MAX_TURNS)` in a fake
+tool-loop test, and the deadline message when the wall clock runs out. The default
+turn cap was not lowered: a correct edit run has been observed at 5 turns,
+so the safe speed win was the stop cue, not cutting off work. The deadline is
+used by terat: it exports `TERAT_MAX` seconds as `FAST_ACP_DEADLINE_MS` before
+forking fast-acp, so fast-acp enforces the limit itself. A fast-acp build
+without the deadline variable still has its own per-request and tool limits;
+this is not a sandbox, and older fast-acp builds will not honour the terat
+deadline.
+
+### 21. Terat does not spawn a watchdog for a fast-acp one-shot
+
+With the deadline in the harness, the watchdog subshell and its `sleep 1` were
+redundant for fast-acp. Terat now skips both for the `fast-acp` one-shot path
+(other agents and `TERAT_CMD` keep the watchdog for idle detection and
+timeouts). An 80-run interleaved test of the old and new terat against the fake
+endpoint measured a core median of **32.0 ms -> 31.0 ms**. The suite shims
+`sleep`, asserts the watchdog no longer spawns, and asserts `TERAT_MAX=7`
+arrives as `FAST_ACP_DEADLINE_MS=7000`; the first version of this change
+exported the variable after the fork and the test caught it.
+
+### 22. The relay wait polls at zero timeout, then falls back
+
+`zselect -t 1` is one hundredth of a second, and the relay loop rounded every
+setup up to that tick even when script had already written the slave path and
+pid. `_terat_wait_relay` now looks with `zselect -t 0` (a builtin, about
+0.04 ms a look) for up to 500 looks, then falls back to the old 10 ms nap for a
+slow machine; systems without zselect skip the busy part. Forty alternating
+full `source terat.zsh` plus relay runs measured **33.0 ms -> 31.0 ms**. The
+suite creates the files on the fifth stub look and fails if the wait calls the
+old 10 ms nap.
+
+### 23. A subshell no longer hides its command from the policy
+
+`(touch /tmp/x)` was read as a command called `(touch` and allowed. Unquoted
+parentheses are now refused as shell syntax (quoted ones stay data), closing
+that shell-level hole. This is a correctness fix, not a speed claim; the
+policy test now includes it, and the interpreter escapes remain the stated
+out-of-scope boundary.
+
 ## What is left
 
 The answer path for a plain fast-acp question no longer forks awk, tail, cat or
@@ -409,8 +507,9 @@ ten times below one process spawn and twenty times below starting the shell.
 The floor is the process model, not terat's shell code. The answer extraction
 itself is still one awk for JSON streams, and the private run directory pays one
 `mktemp`. A newly opened terminal now costs about 18.9 ms to source terat.zsh
-(bare zsh is 8.1 ms), and the first normal command in it pays the 19.8 ms relay
-setup once rather than at source.
+(bare zsh is 8.1 ms), and the first normal command in it pays the relay setup
+once rather than at source (the sixth pass brought a 33 ms source-plus-relay
+run down to 31 ms).
 
 Where the rest of the measured time goes is the agent and the endpoint; a real
 model answer in the same setup was in the seconds. The harness, not terat's
@@ -442,6 +541,10 @@ harness exits, a tool turn's preamble is retracted, and 5 MB command output is
 kept by a bounded capture in under 50 ms (including a mid-line window start).
 A regression fails the gate.
 
-fast-acp's own 27 unit tests cover the policy changes (in-cwd `>`/`>>`/`<`,
-the refusal and escape cases above) and the speed-hint divisor; they live in
-the sibling fast-acp repo and are not part of `test/check.sh`.
+fast-acp's own 29 unit tests cover the policy changes (in-cwd `>`/`>>`/`<`,
+the refusal and escape cases above), the speed-hint divisor and sample size,
+the one-shot limit parsing, and the stop cue on a successful result; they live
+in the sibling fast-acp repo and are not part of `test/check.sh`. The terat
+suite now also asserts the fast-acp deadline is passed before the fork, no
+watchdog sleep is spawned for fast-acp, and the relay wait uses the zero-timeout
+look before the 10 ms fallback.
