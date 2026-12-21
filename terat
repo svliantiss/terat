@@ -55,7 +55,9 @@ started=''
 
 # mkdir is a process: only pay for it when the directory is not there, which
 # after the first run it always is.
-[ -d "${thread%/*}" ] || mkdir -p "${thread%/*}" 2>/dev/null
+if [ ! -d "${thread%/*}" ]; then
+	(umask 077; mkdir -p "${thread%/*}") 2>/dev/null
+fi
 
 terat_cfg=${TERAT_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/terat/settings}
 agents='pi claude codex opencode grok zerostack dsh fast-acp'
@@ -159,17 +161,24 @@ cfg_get() {
 }
 
 cfg_set() {
-	[ -d "${terat_cfg%/*}" ] || mkdir -p "${terat_cfg%/*}" 2>/dev/null
+	if [ ! -d "${terat_cfg%/*}" ]; then
+		(umask 077; mkdir -p "${terat_cfg%/*}") 2>/dev/null
+	fi
 	if [ -f "$terat_cfg" ]; then
 		cfg_in=$terat_cfg
 	else
 		cfg_in=/dev/null
 	fi
-	awk -v k="$1" -v v="$2" '
+	# The temporary copy holds the key, so remove a stale one and create the
+	# new one under umask 077. Previously the write used the caller's umask,
+	# then chmod ran after the rename, leaving a short window and a stranded
+	# 0644 file if the write stopped between those two steps.
+	rm -f "$terat_cfg.new" 2>/dev/null
+	(umask 077; awk -v k="$1" -v v="$2" '
 		index($0, k "=") == 1 { next }
 		{ print }
 		END { print k "=" v }
-	' "$cfg_in" >"$terat_cfg.new" || return 1
+	' "$cfg_in" >"$terat_cfg.new") || return 1
 	mv "$terat_cfg.new" "$terat_cfg" || return 1
 	chmod 600 "$terat_cfg" 2>/dev/null
 	# Keep the cache honest after a write, so a caller that sets and then reads
@@ -2604,6 +2613,9 @@ if tty_out; then
 	fi
 else
 	printf '%s\n' "$ans"
+fi
+if [ ! -e "$thread" ]; then
+	(umask 077; : >"$thread") 2>/dev/null
 fi
 printf 'user: %s\nassistant: %s\n' "$q" "$ans" 2>/dev/null >>"$thread"
 

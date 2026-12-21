@@ -382,6 +382,10 @@ esac
 case $got in
 *sk-not-a-real-key*) fail "config printed the key" ;;
 esac
+cfg_mode=$(ls -ld "$XDG_CONFIG_HOME/terat" 2>/dev/null | awk '{print $1}' | tr -d '@')
+[ "$cfg_mode" = 'drwx------' ] || fail "settings directory was [$cfg_mode], not private"
+cfg_mode=$(ls -l "$XDG_CONFIG_HOME/terat/settings" 2>/dev/null | awk '{print $1}' | tr -d '@')
+[ "$cfg_mode" = '-rw-------' ] || fail "settings file was [$cfg_mode], not private"
 got=$(cd /tmp && terat set agent nosuchagent </dev/null 2>&1)
 case $got in
 *"no such agent"*) ;;
@@ -391,6 +395,18 @@ grep -qx 'agent=codex' "$XDG_CONFIG_HOME/terat/settings" ||
 	fail "a refused agent overwrote the saved one"
 rm -rf "$XDG_CONFIG_HOME"
 unset XDG_CONFIG_HOME
+
+# New thread directories and files hold the question and answer, so they must
+# not inherit a permissive umask. Existing files are the user's to chmod; this
+# checks what a fresh flow creates.
+rm -rf /tmp/terat-threadperm
+(umask 022; TERAT_THREAD=/tmp/terat-threadperm/thread TERAT_CMD='printf ANSWER' \
+	terat q </dev/null >/dev/null 2>&1)
+thread_mode=$(ls -ld /tmp/terat-threadperm 2>/dev/null | awk '{print $1}' | tr -d '@')
+[ "$thread_mode" = 'drwx------' ] || fail "thread directory was [$thread_mode], not private"
+thread_mode=$(ls -l /tmp/terat-threadperm/thread 2>/dev/null | awk '{print $1}' | tr -d '@')
+[ "$thread_mode" = '-rw-------' ] || fail "thread file was [$thread_mode], not private"
+rm -rf /tmp/terat-threadperm
 
 for pair in 'grok Grok' 'dsh dsh' 'opencode opencode'; do
 	set -- $pair
