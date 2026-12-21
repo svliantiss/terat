@@ -65,6 +65,7 @@ keeps their own shell under bare `terat`. It is documented in
 | fx against terat, measured overhead and speed | `docs/fx-performance.md` |
 | Agent harness quirks | `docs/harnesses.md` |
 | Tracing | `docs/tracing.md` |
+| Bottlenecks, zsh verdict, and feature routes | `docs/feature-routes.md` |
 
 ## The rule for claims
 

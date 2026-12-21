@@ -489,7 +489,8 @@ This is the current state, not a roadmap.
 - No concurrent queue: the terminal buffers typed-ahead lines until the prompt returns.
 - Ask mode is zsh only. bash, fish, and nushell users get one-shot questions,
   not the `@@` widget; `TERAT_SHELL_BIN` keeps their shell under bare `terat`.
-- No streaming in the CLI or ACP: the spinner is live, the answer prints at the end.
+- Partial streaming: on a tty, fast-acp answer lines appear while it runs.
+  Piped output, other agents, and `terat acp` still deliver the answer at the end.
 - `terat serve`, `terat tunnel`, and a remote daemon are design notes, not
   commands in this tree. Tab-to-fix is a small deterministic rule set, not a
   model, and has no learning component.
@@ -536,6 +537,9 @@ are listed above.
   conformance, scripts, CLI registration, and editors.
 - [docs/tracing.md](docs/tracing.md), [docs/speed.md](docs/speed.md), and
   [docs/remote.md](docs/remote.md): OTLP, measurement method, and remote use.
+- [docs/feature-routes.md](docs/feature-routes.md): the zsh verdict, why
+  zerostack sometimes looks faster, and primitive routes for retry, streaming,
+  sessions, worktrees, and hooks.
 - [docs/svlbox.md](docs/svlbox.md): using the `svlbox` SSH box as a remote
   workspace, ACP endpoint, or model endpoint.
 - [docs/shells.md](docs/shells.md) and [docs/trying-hints.md](docs/trying-hints.md):
