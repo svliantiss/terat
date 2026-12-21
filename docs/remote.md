@@ -67,9 +67,11 @@ transport is allowed to be. Measured against `terat acp` on this machine:
    check anything. Its own `authMethods` advertises `terat-config`, described as
    "Configure the endpoint with terat set url/key", which is configuration, not
    authentication.
-2. `session/new` accepts **any** `cwd`. Asking for `/Users/svl` is accepted, and
-   `terat:864` does `cd "$acp_where" 2>/dev/null || cd .` before running the
-   agent.
+2. `session/new` accepts **any absolute existing** `cwd`. Asking for `/Users/svl`
+   is accepted; a wrong type, a relative path and a nonexistent directory are
+   refused with `-32602`. `terat` then does
+   `cd "$acp_where" 2>/dev/null || cd .` before running the agent. The check is
+   type, absolute path and existence, not a workspace-root restriction.
 
 Put together: whoever can reach the socket can run an agent **in any directory,
 as the user who started it**, and the agent can run commands. That is correct
@@ -220,8 +222,9 @@ This is the part that makes it an extension rather than a second program:
   Making it pretend otherwise would be worse than leaving it honest.
 * No host registry. ssh already has one, is better at it, and you already
   maintain it.
-* No change to what `terat acp` accepts. A remote client can still name any
-  `cwd`, which is fine when the only way in is a shell you already own.
+* No additional restriction on what `terat acp` accepts. A remote client can
+  still name any absolute existing `cwd`, which is fine when the only way in is
+  a shell you already own.
 
 ## How to test it before believing it
 

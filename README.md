@@ -328,8 +328,10 @@ and stays above the answer. `terat set live off` turns that line off;
 The spinner stops when the agent says it is done. For `pi --mode json`, terat
 watches for `agent_settled` (not `agent_end`, which pi can follow with a retry);
 other plain-text harnesses are done after a quiet grace
-(4 seconds by default, 25 seconds for fast-acp). The answer is printed only after
-the process finishes or is stopped by the same wait, not token by token.
+(4 seconds by default, 25 seconds for fast-acp). The answer arrives when the
+process finishes or is stopped by the same wait. On a terminal, fast-acp's final
+answer text can appear progressively as it streams; piped output, other agents
+and `terat acp` still deliver the answer at the end.
 
 Answers are wrapped at spaces to the terminal width, so a long single-line model
 answer is not cut in the middle of words by the terminal.
@@ -444,6 +446,9 @@ records the reasoning.
 [docs/svlbox.md](docs/svlbox.md) is the concrete setup for the `svlbox` box:
 remote workspace over ssh, ACP over ssh, a local `TERAT_CMD` wrapper, and the
 ssh tunnel to use if an OpenAI-compatible model server is added there.
+[docs/remote-safety.md](docs/remote-safety.md) is the threat model and checklist
+for remote and unattended use: where the key, the prompt and the files go, how
+to avoid exposing ACP, and what to do about failures, retries and worktrees.
 
 ## Uninstall
 
@@ -542,6 +547,8 @@ are listed above.
   sessions, worktrees, and hooks.
 - [docs/svlbox.md](docs/svlbox.md): using the `svlbox` SSH box as a remote
   workspace, ACP endpoint, or model endpoint.
+- [docs/remote-safety.md](docs/remote-safety.md): safely using terat remotely
+  and in agentic flows.
 - [docs/shells.md](docs/shells.md) and [docs/trying-hints.md](docs/trying-hints.md):
   shell compatibility and the hints walkthrough.
 
