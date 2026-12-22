@@ -18,10 +18,15 @@ turns a shell script into a sandbox.
   authentication and accepts any absolute existing `cwd` as that user. Never
   expose it on a network socket.
 - Do not treat `terat acp` as an approval prompt. For fast-acp it runs the
-  agent with tools enabled (`terat` sets `FAST_ACP_ALLOW=1`), and terat does not
-  forward `session/request_permission`. If you need per-command approval, use a
-  client that speaks to fast-acp directly and implements permissions, or a real
-  sandbox.
+  agent with tools enabled (`terat` sets `FAST_ACP_ALLOW=1`); reads and writes
+  inside the working directory are allowed, but its policy still refuses some
+  commands with "that needs your approval" (privilege, escape, interpreters and
+  repository-changing `git` commands, for example). There is no approval UI in
+  terat, so the worker either stays within policy or gets a refusal the agent
+  may report as blocked; it does not silently gain approval. `pi` can write
+  files and run tests in a non-interactive run. If you need per-command
+  approval, use a client that speaks to fast-acp directly and implements
+  `session/request_permission`, or a real sandbox.
 - Keep the model key on the machine that runs the agent, in a mode-600 settings
   file or an environment variable fed from a secret manager. SSH does not copy
   it for you; do not put it in an SSH command line, `TERAT_CMD`, or a URL.
@@ -50,7 +55,8 @@ On 2026-12-21, without reading or printing the key:
 | ACP authentication | `authenticate` returns an empty result for any method; the transport is the trust boundary (`docs/remote.md`) |
 | ACP `cwd` | any absolute existing directory is accepted as the agent user (`docs/remote.md`, `docs/acp-compatibility.md`) |
 | ACP permissions | no `session/request_permission` surface; `terat acp` emits no tool or plan updates |
-| ACP concurrency | independent sessions are keyed, but turns run one at a time; use one process per concurrent flow |
+| ACP concurrency | independent sessions overlap in one process; one active task per session; a busy session returns `-32000` with `data.code=session_busy`; closing stdin cancels active turns and destroys their mux sessions |
+| ACP mux and workspace | `TERAT_MUX=direct` by default, or `tmux`/`rex` with per-turn sessions `terat-<sid>-<turn>`; `TERAT_WORKSPACE_MODE=worktree` creates a per-session Git worktree and reports it in `_meta.terat` |
 | model key passed to the harness | some receive it in a config written under the private run directory; others get `TERAT_KEY` or a provider-specific variable in the environment |
 | tracing | off by default; when on, the question, answer, tool calls and results are posted to `TERAT_OTLP` |
 
@@ -168,11 +174,19 @@ a sandbox:
 
 - fast-acp's single `sh` tool is text inspection: reads are allowed, writes are
   allowed inside the working directory, privilege, escape, substitution and
-  some unbounded commands are refused. Interpreters and build tools can still
-  execute code. The model can be wrong, and a crafted command can get past text
-  inspection. `terat` enables the tool for fast-acp because its prompt promises a
+  some unbounded commands are refused. Named interpreters (`sh`, `python`,
+  `node`, `ruby`, ...) are on its refusal list, but build tools can still execute
+  code and the check is text-based, not a sandbox. The model can be wrong, and a
+  crafted command can get past text inspection. `terat` enables the tool for
+  fast-acp because its prompt promises a
   shell; fast-acp's own one-shot mode keeps tools off unless a caller sets
-  `FAST_ACP_ALLOW=1`.
+  `FAST_ACP_ALLOW=1`. In non-interactive use, commands that need approval are
+  refused rather than approved; fast-acp's own message is "that needs your
+  approval: it can change the machine" (or a more specific policy message). The
+  agent may mention the block in its answer, and terat exposes no approval
+  prompt. Use `pi` when the task needs file writes and test execution that
+  fast-acp's policy refuses, or drive fast-acp's ACP mode from a client with a
+  real permission UI.
 - Other harnesses bring their own policies, sandboxes, approvals and
   configuration. terat does not make them uniform. ACP `session/request_permission`
   is not implemented by terat, so an approval prompt from a harness is not
@@ -256,13 +270,21 @@ shape `terat acp` provides.
 
 Use `-T`; do not allocate a pty. Match replies by `id`; collect text from
 `session/update`; treat a JSON-RPC error as failure because no `stopReason`
-follows it. Turns are serial and there is no streaming in the current bridge, so
-a client timeout must be its own and progress is coarse. The full recipes and
-failure shapes are in `docs/automation.md`. A process per concurrent flow is
-the supported shape; two prompts sent quickly to one process run one after the
-other. Closing stdin ends the bridge; Ctrl-C or dropping the SSH pipe can leave
-the remote agent running, so cancel (`session/cancel`) first when a turn is in
-flight and clean up on the remote side after a hard disconnect.
+follows it. Turns are asynchronous per session: prompts to different sessions
+overlap, while a second prompt to a busy session returns `-32000` with
+`data.code=session_busy`. Task records and state live under
+`~/.local/state/terat/sessions/` with idempotent retry metadata, but there is no
+streaming in the current bridge, so progress is coarse and a client timeout
+must be its own (`TERAT_TURN_TIMEOUT` also bounds a turn). The full recipes and
+failure shapes are in `docs/automation.md`. Closing stdin cancels active turns
+and removes their mux sessions; Ctrl-C or dropping the SSH pipe can still kill
+the bridge before cleanup completes, so cancel (`session/cancel`) first when a
+turn is in flight and clean up on the remote side after a hard disconnect.
+`TERAT_MUX=tmux|rex` leaves a per-turn session named `terat-<sid>-<turn>` while
+it runs; `session/cancel` or process cleanup destroys only that turn's session.
+With `TERAT_WORKSPACE_MODE=worktree`, each session gets a Git worktree and
+branch `terat/<sid>`; `TERAT_WORKTREE_KEEP=0` discards them on exit, while the
+default keeps them for inspection (and later cleanup).
 
 ### 3. Local terat with a remote agent (`TERAT_CMD`)
 
@@ -352,10 +374,16 @@ JSON-RPC results. The client must:
   agent's own chatter (the bridge already keeps it clean).
 
 The bridge has no authentication, no per-command approval, no tool or plan
-updates, no `session/load`, and no streaming. A session lives in memory and a
-thread file; there is no daemon and no persisted session store. Do not run two
-prompts in flight in one process expecting concurrency; they serialize. Use one
-process per concurrent flow, with separate worktrees and separate `cwd`.
+updates, no `session/load`, and no streaming. Session/task state is persisted in
+files (thread, task request/status/out/err/rc/meta and idempotency map); there is
+no daemon and no session-load API. Prompts to different sessions overlap in one
+process; a second prompt to a busy session returns `-32000` with
+`data.code=session_busy`; a prompt can carry `_meta.terat.idempotencyKey` for safe
+retries. Approval-blocked zero-exit work becomes a failed task with
+`error_code=approval_required`.
+Closing stdin cancels active turns and destroys their mux
+sessions. Use separate sessions (or processes) for concurrent work and consider
+`TERAT_WORKSPACE_MODE=worktree` when each flow needs an isolated checkout.
 
 A one-shot command is simpler for a human or a small script: the answer is on
 stdout and an error is non-zero with a message on stderr. Do not scrape human
@@ -422,12 +450,14 @@ Do not assume these exist; they are deliberate limits in this tree:
 - no `terat serve`, daemon, listener, host registry or authentication layer;
 - no per-command permission request in `terat acp`;
 - no streaming from `terat acp` (the direct fast-acp ACP mode streams);
-- no session load/resume/list/delete and no persisted session database;
+- no session load/resume/list/delete and no session database; task records are
+  plain files, not reattached sessions;
 - no per-command sandbox in terat; fast-acp's policy is text inspection, and
   other agents' sandboxes are their own;
 - no `_FILE` secret support, keyring, automatic credential transport, or
   credential forwarding over SSH;
-- no general timeout for a running ACP turn beyond the client's own;
+- no default timeout for a running ACP turn beyond the client's own (set
+  `TERAT_TURN_TIMEOUT` / `turn_timeout` to add one);
 - no automatic enforcement of permissions on existing thread/settings files.
 
 If you need a long-lived authenticated service, a per-command approval layer or

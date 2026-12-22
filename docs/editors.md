@@ -129,7 +129,7 @@ with `sessionUpdate == "agent_message_chunk"`; the reply only carries
 
 ## Related
 
-- [`docs/automation.md`](automation.md) — the same protocol for a script: serial
-  turns, no streaming, error gating
+- [`docs/automation.md`](automation.md) — the same protocol for a script:
+  per-session turns, no streaming, error gating
 - [`docs/acp-compatibility.md`](acp-compatibility.md) — the conformance numbers
   and the full list of methods terat refuses

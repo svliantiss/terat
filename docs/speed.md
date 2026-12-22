@@ -493,6 +493,18 @@ that shell-level hole. This is a correctness fix, not a speed claim; the
 policy test now includes it, and the interpreter escapes remain the stated
 out-of-scope boundary.
 
+### 24. A scripted question with /dev/null stdin no longer forks tail
+
+When stdin was not a tty and the question was already in argv, terat ran
+`out=$(tail -n 200)` to capture the "output already on screen". Under
+`</dev/null` — scripts, CI, and the benchmark above — that was one process
+spawned to read nothing. The capture now runs only when stdin is not a
+character device; a pipe or a regular file keeps the old behaviour. Thirty
+interleaved old/new runs of `sh terat fast-acp q </dev/null` against the instant
+fake endpoint measured **29.78 ms -> 26.77 ms** (medians; 3.01 ms saved). The
+suite puts a recording `tail` first on PATH and fails if a /dev/null-stdin
+question spawns it.
+
 ## What is left
 
 The answer path for a plain fast-acp question no longer forks awk, tail, cat or
@@ -548,3 +560,98 @@ in the sibling fast-acp repo and are not part of `test/check.sh`. The terat
 suite now also asserts the fast-acp deadline is passed before the fork, no
 watchdog sleep is spawned for fast-acp, and the relay wait uses the zero-timeout
 look before the 10 ms fallback.
+
+## With and without terat: fast-acp, pi and zerostack (2026-12-22)
+
+The harness comparison in `docs/feature-routes.md` was real-model work. To see
+the fixed part by itself, `test/bench-agents.sh` now runs each of these agents
+directly and through terat in one loop, alternating their order every round. The
+endpoint is the local fake model from the fast-acp tree (instant answer, no
+network, no bill), the working directory and `TERAT_THREAD` are empty, tracing
+is off, and outputs are discarded. Direct runs use each agent's own CLI with an
+equivalent prebuilt config; through-terat runs include terat's generated config
+and prompt context. A run includes each agent's own startup and turn.
+
+`TERAT_URL=http://127.0.0.1:8934/v1 TERAT_KEY=sk-probe TERAT_MODEL=fake TERAT_BENCH_RUNS=15 sh test/bench-agents.sh fast-acp pi zerostack`, 2026-12-22 on the macOS arm64 machine:
+
+| agent | direct median (min) | through terat median (min) | paired added | wrapper share | `--version` median |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| fast-acp | 4.89 ms (4.16) | 23.89 ms (21.84) | +19.09 ms | 80% | 3.78 ms |
+| pi | 269.39 ms (266.24) | 325.36 ms (303.44) | +54.32 ms | 17% | 189.37 ms |
+| zerostack | 53.37 ms (47.02) | 79.64 ms (74.72) | +26.96 ms | 34% | 6.36 ms |
+
+An earlier n=15 run on the same machine, before the tail fix in section 24, gave
+fast-acp 5.25/29.21 ms, pi 298.68/363.66 ms, and zerostack 56.75/90.87 ms; the
+machine was slower that run and the shares were 82%, 18% and 38%. Machine load
+moves the absolute numbers. The old 9 ms fast-acp direct and 28 ms through-terat
+figures in `docs/feature-routes.md` were taken with two `date` forks per sample,
+which adds a fixed amount to both paths; the microsecond timer here is why its
+floors are lower.
+
+The importance follows from the three columns, not from the absolute winner:
+
+- **fast-acp is wrapper-dominated at an instant endpoint.** Its 5 ms direct
+  turn is smaller than the roughly 19 ms terat adds (prompt context, generated
+  config, shell startup, pipeline). If every answer were instant, removing
+  terat would be the largest single speedup for fast-acp.
+- **pi is agent-dominated.** Its 189 ms `--version` floor and 269 ms direct turn
+  are the cost; terat adds about 54 ms, 17% of the instant turn.
+- **zerostack sits between the two.** It starts in 6 ms and answers in 53 ms
+  directly; terat's roughly 27 ms is 34% of its instant turn. It is not the
+  smallest harness overhead measured here; fast-acp is.
+
+This fake endpoint deliberately pays no model latency. With a real model the
+added milliseconds are unchanged, but they are a small share of seconds per
+turn: `docs/feature-routes.md` has those rows. The wrapper matters most for
+fast-acp, repeated one-shot calls, and ACP clients that create sessions in a
+row. The suite's 80 ms instant-answer gate still guards the regression floor;
+the benchmark above is for seeing the size of each term, not for pass/fail.
+
+### Real requests
+
+Running the same script with no fake-endpoint override uses the real endpoint
+configured on this machine. Same prompt, empty thread and cwd, n=15 interleaved
+runs, 2026-12-22; `added` is now the median of each round's
+`through-terat - direct`, so shared model-latency drift cancels:
+
+| agent | direct median (min) | through terat median (min) | paired added | share |
+| --- | ---: | ---: | ---: | ---: |
+| fast-acp | 1006.60 ms (913.73) | 1139.92 ms (948.28) | +119.40 ms | 10% |
+| pi | 1449.69 ms (1221.51) | 1523.56 ms (1328.21) | +47.57 ms | 3% |
+| zerostack | 1258.19 ms (1179.69) | 1311.58 ms (1132.88) | +19.34 ms | 1% |
+
+Here the model wait is 1 to 1.5 seconds and individual requests move by hundreds
+of milliseconds. The unpaired medians alone can even reverse sign: an earlier
+n=9 real run had zerostack's through-terat median below its direct median. That
+is why the paired column is the useful one on a real endpoint, and why the
+absolute medians should be read as one sample, not a fixed promise. The fixed
+wrapper cost from the fake-endpoint table is still present; it is simply a small
+part of a real turn. The fast-acp gap is larger than its instant fixed cost and
+includes the extra prompt context terat sends through a real model; a single
+n=15 sample cannot separate those cleanly from router variance.
+
+### Verification after the task runner, skill and update route
+
+Re-run on 2026-12-22 after adding task records, idempotency, skill installation
+and `terat update` (fake endpoint n=15, then real endpoint n=15, then ACP quick
+prompt n=15 per backend):
+
+| fake endpoint | direct median | through terat median | paired added | share |
+| --- | ---: | ---: | ---: | ---: |
+| fast-acp | 5.36 ms | 27.05 ms | +21.70 ms | 80% |
+| pi | 281.78 ms | 350.07 ms | +67.13 ms | 19% |
+| zerostack | 51.74 ms | 82.64 ms | +30.72 ms | 37% |
+
+| real endpoint | direct median | through terat median | paired added | share |
+| --- | ---: | ---: | ---: | ---: |
+| fast-acp | 1007.09 ms | 1128.07 ms | +167.67 ms | 15% |
+| pi | 1523.65 ms | 1539.28 ms | +1.66 ms | 0% |
+| zerostack | 1279.88 ms | 1340.58 ms | +48.17 ms | 4% |
+
+The one-shot base is unchanged within the run-to-run variance above. The ACP
+task path is a separate cost: quick fake-agent prompts measured 189.42 ms direct,
+234.54 ms with tmux and 340.37 ms with Rex (medians, n=15), after the escaped-JSON
+fast path, single metadata read, duplicate-write removal and adaptive polling.
+Those timings include the nested agent startup and task-record I/O; real model
+latency still dominates. `test/bench-agents.sh` covers the one-shot rows;
+`test/check.sh` covers task semantics and the update/skill routes.

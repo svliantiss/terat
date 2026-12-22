@@ -157,6 +157,7 @@ cfg_dir=${XDG_CONFIG_HOME:-$HOME/.config}/terat
 state_dir=${TERAT_STATE:-${HOME:-.}/.terat}
 cfg_file=${TERAT_CONFIG:-$cfg_dir/settings}
 ghostty_key='keybind = ctrl+shift+i=text:\x1b[105;6u'
+skill_manifest=${TERAT_SKILL_MANIFEST:-${XDG_STATE_HOME:-${HOME:-.}/.local/state}/terat/skills-installed}
 
 add_keybind() {
 	[ -f "$ghostty_conf" ] || return 0
@@ -251,6 +252,164 @@ drop_rex() {
 	unset _terat_changed _line _res
 }
 
+skill_hash() {
+	cksum <"$1" 2>/dev/null | awk '{print $1 ":" $2}'
+}
+skill_manifest_line() {
+	[ -f "$skill_manifest" ] || return 0
+	awk -F '\t' -v p="$1" '$1 == p { line = $0 } END { if (line != "") print line }' \
+		"$skill_manifest" 2>/dev/null || :
+}
+skill_manifest_put() {
+	# $1 path, $2 installed hash, $3 backup or -, $4 placed (1/0)
+	mkdir -p "${skill_manifest%/*}" 2>/dev/null || :
+	skill_mtmp=$skill_manifest.tmp.$$
+	if [ -f "$skill_manifest" ]; then
+		awk -F '\t' -v p="$1" '$1 != p' "$skill_manifest" >"$skill_mtmp" 2>/dev/null || :
+	else
+		: >"$skill_mtmp"
+	fi
+	printf '%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" >>"$skill_mtmp"
+	mv "$skill_mtmp" "$skill_manifest" 2>/dev/null || rm -f "$skill_mtmp" 2>/dev/null
+}
+uninstall_skills() {
+	# Remove only files the installer actually placed and still owns. A
+	# modified skill is kept; backups are never deleted.
+	[ -f "$skill_manifest" ] || return 0
+	while IFS='	' read -r _sk_path _sk_hash _sk_backup _sk_placed || [ -n "${_sk_path:-}" ]; do
+		[ -n "${_sk_path:-}" ] || continue
+		[ "${_sk_placed:-}" = 1 ] || continue
+		if [ ! -e "$_sk_path" ]; then
+			:
+		elif [ "$(skill_hash "$_sk_path")" = "$_sk_hash" ]; then
+			rm -f "$_sk_path" 2>/dev/null
+			rmdir "${_sk_path%/*}" 2>/dev/null || :
+			say "removed skill $_sk_path"
+			if [ -n "${_sk_backup:-}" ] && [ "$_sk_backup" != '-' ] &&
+				[ -e "$_sk_backup" ]; then
+				say "kept backup $_sk_backup"
+			fi
+		else
+			say "kept modified skill $_sk_path"
+		fi
+	done <"$skill_manifest"
+	rm -f "$skill_manifest" 2>/dev/null
+	return 0
+}
+install_skills() {
+	[ -s "$tmp/skills/terat/SKILL.md" ] || {
+		say "terat skill is not in this release; skipping it"
+		return 0
+	}
+	_sk_src_hash=$(skill_hash "$tmp/skills/terat/SKILL.md")
+	skill_targets=''
+	if [ -n "${TERAT_SKILL_DIR:-}" ]; then
+		_old_ifs=$IFS
+		IFS=:
+		for _sk_root in $TERAT_SKILL_DIR; do
+			IFS=$_old_ifs
+			[ -n "$_sk_root" ] || continue
+			case $_sk_root in
+			/*) ;;
+			*) _sk_root=$(pwd)/$_sk_root ;;
+			esac
+			skill_targets="$skill_targets$_sk_root
+"
+			IFS=:
+		done
+		IFS=$_old_ifs
+	else
+		# Known user-skill roots. DSH on macOS uses Application Support; the
+		# XDG forms cover other installs. pi/claude/codex are installed only
+		# when their own config directory exists.
+		for _sk_root in \
+			"$HOME/Library/Application Support/gnts.dev/harness/skills" \
+			"$HOME/.config/gnts.dev/harness/skills" \
+			"$HOME/.local/share/gnts.dev/harness/skills"; do
+			case $_sk_root in
+			*Application\ Support*) _sk_base=${_sk_root%/skills} ;;
+			*) _sk_base=${_sk_root%/skills} ;;
+			esac
+			if [ -d "$_sk_root" ] || [ -d "$_sk_base" ]; then
+				skill_targets="$skill_targets$_sk_root
+"
+			fi
+		done
+		for _sk_root in "$HOME/.pi/agent/skills" "$HOME/.claude/skills" "$HOME/.codex/skills"; do
+			_sk_base=${_sk_root%/skills}
+			if [ -d "$_sk_root" ] || [ -d "$_sk_base" ]; then
+				skill_targets="$skill_targets$_sk_root
+"
+			fi
+		done
+		if [ -z "$skill_targets" ]; then
+			skill_targets="${XDG_DATA_HOME:-$HOME/.local/share}/terat/skills
+"
+		fi
+	fi
+	_installed_any=0
+	while IFS= read -r _sk_root; do
+		[ -n "$_sk_root" ] || continue
+		_sk_target_dir=$_sk_root/terat
+		_sk_target=$_sk_target_dir/SKILL.md
+		if [ ! -d "$_sk_target_dir" ]; then
+			mkdir -p "$_sk_target_dir" 2>/dev/null || {
+				say "could not create skill directory $_sk_target_dir"
+				continue
+			}
+		fi
+		_sk_old=$(skill_manifest_line "$_sk_target")
+		_sk_old_hash=$(printf '%s' "$_sk_old" | awk -F '\t' '{print $2}')
+		_sk_old_backup=$(printf '%s' "$_sk_old" | awk -F '\t' '{print $3}')
+		if [ -f "$_sk_target" ]; then
+			_sk_cur=$(skill_hash "$_sk_target")
+			if [ "$_sk_cur" = "$_sk_src_hash" ]; then
+				if [ -n "$_sk_old_hash" ]; then
+					[ -n "$_sk_old_backup" ] || _sk_old_backup=-
+					skill_manifest_put "$_sk_target" "$_sk_cur" "$_sk_old_backup" 1
+				else
+					say "terat skill already present at $_sk_target"
+				fi
+				_installed_any=1
+				continue
+			fi
+			if [ -n "$_sk_old_hash" ] && [ "$_sk_cur" = "$_sk_old_hash" ]; then
+				_sk_backup=${_sk_old_backup:--}
+			else
+				_sk_backup="$_sk_target.terat-backup"
+				if [ -e "$_sk_backup" ]; then
+					_sk_backup="$_sk_target.terat-backup.$(date +%Y%m%d%H%M%S)"
+				fi
+				_sk_n=1
+				while [ -e "$_sk_backup" ]; do
+					_sk_backup="$_sk_target.terat-backup.$(date +%Y%m%d%H%M%S).$_sk_n"
+					_sk_n=$((_sk_n + 1))
+				done
+				cp -p "$_sk_target" "$_sk_backup" 2>/dev/null || {
+					say "could not back up $_sk_target; skill not replaced"
+					continue
+				}
+				say "backed up existing skill to $_sk_backup"
+			fi
+		else
+			_sk_backup='-'
+		fi
+		cp "$tmp/skills/terat/SKILL.md" "$_sk_target" 2>/dev/null || {
+			say "could not install skill to $_sk_target"
+			continue
+		}
+		chmod 644 "$_sk_target" 2>/dev/null || :
+		skill_manifest_put "$_sk_target" "$(skill_hash "$_sk_target")" "$_sk_backup" 1
+		say "installed terat skill to $_sk_target"
+		_installed_any=1
+	done <<EOF
+$skill_targets
+EOF
+	if [ "$_installed_any" = 0 ]; then
+		say "no terat skill was installed; set TERAT_SKILL_DIR to a skills root"
+	fi
+}
+
 purge=0
 for arg in "${1:-}" "${2:-}" "${3:-}" "${0:-}"; do
 	[ "$arg" = "--purge" ] && purge=1
@@ -263,6 +422,7 @@ for arg in "${1:-}" "${0:-}"; do
 			"$bindir/terat-trace.awk" "$bindir/terat-trace.js" \
 			"$bindir/terat-hints.zsh" "$bindir/terat-correct.zsh"
 		drop_rex
+		uninstall_skills
 		# The conversations and the settings are the user's, not the program's.
 		# Uninstall keeps both by default and says where they are; --purge is the
 		# explicit request to delete them. Neither path ever rm -rf's a parent: an
@@ -331,6 +491,11 @@ if [ -n "$want_hints" ]; then
 	[ -n "$want_hints" ] || say "terat hints are not in this release; skipping them"
 fi
 
+spin_start 'downloading terat skill'
+mkdir -p "$tmp/skills/terat" 2>/dev/null || :
+try_get skills/terat/SKILL.md >"$tmp/skills/terat/SKILL.md" 2>/dev/null || :
+spin_stop
+
 spin_start 'checking the download'
 head -n 1 "$tmp/terat" | grep -q '^#!/bin/sh' ||
 	die "the download is not terat; check $base"
@@ -359,6 +524,7 @@ if [ -n "$want_hints" ] && [ -s "$tmp/terat-hints.zsh" ]; then
 	mv "$tmp/terat-hints.zsh" "$bindir/terat-hints.zsh"
 fi
 spin_stop
+install_skills
 # The extension was called terat-correct.zsh before it was called hints. An
 # upgrade left that file in place, sourced by a .zshrc line this installer used
 # to ignore, so two copies loaded every prompt. Removing it is the other half of

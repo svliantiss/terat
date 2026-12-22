@@ -58,6 +58,11 @@ same way, measured with a stub agent:
 **The protocol is already done.** What is missing is only the transport, and a
 transport is a much smaller thing than a daemon.
 
+Chaining sessions across hosts is client-side too: run one `terat acp` on each
+host and feed the previous answer (and any artifact) into the next
+`session/prompt` yourself. terat has no machine-to-machine routing and keeps no
+pipeline state; see `README.md` and `docs/automation.md` for the client loop.
+
 ## The one finding that decides the design
 
 Before the transport, the security question, because it changes what the

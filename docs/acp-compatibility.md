@@ -22,8 +22,9 @@ $ uvx --from git+https://github.com/agentclientprotocol/acp-tck@v0.5.0 \
 1 failed, 68 passed, 81 skipped
 ```
 
-That run predates the MCP fix below: `ACP-SESSION-004`, the **advisory** MCP
-test, was the single failure. The 81 skips are almost entirely
+That run predates the MCP fix below and the asynchronous-turn, mux and worktree
+changes: `ACP-SESSION-004`, the **advisory** MCP test, was the single failure.
+The 81 skips are almost entirely
 capability-gated: the kit only runs a test when the agent advertises the
 capability. That is the honest way to be compatible — an agent that claims less
 is tested on less, and never on a promise it did not make.
@@ -66,9 +67,9 @@ context*, so `test/check.sh` is where that is asserted.
 | Method | State |
 | --- | --- |
 | `initialize` | returns protocol v1, honest capabilities |
-| `session/new` | requires `cwd`; offers model + agent selectors |
-| `session/prompt` | streams `user_message_chunk` → `agent_message_chunk` → `stopReason` |
-| `session/cancel` | interrupts a running turn, returns `stopReason: "cancelled"` |
+| `session/new` | requires `cwd`; offers model + agent selectors; reports `_meta.terat` workspace/mode/branch/node/agent/model |
+| `session/prompt` | creates one task and runs it asynchronously; busy session returns `-32000` with `data.code=session_busy`; results carry `_meta.terat` task id/status/node/agent/model/workspace/branch |
+| `session/cancel` | interrupts that session's running turn only, returns `stopReason: "cancelled"`; other sessions continue |
 | `session/set_config_option` | per-session model and `_agent`, validated against what was offered |
 | `session/set_mode` | accepts `ask`; also accepts a stray `modelId` the reference client sends |
 | `authenticate` / `logout` | acknowledged; configuration is `terat set` |
@@ -82,12 +83,32 @@ advertised:
 | --- | --- |
 | `fs/read_text_file`, `fs/write_text_file` | the agent's own tools read files; a bridge that also read them would be a second, silently different view |
 | `terminal/*` | the answer is produced by one process; the bridge is not a terminal host |
-| `session/load`, `session/resume`, `session/list`, `session/delete`, `session/close` | no session store. terat's thread is the scrollback, not a database |
+| `session/load`, `session/resume`, `session/list`, `session/delete`, `session/close` | no load/cleanup API. Task records and state are files on disk, but the ACP session itself is not reattached |
 | MCP for the other agents | only `pi` and `claude` take MCP servers per run. The field is no longer dropped for those two; the rest get a line on stderr instead of a silent no-op |
 | `session/request_permission` | no permission surface to raise: terat asks, the agent decides |
 
 `loadSession: false`, `promptCapabilities: {}`, `sessionCapabilities: {}` — the
 empty objects mean "none advertised", which is what the schema says they mean.
+
+### Task semantics on disk
+
+`session/prompt` is a tiny task runner, not just a turn: each prompt has a
+stable `t_...` id and a record under
+`${XDG_STATE_HOME:-$HOME/.local/state}/terat/sessions/<sid>/tasks/<task_id>/`
+with `request`, `status` (`in_progress|completed|failed|cancelled`), `out`,
+`err`, `rc` and `meta` (`node`, `agent`, `model`, `workspace`, `branch`,
+`error_code`). Results add `_meta.terat` with the same fields; errors carry the
+metadata in `data` plus `code`. A new process marks stale `in_progress` tasks
+`failed` with `error_code=interrupted`, keeping their logs. Partial `out`/`err`
+are kept on failure or cancel.
+
+Prompt `params._meta.terat.idempotencyKey` is optional. A retry with the same key
+returns the running task when it finishes, returns the existing completed/
+cancelled/failed result after completion, and returns
+`data.code=idempotency_conflict` for a different prompt body. The map is
+`idempotency/<key> -> <task_id>` with a 24h mtime TTL. A second prompt on a busy
+session gets `session_busy`; cancelling is idempotent and leaves the session and
+worktree.
 
 ### Error codes are the spec's, not approximations
 
@@ -102,6 +123,7 @@ This is where a bridge quietly breaks clients. Measured:
 | unknown method | `-32601`, naming the method |
 | unreadable frame | `-32700` |
 | agent failed | `-32000`, carrying the agent's own first lines |
+| prompt sent to a session with an active turn | `-32000`, `"session already has an active prompt"`, `data.code=session_busy` |
 
 A client distinguishes a stale session from its own mistake by those codes alone.
 
@@ -162,30 +184,55 @@ A key supplied by environment lands in the *generated* agent config under
 | Property | Measured |
 | --- | --- |
 | exits when stdin closes | yes, code 0 |
+| active turns when stdin closes | cancelled, their mux sessions destroyed; no orphan `terat-*` sessions |
 | leaves temp files behind | no (`mktemp -d`, removed by `trap` on EXIT/INT/TERM) |
 | writes to stderr | no |
 | survives a malformed frame | yes, replies `-32700` and continues |
-| concurrent sessions in one process | yes, `sess_N` keyed independently |
+| concurrent sessions in one process | yes, one active turn per session; different sessions overlap |
 
-### The honest limitation: turns are serial
+### Concurrency, cancellation and workspaces
 
-One `terat acp` process runs **one turn at a time**. Measured: two 4-second turns
-in two different sessions took **9 seconds**, not 4.
+The main loop parses and dispatches; each accepted `session/prompt` starts a
+background turn with its own request id, so turns in different sessions overlap.
+The turn worker does not read stdin. `test/check.sh` proves overlap with a
+barrier both agents must observe, and checks that each reply carries the right
+id and session id.
 
-This is not a bug, it is the shape. The question is asked of one subprocess and
-the answer is awaited. Consequences an infra user must plan for:
+Consequences an infra user must plan for:
 
-- **A slow turn blocks every other session in that process.** If you run a
-  multi-session server, run **one process per concurrent user**, not one shared
-  process.
-- **Cancel is per session**, measured: with `sess_1` running, a `session/cancel`
-  naming `sess_2` leaves `sess_1` to finish with `end_turn`. That was a real bug
-  until it was measured — the poll killed whichever turn was running, regardless
-  of which session the cancel named, which is exactly what a session id exists to
-  prevent.
-- A client still waits for the turn ahead of it, because turns are serial.
-- This is why the bridge is small: making turns concurrent is a supervisor's job,
-  and a supervisor is what a container orchestrator already is.
+- **One turn per session.** A second prompt to the same session while it is busy
+  returns `-32000 "session already has an active prompt"` with
+  `data.code=session_busy` and leaves the active task alone. A client that wants
+  to overlap two questions in one session needs two sessions (or two processes);
+  a retry with the same `_meta.terat.idempotencyKey` waits for the active task.
+- **Cancel is per session.** With `sess_1` and `sess_2` both active, a
+  `session/cancel` naming `sess_2` ends only `sess_2` with
+  `stopReason: "cancelled"`; `sess_1` finishes normally. The per-turn mux name is
+  `terat-<sessionId>-<turn>`, so cleanup cannot kill the wrong turn.
+- **Closing stdin cancels in-flight turns.** A piped client must keep stdin open
+  until the responses it needs have arrived. The `terat acp` process kills active
+  turns and removes their mux sessions on EOF, INT and TERM; no orphan `terat-*`
+  tmux or Rex sessions are left behind.
+- **Turn limits and muxes.** `TERAT_TURN_TIMEOUT` (or `turn_timeout`) bounds a
+  turn and returns an ACP error after killing it. `mux` / `TERAT_MUX` selects
+  `direct` (default background child), `tmux`, or `rex`; each backend is covered
+  by the same fake-agent tests in `test/check.sh`.
+- **Workspaces.** `workspace_mode=worktree` allocates a Git worktree per session
+  under `TERAT_WORKTREE_ROOT` with branch `terat/<sessionId>`, runs there, and
+  reports `_meta.terat.workspace` / `workspaceMode`. A non-Git cwd or a failed
+  `git worktree add` falls back to cwd with `workspaceMode: "cwd"` and no
+  half-created worktree. Worktrees and branches remain by default;
+  `TERAT_WORKTREE_KEEP=0` removes them on exit.
+- **Chaining is client-side.** terat has no pipeline store or cross-host
+  routing; each host runs its own `terat acp`. The turn's final
+  `agent_message_chunk` is emitted before its response, so a client can match
+  the response id, read the chunk, and pass that text into a later session's
+  prompt. A session keeps its workspace, thread, agent, and model across
+  sequential prompts; a different session starts with an empty thread and
+  consumes earlier artifacts through `resource_link` attachments. A
+  cancelled/timed-out turn's agent is killed before the response and leaves no
+  answer in that thread, and the session accepts later prompts. `test/check.sh`
+  drives this chain with a fake agent across all three mux backends.
 
 ### Agent selection at runtime
 
@@ -204,6 +251,13 @@ session on the saved agent.
 Verified: one process, `pi` answers, client switches, `opencode` answers — both
 `end_turn`. So a dev can compare two harnesses on one question without restarting
 anything.
+
+The model list behind that selector is fetched once per ACP process per endpoint
+and reused for every `session/new`, and the request carries the configured key
+(an authenticated router used to answer 401, leaving the picker with only the
+saved model). The selector merges the fetched models with the current model
+without dropping or corrupting either side. `TERAT_URL`, `TERAT_KEY` and
+`TERAT_MODEL` override the settings file in ACP as they do in one-shot mode.
 
 ### Adding an agent (the OSS path)
 
@@ -236,8 +290,8 @@ config switch entirely. It is for testing a command.
 | Spec-correct error codes? | **yes**, all seven in use, measured |
 | Runs on a bare box? | **yes** — `sh` + `awk`, no interpreter |
 | Configurable with no writable disk? | **yes** — three env vars |
-| Concurrent turns? | **no** — one turn at a time, by design. Scale with processes |
-| Session persistence? | **no** — in-memory; terat's thread is the scrollback |
+| Concurrent turns? | **yes per session** — different sessions overlap; a busy session gets `-32000` with `data.code=session_busy`; one active task per session |
+| Session persistence? | **task records only** — sessions/tasks/state files persist on disk, but no `loadSession`/resume API |
 | MCP client? | **no** — the agent's own MCP config applies |
 
 **Verdict on compatibility:** compatible with the protocol it claims, and
@@ -245,10 +299,12 @@ deliberately incompatible with the parts it cannot honestly serve. The one gap a
 client cannot work around is MCP; everything else is either implemented or
 explicitly refused.
 
-**Verdict on infra flexibility:** it is a good fit for *one agent per process* —
-unchanged from a laptop to a read-only container — and the wrong tool for a
-multi-tenant server that needs many concurrent turns in one process. Run more
-processes.
+**Verdict on infra flexibility:** it is a better fit for a multi-session flow
+than the earlier serial bridge: independent sessions overlap, cancel is isolated,
+and optional tmux/Rex muxes and per-session worktrees make turn lifecycle and
+workspace isolation explicit. It is still not a multi-tenant server (no
+authentication, persistent sessions or permission surface); add those with a
+supervisor or an ACP client that provides them.
 
 ---
 
@@ -264,5 +320,5 @@ uvx --from git+https://github.com/agentclientprotocol/acp-tck@v0.5.0 \
 sh test/check.sh
 ```
 
-`terat` is one file. The bridge is about 407 lines of it, and its JSON helper is
-embedded rather than shipped beside it.
+`terat` is one file. The ACP bridge, turn workers and mux helpers are embedded
+rather than shipped beside it, and its JSON helper is embedded too.

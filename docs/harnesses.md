@@ -22,6 +22,27 @@ scattered through the run, is the version that rots.
 `fast-acp -p` reads the question on stdin, so it has no `{}` placeholder;
 terat passes the prompt through stdin and keeps argv free of it.
 
+### Non-interactive capabilities differ
+
+The harnesses do not have the same tools or permission model when no person is
+at a terminal. In terat's one-shot probes:
+
+- `pi` created files and ran tests inside the working directory.
+- `fast-acp` ran with `FAST_ACP_ALLOW=1`, so reads and in-workspace writes were
+  allowed, but some commands still returned fast-acp's approval refusal ("that
+  needs your approval: it can change the machine" or a more specific policy
+  message). With no approval UI in terat, the agent could report in its answer
+  that its writes/tests were blocked; on another task it could create files but
+  not run the test it wanted.
+
+That is a limitation, not a silent success. `terat` does not answer
+`session/request_permission`; a turn either stays inside the harness's own
+non-interactive policy or receives a refusal. A nonzero harness exit becomes a
+JSON-RPC error (first stderr lines included), while an agent that exits 0 after
+an internal tool refusal can only report the block in its text. Choose an agent
+whose policy fits the task (`pi` for write/test workflows in these probes), or
+use fast-acp through a client that implements its ACP permission requests.
+
 Thinking level is the one setting only two agents have: `pi` takes
 `--thinking <level>` (off, minimal, low, medium, high, xhigh, max) and `codex`
 takes `-c model_reasoning_effort=<level>`, where terat maps `off` to `minimal`

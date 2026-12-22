@@ -23,7 +23,8 @@ person types `\/`. That is the whole reason this document exists.
 ## The shape that works
 
 One `terat acp` process per **flow**, not per question, and not one per app.
-Within it: one session per step, or one session reused, sequentially.
+Within it: one session per step, or one session reused. Sessions can be
+sequential, or several can be in flight at once.
 
 ```
 spawn terat acp
@@ -31,26 +32,100 @@ spawn terat acp
   session/new  (cwd)  → sess_1
   session/prompt      → notifications … stopReason
   session/prompt      → notifications … stopReason      (same session: has history)
-  close stdin         → exit 0
+  close stdin         → exit 0, after active turns are cancelled
 ```
 
-Measured: two turns in one session take 2.30 s and 4.60 s of wall clock in
-sequence, and turn 2 receives turn 1's exchange in its prompt. Turn 1's answer is
-in the history section, so a flow can build on it without resending it.
+Turn 2 in the same session receives turn 1's exchange in its prompt. Turn 1's
+answer is in the history section, so a flow can build on it without resending
+it. A different session has its own empty thread; there the client extracts
+turn 1's answer and includes it in the next prompt (below). Keep stdin open
+until the replies you need have arrived: closing it cancels any turn still
+running.
+
+## Chaining two sessions
+
+The pipeline is client code. terat has no routing or orchestration logic, and
+there is no machine-to-machine routing inside it: each host runs its own
+`terat acp` and the client connects to each host. One client loop, local or
+remote, looks like this:
+
+```
+initialize
+s1 = session/new {cwd: hostA/repo}          # capture _meta.terat.workspace
+    set_config_option(s1, _agent/model)     # optional, per session
+id1 = session/prompt(s1, "review the change")
+    collect agent_message_chunk(s1) until response(id1)
+    end_turn -> answer1 is that chunk's text
+    cancelled -> stop; error -> stop or retry as the flow decides
+s2 = session/new {cwd: hostB/repo, mcpServers: [...]}
+id2 = session/prompt(s2, [
+         {type:"text", text:"Address this review:\n" + answer1},
+         {type:"resource_link", uri:"file://" + workspace1 + "/review.md"}
+      ])
+    collect agent_message_chunk(s2) until response(id2)
+```
+
+Rules that matter when building the loop:
+
+- **Match responses by `id`; collect chunks by `sessionId`.** `session/update`
+  notifications carry the session id and no request id. A successful turn emits
+  its one `agent_message_chunk` *before* the response with the matching id, so
+  waiting for the response also guarantees the answer text is present.
+- **Pass the answer as text, JSON-escaped.** Use the content of the final
+  `agent_message_chunk` and put it in the next prompt's `text` block. Multi-line
+  and large prompts are carried in the request/runner files, not shell
+  arguments, so quoting and backend muxes do not mangle them.
+- **Sessions are independent.** Prompting `s1` again later keeps its workspace,
+  thread, agent, and model; a second prompt to the same session must wait for
+  the first response (the busy session is refused with `-32000` and
+  `data.code=session_busy`; retry with the same `_meta.terat.idempotencyKey` to wait
+  for the active task). Another session can run concurrently.
+- **Carry artifacts explicitly.** A file written by stage 1 is not magically in
+  stage 2's thread or worktree. Attach it with a `resource_link` whose `uri` is
+  an absolute local `file://` path (use the workspace reported for `s1`), or
+  include its content in the text. MCP servers are attached at session creation
+  and apply to that session's prompts.
+- **Cancellation and failure are per turn.** `session/cancel` returns
+  `stopReason: "cancelled"`; a failed agent or timeout returns a JSON-RPC
+  error (no `stopReason`). The next prompt to the same session is accepted, and
+  other sessions keep running. A cancelled/timed-out agent is killed and does
+  not append an answer to the thread.
+- **One `terat acp` per host.** Nothing in terat forwards a prompt to another
+  machine; a client that wants host A's answer to drive host B opens a second
+  process there and sends the text itself.
+
+`test/check.sh` contains a fake-agent client loop over a FIFO that performs
+this chain (including the attachment, a same-session follow-up, cancel, and a
+failed turn) for `direct`, `tmux`, and `rex`.
 
 ## The limit that decides your architecture
 
-**Turns are serial, and they do not run in the background.** A second
-`session/prompt` sent while one is in flight is not rejected — it is serviced
-after the first, so it looks like a hang in the second session:
+**Each session runs one turn at a time, and turns run in the background.** A
+prompt to a *different* session starts immediately; a prompt to the *same*
+session while its turn is active is refused rather than queued:
 
 | Sent | Result |
 | --- | --- |
-| two `session/new`, then two prompts | both `end_turn`, but strictly in order (2 s then 4 s) |
-| prompt, then `session/cancel` 0.4 s later | `stopReason: "cancelled"` at 0.59 s |
+| two `session/new`, then prompts to both | both `end_turn`; the two agents are in flight at once (`test/check.sh` checks this with a barrier) |
+| a second prompt to a busy session | JSON-RPC error `-32000 "session already has an active prompt"` with `data.code=session_busy`; the active turn is undisturbed |
+| `session/cancel` naming one session | only that session's turn ends `stopReason: "cancelled"`; another session's turn continues |
+| close stdin while a turn is active | active turns are cancelled and their mux sessions are destroyed |
 
-So **concurrency is one process per concurrent step**, not one process with many
-sessions in flight. The prompt that blocks is the one that costs you minutes.
+A client that sends work to different sessions can use one process; a client
+that must overlap two questions in the same session needs two sessions or two
+processes. `TERAT_TURN_TIMEOUT` puts a deadline on a turn, and `mux` /
+`TERAT_MUX` selects `direct` (default), `tmux`, or `rex` for the per-turn
+process. The mux session name is `terat-<sessionId>-<turn>`, so cancel and
+cleanup are isolated per turn.
+
+`workspace_mode=worktree` (`TERAT_WORKSPACE_MODE=worktree`) makes each
+`session/new` allocate a Git worktree under `TERAT_WORKTREE_ROOT` (default
+`~/.local/state/terat/worktrees`) with branch `terat/<sessionId>`, and the
+worker runs there. The actual path is returned in
+`_meta.terat.workspace` with `_meta.terat.workspaceMode`; a non-Git cwd or a
+failed worktree creation falls back to `cwd` and reports that. Worktrees are
+kept by default; `TERAT_WORKTREE_KEEP=0` removes them (and their branches) on
+exit.
 
 ## No streaming: the answer arrives in one chunk
 
@@ -107,6 +182,8 @@ Integer and string ids are both echoed with their type intact, so either works.
 | `TERAT_URL`, `TERAT_KEY`, `TERAT_MODEL` | config with no settings file |
 | `TERAT_CMD` | override the agent command outright — how flows substitute fixtures |
 | `TERAT_THREAD` | the conversation file; set it per flow to isolate runs |
+| `TERAT_MUX`, `TERAT_TURN_TIMEOUT` | per-turn mux backend (`direct`, `tmux`, `rex`) and deadline in seconds |
+| `TERAT_WORKSPACE_MODE`, `TERAT_WORKTREE_ROOT`, `TERAT_WORKTREE_KEEP` | per-session Git worktrees and whether to keep them |
 
 Measured: it handshakes under a bare `env -i`, needing no Node, Python or SDK.
 
@@ -121,7 +198,7 @@ out=$(terat 'summarise the failing tests')
 terat "given this, which is one flake? $out"
 ```
 
-Independent steps in parallel — separate processes, since turns are serial:
+Independent steps in parallel — separate processes, each with its own thread:
 
 ```sh
 for svc in api web db; do
@@ -131,7 +208,9 @@ wait
 ```
 
 Each parallel step needs its own `TERAT_THREAD`; sharing one file interleaves the
-records, measured by running three at once and reading what landed.
+records, measured by running three at once and reading what landed. In ACP, one
+process can carry several sessions; each gets its own temporary thread file, and
+prompts to different sessions run concurrently.
 
 From an app, in ACP rather than the CLI, use one process per flow and one session
 per step.
@@ -141,11 +220,12 @@ per step.
 | Wanted | Status |
 | --- | --- |
 | stream tokens as they are generated | no — one chunk at the end |
-| run several sessions concurrently in one process | no — serial turns |
-| resume a session in a new process | no — no session store (`session/load` is `-32601`) |
+| run several sessions concurrently in one process | yes — one active turn per session; prompts to different sessions overlap |
+| run two turns at once in the same session | no — `-32000` with `data.code=session_busy`; retry with the same `_meta.terat.idempotencyKey` waits for the active task |
+| resume a session in a new process | no — no `session/load`; task records/state persist on disk, and stale in-progress tasks are marked `failed` with `error_code=interrupted` |
 | accept an image-only prompt | no — `-32602 "no text content in prompt"` |
 | raise a permission request | no — `session/request_permission` is not implemented |
-| connect MCP servers named by the client | no — accepted and ignored |
+| connect MCP servers named by the client | partial — `pi` and `claude`; the others warn |
 
 `session/load` being absent is the one that shapes a long-running flow: a flow
 that spans processes must carry its own state, because the conversation lives in

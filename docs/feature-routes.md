@@ -7,12 +7,18 @@ the gitignored `research.local/bench/results-2026-12-21/`. The conclusions about
 what is cheap and what is not do not depend on the exact day's model speed; the
 individual millisecond numbers do.
 
+A newer microsecond-timed direct-versus-terat comparison with fast-acp, pi and
+zerostack is in `docs/speed.md` (2026-12-22). Its absolute floors are lower
+because that harness does not pay for two `date` forks per sample; the
+real-model conclusions below are unchanged.
+
 ## Short answer
 
 **zsh is not the general bottleneck.** A one-shot `terat 'question'` never
 starts zsh. It runs `terat`, which forks the harness. The measured harness floor
-on an instant endpoint is 9 ms for fast-acp alone and 28 ms through terat. zsh
-is only the interactive ask mode: a new terminal pays about 19 ms to source
+on an instant endpoint is about 5 ms for fast-acp alone and 27-29 ms through
+terat with a microsecond timer (9 ms and 28 ms in the older date-timed run).
+zsh is only the interactive ask mode: a new terminal pays about 19 ms to source
 `terat.zsh` (bare zsh is about 8 ms), and the first normal command after that
 paid 31 ms for source plus relay in the last paired measurement. That is a
 fixed terminal-start cost, not a per-question one, and it is lost in a real
@@ -176,16 +182,17 @@ non-retrying fast-acp forces the user to run the whole question again.
   the second contained only the system message and the new user text, with no
   first turn. So a second prompt in a fast-acp ACP session currently has no
   conversation history and no session-bound working directory.
-- terat's ACP server does key sessions independently and honours `cwd`; its
-  turns are serial by design. Its conversation state is the per-session thread
-  file, not a database.
+- terat's ACP server does key sessions independently and honours `cwd`; turns
+  now run asynchronously per session, so different sessions can overlap while a
+  busy session refuses another prompt. Its conversation state is the per-session
+  thread file, not a database.
 
 ## The waterfall, angle by angle
 
 | angle | measured size | can it explain zerostack being faster? |
 | --- | --- | --- |
 | interactive zsh source | 18.9 ms for `terat.zsh`, 8.1 ms for bare zsh; 31 ms source+relay | No. One-shot never starts zsh; at most about 20 ms once per terminal, against seconds per question. |
-| process and wrapper | fast-acp 9 ms direct, 28 ms through terat; zerostack 55 ms direct, 79 ms through terat | No. fast-acp is lighter at both layers. |
+| process and wrapper | fast-acp ~5 ms direct, ~24 ms through terat; pi ~269/~325 ms (its own boot is ~189 ms); zerostack ~53/~80 ms (2026-12-22, microsecond timer) | No. fast-acp is lighter at both layers; pi is dominated by its own startup, not terat. |
 | HTTP setup and connection | one client per process; one reused connection across ACP prompts | No. Both use one endpoint call per turn; a new connection is milliseconds, not seconds. |
 | prompt and tool schema | fast-acp 1.3 KB system + 1 tool; zerostack 13.3 KB system + 13 tools | No. zerostack is heavier. It can win only if caching makes the prefix cheap and its tools save a turn. |
 | model wait, first token and full reply | 1.5 to 3.5 s per call in these rows, with a long tail to 17 s | **Yes, the main term.** Router/load/model variance, not our code. |

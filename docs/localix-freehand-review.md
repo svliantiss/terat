@@ -1,0 +1,139 @@
+# localix-cli and Freehand: what they are, and where terat fits
+
+Read on 2026-12-22. These are two full **agent harnesses**: each owns the loop,
+the model call, the tools and the session. Terat is a different layer: it wraps
+whichever harness you already have, gives it terminal ergonomics and speaks ACP
+to editors. That difference matters before any feature table: a harness can be
+better or worse than another harness, but it is not a drop-in replacement for a
+wrapper, and terat is not a competitor in the Freehand benchmark unless
+terat + some harness is the thing being benchmarked.
+
+Sources: [localix-cli](https://github.com/localixai/localix-cli) (README, `docs/tools.md`,
+`docs/modes.md`, `ARCHITECTURE.md`, 0.12.0 at the time of reading) and
+[Freehand](https://github.com/microsoft/FreeHand) (README, `docs/usage.md`,
+`docs/acp.md`, `docs/security.md`, `src/freehand/prompt.md`,
+[project page](https://microsoft.github.io/FreeHand/), paper
+[arXiv:2612.02442](https://arxiv.org/abs/2612.02442), alpha 0.1.6 at the
+time of reading). Their numbers and benchmark claims below are theirs, not
+reproduced here; I did not install or benchmark either.
+
+## At a glance
+
+| | localix `llx` | Freehand | terat |
+| --- | --- | --- | --- |
+| Kind | Full coding-agent harness | Full coding-agent harness | Wrapper, terminal ask mode and ACP bridge |
+| Runtime and install | One Rust binary, 3.8 MB, no daemon | Python 3.12 through `uv`; installer installs `uv`; optional desktop/web | One `sh` + `awk` script and a zsh file; no Python/Node/build; needs an installed agent |
+| Model loop and tools | Own loop; `bash`, `apply_patch`, `ask`, `agents`, `jobs`, optional `result` with `--schema` | Own loop; one `bash` tool, model sets timeouts, model edits its own transcript | None; the selected harness provides the loop, tools and policy |
+| Prompt/context philosophy | Prescriptive enough to be a complete product: tools, modes, context, skills, plugins; recent designs spend effort on cache and context | "Bitter lesson": ~200-word descriptive prompt, no workflow; one bash tool; model manages its own context and sees a meter | Injects question plus cwd listing, shell history, screen output and attachments into the harness prompt; no meter, no context-editing model, no compaction |
+| Safety | OS sandbox by default (Seatbelt / Landlock), rules and approval modes; `plan`/`bypass`; keys kept out of commands; container/CI guidance | No sandbox and no approval prompt by design; trust only controls whether project instructions load; container/VM recommended for untrusted code | No sandbox of its own; inherits whatever the wrapped harness does; should be documented as such, not sold as a sandbox |
+| Interfaces | Terminal TUI, ACP v1/v2, GitHub Action / `llx exec` with JSON events and exit codes, plugins, parallel agents/jobs | Terminal, browser UI, desktop app (beta), ACP v1 with streaming and session load, sessions/fork/undo, MCP, skills | One-shot prompt, zsh ask mode with prefill and history, ACP v1 server; async per-session turns, worktrees and client-side session chaining; no desktop/web |
+| ACP details | v1/v2, child agent sessions, local/remote MCP; no daemon | v1; streams text/reasoning/tools/output, `session/load`, client MCP; no model/mode selectors, no permission layer | v1; whole final answer per turn (no progressive ACP stream yet), persisted task records and idempotent prompt retries, MCP via pi/claude; no load API |
+| Maturity and licence | MIT, 0.12.0, small lab | MIT, Microsoft Research, alpha 0.1.6, funded by a paper and a large community; 601 open issues at reading | MIT, small dependency-free tool; deliberately narrow |
+| Speed evidence | Vendor: 9.5 ms ready-to-type, 23 MB at rest, 3.8 MB on disk (M5, no model call; Linux unmeasured) | Paper compares task score/cost/time with Codex, Claude Code, Gemini CLI, OpenCode, Pi and DeepSeek Harness; no startup figure in the README | Our measurements: n=15 fake-endpoint one-shot medians, fast-acp direct 4.89 ms / through terat 23.89 ms; pi 269.39 / 325.36 ms; zerostack 53.37 / 79.64 ms; real endpoint adds model wait and variance (`docs/speed.md`) |
+
+The speed figures are not apples to apples: llx's 9.5 ms is an interactive
+startup with no model call, Freehand's paper measures complete tasks, and terat's
+numbers above are one-shot turns that include the agent's own startup and turn
+against an instant fake endpoint. The honest comparison is structural, not a
+single millisecond number.
+
+## What each project gets right
+
+**localix-cli** is the closest thing here to a small, rigorous systems product.
+Its README and architecture are unusually explicit about limits and budgets:
+one binary, no daemon, a 5 MiB release budget, tests for dependency direction,
+and measured footprint against larger agents. Its safety model is real, not an
+afterthought: sandbox by default with a documented `escalate` path, allow/deny
+rules that are not read from the repository, and explicit `plan`/`bypass` modes.
+The five-tool surface plus `ask`, `agents` and `jobs` covers practical work
+without a giant fixed tool menu. CI is a first-class consumer (`llx exec`, exit
+codes, JSON Schema output), not a bolted-on mode.
+
+**Freehand** has the sharpest thesis: for frontier models, harness presets that
+help weak models become a cage. Its prompt is seven short paragraphs, it exposes
+only bash, and it lets the model edit the transcript, set timeouts and see its
+own meter. That is a direct challenge to any wrapper that injects automatic
+context on every question. The human-facing side is also complete: sessions,
+resume, fork, undo, streaming ACP, web and desktop. The paper's explicit result
+that lower-tier models do *worse* under Freehand is a useful honesty signal:
+"less harness" is a bet on model strength, not a universal win.
+
+## Where terat actually differs
+
+Terat's advantage is not that it has a better agent loop — it has none. It is:
+
+- **Bring-your-own-agent.** One front end for pi, Claude, Codex, OpenCode,
+  zerostack, dsh, fast-acp and custom commands; switching agents or models does
+  not require adopting that agent's UI. llx and Freehand are themselves possible
+  backends, though neither is a built-in agent in terat today (they would go
+  through `TERAT_CMD` or the existing add-an-agent path, untested here).
+- **Terminal ask mode.** The zsh integration prefills answers, shares shell
+  history, handles `!cmd` and attachments, and stays out of a normal terminal's
+  way. Neither llx nor Freehand offers that particular interaction; they offer
+  their own TUI.
+- **A tiny dependency floor.** `sh` + `awk`, no Python or Rust toolchain, works
+  in a bare container or over SSH. Freehand's install pulls `uv` and Python;
+  llx needs a Rust-built binary for the platform. That is a real deployment
+  difference, not nostalgia.
+- **An ACP bridge and client-side orchestration.** Different sessions can use
+  different agents/models, run concurrently, chain answers and use isolated
+  worktrees while the client owns the pipeline. This is useful when a team
+  already has ACP clients and multiple harnesses; it is not a replacement for a
+  harness's own tools or context management.
+
+Its weak points against these two are equally clear:
+
+- **No sandbox or approval gate of its own.** llx offers a default sandbox and
+  an explicit gate; Freehand at least documents "no sandbox" loudly and points
+  at containers. Terat should not imply safety it does not provide; saying
+  "the wrapped agent decides" is accurate, but users need that stated up front.
+- **ACP is behind.** Both rivals stream progressive text through ACP; Freehand
+  also replays sessions with `session/load` and isolates client MCP; llx advertises
+  v1/v2 plus child sessions and MCP. Terat's own docs already list progressive
+  ACP output and session persistence as gaps. If editors are a priority, this is
+  a more important gap than another backend.
+- **No session UI, meter, undo or subagents.** Those belong to harnesses. Terat
+  should not build them all just to match a feature table; it should make sure
+  its wrapper makes the chosen harness's features reachable.
+- **Context injection is unconditional.** The thread, cwd listing, screen output
+  and attachments are added on every question. Freehand's thesis and our own
+  real-endpoint result (fast-acp +119 ms paired, including extra prompt context)
+  suggest this is worth measuring and making configurable rather than assuming
+  more context always helps.
+
+## What I would take from them
+
+1. **Stay a wrapper, not a harness.** The market has capable full harnesses;
+   terat's distinct value is terminal/ACP ergonomics over whichever one you
+   choose, with a tiny deployment footprint. Competing on tools, sandbox and
+   desktop UI would be a different product with much more surface to defend.
+2. **Make context injection selectable and measurable.** Keep thread/history
+   available, but test a minimal prompt mode against frontier models. Freehand
+   is the strongest evidence that "give the model less" can win on both score
+   and cost; terat's automatic context may be the opposite bet.
+3. **Prioritise ACP streaming and session continuity.** It is the one place
+   where both rivals are clearly ahead inside terat's own stated interface.
+4. **Add llx and Freehand as verified backends, or state why not.** Both have
+   headless modes (`llx exec`, `freehand -p`) and ACP servers; they can already
+   run directly in an editor. Terat should either be the best way to launch
+   them from a terminal and chain them, or be clear that its ACP bridge is for
+   agents that lack one.
+5. **Adopt localix's evidence discipline.** Publish reproducible tests and
+   budgets for terat's own overhead, and never compare wrapper latency with a
+   harness's full task time or startup time as if they were one metric. The
+   benchmark work in `docs/speed.md` follows that direction.
+6. **Do not copy Freehand's no-sandbox default** or localix's full plugin/CI
+   surface into terat. Copy the clarity: say what terat does not protect, and
+   let the harness provide the sandbox/approval semantics.
+
+## Bottom line
+
+Against **localix-cli**, terat is lighter to deploy and better at being a
+universal terminal/ACP front end, but it has far less built-in agency and no
+security boundary of its own. Against **Freehand**, terat is a complement more
+than a competitor: Freehand is a bet that the model should make the decisions,
+while terat is a way to get a question into whichever model/harness you already
+trust. The comparison that would settle performance is a matched benchmark of
+`terat + <harness>` against `llx` and `freehand` on the same tasks, endpoint and
+machine; neither project's published numbers are that comparison, and I have not
+run it here.

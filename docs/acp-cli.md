@@ -90,16 +90,18 @@ acp-cli terat -s audit "list the failing tests"
 acp-cli terat -s audit "now write the smallest patch for the first one"
 ```
 
-Two prompts against a named session, which terat services in order. The flags
-worth knowing for terat specifically:
+Two prompts against a named session; wait for each reply, because a second
+prompt to a busy session is refused with `-32000`. The flags worth knowing for
+terat specifically:
 
 - `--format quiet` prints only the final text — the closest match to
   `terat 'question'`;
 - `-f prompt.md` reads the question from a file, which is how a playbook lives;
-- `--timeout` matters because **terat's turns are serial**, so a slow first step
-  holds the session;
+- `--timeout` matters because a slow turn holds that session (other sessions
+  can proceed); set `TERAT_TURN_TIMEOUT` as a server-side deadline too;
 - `--approve-all` is inert: terat never sends `session/request_permission`, so
-  nothing is ever asked or refused.
+  nothing is ever asked or refused by the bridge. A harness's own non-interactive
+  refusal (for example fast-acp's approval block) is not turned into approval.
 
 ## If it is not usable yet
 

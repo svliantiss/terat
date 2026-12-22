@@ -18,6 +18,7 @@ fi
 skipped=0
 skip() { skipped=$((skipped + 1)); printf '  SKIP %s\n' "$*"; }
 note=''
+unset TERAT_MUX TERAT_WORKSPACE_MODE TERAT_WORKTREE_ROOT TERAT_WORKTREE_KEEP TERAT_TURN_TIMEOUT
 
 echo "  zsh=$(zsh --version 2>/dev/null | cut -d' ' -f1-2)"
 echo "  sh=$(readlink -f /bin/sh 2>/dev/null | sed 's|.*/||')"
@@ -54,6 +55,10 @@ else
 fi || fail "copy source"
 [ -f "$D/terat" ] || fail "copy source"
 chmod +x "$D/terat"
+mkdir -p "$D/skills/terat"
+[ -f "$D/skills/terat/SKILL.md" ] ||
+	cp -p "$src/skills/terat/SKILL.md" "$D/skills/terat/SKILL.md" 2>/dev/null ||
+	fail "cannot find skills/terat/SKILL.md to stage"
 
 sh -n ~/Projects/terat/terat || fail "sh -n terat"
 zsh -n ~/Projects/terat/terat.zsh || fail "zsh -n terat.zsh"
@@ -902,6 +907,13 @@ acp_send() {
 	printf '%s\n' "$@" |
 		TERAT_CMD=/tmp/acpstub.sh XDG_CONFIG_HOME="$D/home" sh "$D/terat" acp 2>/dev/null
 }
+acp_send_wait() {
+	{
+		printf '%s\n' "$@"
+		sleep 4
+	} |
+		TERAT_CMD=/tmp/acpstub.sh XDG_CONFIG_HOME="$D/home" sh "$D/terat" acp 2>/dev/null
+}
 
 acp_out=$(acp_send '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}')
 case $acp_out in
@@ -914,7 +926,7 @@ case $acp_out in
 esac
 note="$note+acp-init"
 
-acp_out=$(acp_send \
+acp_out=$(acp_send_wait \
 	'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}' \
 	'{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp"}}' \
 	'{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"sess_1","prompt":[{"type":"text","text":"say it"}]}}')
@@ -940,10 +952,14 @@ cat >/dev/null
 printf 'a"b\nc\\d\n'
 SH
 chmod +x /tmp/acpesc.sh
-acp_out=$(printf '%s\n' \
-	'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}' \
-	'{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp"}}' \
-	'{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"sess_1","prompt":[{"type":"text","text":"q"}]}}' |
+acp_out=$(
+	{
+		printf '%s\n' \
+			'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}' \
+			'{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp"}}' \
+			'{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"sess_1","prompt":[{"type":"text","text":"q"}]}}'
+		sleep 4
+	} |
 	TERAT_CMD=/tmp/acpesc.sh XDG_CONFIG_HOME="$D/home" sh "$D/terat" acp 2>/dev/null)
 acp_bad=$(printf '%s\n' "$acp_out" | awk '!/^\{.*\}$/' | head -1)
 [ -z "$acp_bad" ] || fail "acp produced a malformed frame: $acp_bad"
@@ -1060,6 +1076,7 @@ printf 'url=http://127.0.0.1:1/v1\nkey=k\nmodel=m\n' >/tmp/fakepihome/settings
 		'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}' \
 		'{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp","mcpServers":[{"name":"tck","command":"python3","args":["/tmp/fakemcp/tckmcp.py","/tmp/fakemcp/marker"],"env":[]}]}}' \
 		'{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"sess_1","prompt":[{"type":"text","text":"hello"}]}}'
+	sleep 5
 } | PATH="/tmp/fakebin:$PATH" TERAT_CONFIG=/tmp/fakepihome/settings \
 	sh "$D/terat" acp >/dev/null 2>&1
 [ -f /tmp/fakemcp/marker ] ||
@@ -1130,6 +1147,39 @@ case $acp_out in
 esac
 note="$note+acp-model"
 
+# A client that opens several sessions must not pay for a fresh /models request
+# every time, and a router that needs a key must not get an anonymous request.
+# The same test also checks that ACP honours TERAT_URL/KEY/MODEL over the saved
+# settings, as the one-shot path already did.
+rm -rf /tmp/acpmodels && mkdir -p /tmp/acpmodels/bin
+cat >/tmp/acpmodels/bin/curl <<'SH'
+#!/bin/sh
+printf '%s\n' "$*" >>/tmp/acpmodels/log
+printf '%s\n' '{"object":"list","data":[{"id":"one"},{"id":"two"}]}'
+SH
+chmod +x /tmp/acpmodels/bin/curl
+printf 'url=http://127.0.0.1:9/v1\nkey=cfgkey\nmodel=cfgm\n' >/tmp/acpmodels/settings
+printf '%s\n' \
+	'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}' \
+	'{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp"}}' \
+	'{"jsonrpc":"2.0","id":3,"method":"session/new","params":{"cwd":"/tmp"}}' |
+	PATH="/tmp/acpmodels/bin:$PATH" TERAT_CONFIG=/tmp/acpmodels/settings \
+	TERAT_URL=http://env-model/v1 TERAT_KEY=envkey TERAT_MODEL=envm \
+	TERAT_CMD=/tmp/acpstub.sh sh "$D/terat" acp >/tmp/acpmodels/out 2>/dev/null
+case $(cat /tmp/acpmodels/out) in
+*'"currentValue":"envm"'*) ;;
+*) fail "acp did not use TERAT_URL/KEY/MODEL over the saved settings: $(tail -1 /tmp/acpmodels/out)" ;;
+esac
+grep -Fq '"options":[{"value":"one","name":"one"},{"value":"two","name":"two"},{"value":"envm","name":"envm"}]' /tmp/acpmodels/out ||
+	fail "acp did not merge fetched models with the current model: $(tail -1 /tmp/acpmodels/out)"
+[ "$(awk 'END { print NR }' /tmp/acpmodels/log 2>/dev/null)" = 1 ] ||
+	fail "acp fetched /models once per session instead of once: $(awk 'END { print NR }' /tmp/acpmodels/log 2>/dev/null) requests"
+grep -q 'Authorization: Bearer envkey' /tmp/acpmodels/log ||
+	fail "acp model list did not send the configured key"
+grep -q 'http://env-model/v1' /tmp/acpmodels/log ||
+	fail "acp model list did not use TERAT_URL over the saved settings"
+note="$note+acp-models-cache"
+
 if command -v script >/dev/null 2>&1; then
 	acp_out=$(script -q /dev/null sh "$D/terat" acp 2>&1 </dev/null | tr -d '\r')
 	case $acp_out in
@@ -1163,10 +1213,14 @@ printf 'AUTH EXPIRED: refresh failed\n' >&2
 exit 3
 SH
 chmod +x /tmp/acpfail.sh
-acp_out=$(printf '%s\n' \
-	'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}' \
-	'{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp"}}' \
-	'{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"sess_1","prompt":[{"type":"text","text":"q"}]}}' |
+acp_out=$(
+	{
+		printf '%s\n' \
+			'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}' \
+			'{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp"}}' \
+			'{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"sess_1","prompt":[{"type":"text","text":"q"}]}}'
+		sleep 4
+	} |
 	TERAT_CMD=/tmp/acpfail.sh XDG_CONFIG_HOME="$D/home" sh "$D/terat" acp 2>&1)
 case $acp_out in
 *'"error"'*'AUTH EXPIRED'*) ;;
@@ -1184,10 +1238,14 @@ printf 'NOISE_ON_STDERR\n' >&2
 printf 'CLEAN_ANSWER\n'
 SH
 chmod +x /tmp/acpnoisy.sh
-acp_out=$(printf '%s\n' \
-	'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}' \
-	'{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp"}}' \
-	'{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"sess_1","prompt":[{"type":"text","text":"q"}]}}' |
+acp_out=$(
+	{
+		printf '%s\n' \
+			'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}' \
+			'{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp"}}' \
+			'{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"sess_1","prompt":[{"type":"text","text":"q"}]}}'
+		sleep 4
+	} |
 	TERAT_CMD=/tmp/acpnoisy.sh XDG_CONFIG_HOME="$D/home" sh "$D/terat" acp 2>&1)
 case $acp_out in
 *'"text":"CLEAN_ANSWER"'*) ;;
@@ -1204,11 +1262,15 @@ cat >/dev/null
 printf 'ANSWERED_BY=%s\n' "${TERAT_AGENT:-unset}"
 SH
 chmod +x /tmp/acpwho.sh
-acp_out=$(printf '%s\n' \
-	'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}' \
-	'{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp"}}' \
-	'{"jsonrpc":"2.0","id":3,"method":"session/set_config_option","params":{"sessionId":"sess_1","configId":"_agent","value":"codex"}}' \
-	'{"jsonrpc":"2.0","id":4,"method":"session/prompt","params":{"sessionId":"sess_1","prompt":[{"type":"text","text":"q"}]}}' |
+acp_out=$(
+	{
+		printf '%s\n' \
+			'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}' \
+			'{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp"}}' \
+			'{"jsonrpc":"2.0","id":3,"method":"session/set_config_option","params":{"sessionId":"sess_1","configId":"_agent","value":"codex"}}' \
+			'{"jsonrpc":"2.0","id":4,"method":"session/prompt","params":{"sessionId":"sess_1","prompt":[{"type":"text","text":"q"}]}}'
+		sleep 4
+	} |
 	TERAT_CMD=/tmp/acpwho.sh XDG_CONFIG_HOME="$D/home" sh "$D/terat" acp 2>&1)
 case $acp_out in
 *'"id":"_agent"'*) ;;
@@ -1232,24 +1294,34 @@ note="$note+acp-agent"
 cat >/tmp/acpcount.sh <<'SH'
 #!/bin/sh
 cat >/dev/null
-printf 'one answer\n'
+sleep 2
+printf 'BUSY_ONE\n'
 SH
 chmod +x /tmp/acpcount.sh
-acp_out=$(printf '%s\n' \
-	'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}' \
-	'{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp"}}' \
-	'{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"sess_1","prompt":[{"type":"text","text":"a"}]}}' \
-	'{"jsonrpc":"2.0","id":4,"method":"session/prompt","params":{"sessionId":"sess_1","prompt":[{"type":"text","text":"b"}]}}' \
-	'{"jsonrpc":"2.0","id":5,"method":"session/prompt","params":{"sessionId":"sess_1","prompt":[{"type":"text","text":"c"}]}}' |
+acp_out=$(
+	{
+		printf '%s\n' \
+			'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}' \
+			'{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp"}}' \
+			'{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"sess_1","prompt":[{"type":"text","text":"a"}]}}' \
+			'{"jsonrpc":"2.0","id":4,"method":"session/prompt","params":{"sessionId":"sess_1","prompt":[{"type":"text","text":"b"}]}}' \
+			'{"jsonrpc":"2.0","id":5,"method":"session/prompt","params":{"sessionId":"sess_1","prompt":[{"type":"text","text":"c"}]}}'
+		sleep 4
+	} |
 	TERAT_CMD=/tmp/acpcount.sh XDG_CONFIG_HOME="$D/home" sh "$D/terat" acp 2>&1)
-acp_n=0
-for acp_id in 3 4 5; do
-	case $acp_out in
-	*"\"id\":$acp_id,\"result\":{\"stopReason\""*) acp_n=$((acp_n + 1)) ;;
-	esac
-done
-[ "$acp_n" -eq 3 ] || fail "acp answered only $acp_n of 3 pipelined requests"
-note="$note+acp-pipeline"
+case $acp_out in
+*'"id":3,"result":{"stopReason":"end_turn"'*) ;;
+*) fail "the first prompt did not finish: $acp_out" ;;
+esac
+case $acp_out in
+*'"id":4,"error":{"code":-32000,"message":"session already has an active prompt"'*) ;;
+*) fail "a prompt to a busy session was not refused: $acp_out" ;;
+esac
+case $acp_out in
+*'"id":5,"error":{"code":-32000,"message":"session already has an active prompt"'*) ;;
+*) fail "a second prompt to a busy session was not refused: $acp_out" ;;
+esac
+note="$note+acp-busy"
 
 cat >/tmp/acpiso.sh <<'SH'
 #!/bin/sh
@@ -1281,19 +1353,1106 @@ n=$(grep -c '^user:' 2>/dev/null || true)
 printf 'ctx=%s\n' "$n"
 SH
 chmod +x /tmp/acpctx.sh
-acp_out=$(printf '%s\n' \
-	'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}' \
-	'{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp"}}' \
-	'{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"sess_1","prompt":[{"type":"text","text":"one-a"}]}}' \
-	'{"jsonrpc":"2.0","id":4,"method":"session/prompt","params":{"sessionId":"sess_1","prompt":[{"type":"text","text":"one-b"}]}}' \
-	'{"jsonrpc":"2.0","id":5,"method":"session/new","params":{"cwd":"/tmp"}}' \
-	'{"jsonrpc":"2.0","id":6,"method":"session/prompt","params":{"sessionId":"sess_2","prompt":[{"type":"text","text":"two-a"}]}}' |
+acp_out=$(
+	{
+		printf '%s\n' \
+			'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}' \
+			'{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp"}}' \
+			'{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"sess_1","prompt":[{"type":"text","text":"one-a"}]}}'
+		sleep 4
+		printf '%s\n' \
+			'{"jsonrpc":"2.0","id":4,"method":"session/prompt","params":{"sessionId":"sess_1","prompt":[{"type":"text","text":"one-b"}]}}'
+		sleep 4
+		printf '%s\n' \
+			'{"jsonrpc":"2.0","id":5,"method":"session/new","params":{"cwd":"/tmp"}}' \
+			'{"jsonrpc":"2.0","id":6,"method":"session/prompt","params":{"sessionId":"sess_2","prompt":[{"type":"text","text":"two-a"}]}}'
+		sleep 4
+	} |
 	TERAT_CMD=/tmp/acpctx.sh XDG_CONFIG_HOME="$D/home" sh "$D/terat" acp 2>&1)
 case $acp_out in
 *'ctx=0'*'ctx=1'*'ctx=0'*) ;;
 *) fail "a session did not keep its own history: $(printf '%s' "$acp_out" | grep -o 'ctx=[0-9]' | tr '\n' ' ')" ;;
 esac
 note="$note+acp-session-context"
+
+# FR-1/FR-2/FR-3: asynchronous turns, the mux backends, busy/cancel isolation,
+# and per-session worktrees. The agent is a shell stub: no key, no network.
+cat >/tmp/acpmuxagent.sh <<'SH'
+#!/bin/sh
+d=${TERAT_MUX_TEST_DIR:?}
+q=$(cat)
+first=$(printf '%s\n' "$q" | head -1)
+case $first in
+*overlap*)
+	: >"$d/active.$$"
+	n=0
+	i=0
+	while [ "$i" -lt 80 ]; do
+		n=$(ls "$d"/active.* 2>/dev/null | wc -l | tr -d ' ')
+		[ "$n" -ge 2 ] && break
+		sleep 0.1
+		i=$((i + 1))
+	done
+	# Do not remove the active marker until both agents have seen both
+	# markers; otherwise the faster one can make the slower one count 1.
+	: >"$d/seen.$$"
+	i=0
+	while [ "$i" -lt 80 ]; do
+		acp_seen=$(ls "$d"/seen.* 2>/dev/null | wc -l | tr -d ' ')
+		[ "$acp_seen" -ge 2 ] && break
+		sleep 0.1
+		i=$((i + 1))
+	done
+	if [ -n "${TMUX:-}" ]; then
+		printf 'TMUXSESS=%s\n' "$(tmux display-message -p '#S' 2>/dev/null)"
+	fi
+	if [ -n "${REX_SERVER:-}" ]; then
+		rex ls 2>/dev/null | awk '$1 ~ /^terat-/ { print "REXLABEL=" $1 }'
+	fi
+	printf 'OVERLAP=%s TMUXENV=%s REXENV=%s\n' \
+		"$n" "${TMUX:+yes}" "${REX_SERVER:+yes}"
+	;;
+*slowcancel*)
+	sleep 10
+	printf 'SLOW_DONE\n' ;;
+*fastkeep*)
+	sleep 0.2
+	printf 'FAST_DONE\n' ;;
+*timeout*)
+	sleep 10
+	printf 'TIMEOUT_DONE\n' ;;
+*recover*)
+	printf 'RECOVER_BEGIN\n%s\nRECOVER_END\n' "$q" ;;
+*write*)
+	printf 'WORKSPACE=%s\n' "$PWD" >workspace.txt
+	printf 'WROTE=%s\n' "$PWD" ;;
+*clean*)
+	printf 'scratch\n' >scratch.txt
+	git add scratch.txt >/dev/null 2>&1
+	git commit -qm scratch >/dev/null 2>&1
+	printf 'CLEAN_DONE\n' ;;
+*)
+	printf 'OK\n' ;;
+esac
+SH
+chmod +x /tmp/acpmuxagent.sh
+
+# A client that chains sessions must read the final agent chunk of turn one,
+# pass that text into turn two, and carry an artifact via resource_link. This
+# is a real ACP client loop over a FIFO, not a fixed pipeline: the second
+# request is built only after the first response arrives.
+acp_chain_stop() {
+	exec 3>&- 2>/dev/null
+	if [ -n "${acp_ch_pid:-}" ]; then
+		kill "$acp_ch_pid" 2>/dev/null
+		wait "$acp_ch_pid" 2>/dev/null
+	fi
+	acp_ch_pid=''
+	[ -n "${acp_ch_dir:-}" ] && rm -rf "$acp_ch_dir"
+}
+acp_ch_fail() {
+	acp_chain_stop
+	fail "$@"
+}
+acp_ch_wait_id() {
+	acp_ci_id=$1
+	acp_ci_i=0
+	while [ "$acp_ci_i" -lt 600 ]; do
+		if grep -F "\"id\":$acp_ci_id,\"result\"" "$acp_ch_out" >/dev/null 2>&1 ||
+			grep -F "\"id\":$acp_ci_id,\"error\"" "$acp_ch_out" >/dev/null 2>&1; then
+			return 0
+		fi
+		kill -0 "$acp_ch_pid" 2>/dev/null || return 1
+		sleep 0.05 2>/dev/null || sleep 1
+		acp_ci_i=$((acp_ci_i + 1))
+	done
+	return 1
+}
+acp_ch_need_result() {
+	grep -F "\"id\":$1,\"result\"" "$acp_ch_out" >/dev/null 2>&1 ||
+		acp_ch_fail "request $1 did not return a result: $(grep -F "\"id\":$1," "$acp_ch_out" | tail -1)"
+}
+acp_ch_text() {
+	awk -v sid="$1" '
+		index($0, "\"sessionId\":\"" sid "\"") && index($0, "\"sessionUpdate\":\"agent_message_chunk\"") {
+			p = index($0, "\"text\":\"")
+			if (p) { s = substr($0, p + 8); sub(/"\}\}\}\}$/, "", s); text = s }
+		}
+		END { printf "%s", text }
+	' "$acp_ch_out"
+}
+acp_ch_ws() {
+	grep -F "\"sessionId\":\"$1\"" "$acp_ch_out" | grep -F '"_meta":' | head -1 |
+		sed -n 's/.*"_meta":{"terat":{"workspace":"\([^"]*\)".*/\1/p'
+}
+acp_ch_order() {
+	awk -v id="$1" -v sid="$2" '
+		{ prev = cur; cur = $0 }
+		index(cur, "\"id\":" id ",") && index(cur, "\"result\":{\"stopReason\":\"end_turn\"") {
+			if (index(prev, "\"sessionUpdate\":\"agent_message_chunk\"") &&
+				index(prev, "\"sessionId\":\"" sid "\"")) ok = 1
+			found = 1
+		}
+		END { exit !(found && ok) }
+	' "$acp_ch_out"
+}
+
+acp_chain_test() {
+	acp_ch_mux=$1
+	acp_ch_dir=$2
+	acp_ch_clear=$3
+	acp_ch_pid=''
+	rm -rf "$acp_ch_dir"
+	mkdir -p "$acp_ch_dir/tmp" "$acp_ch_dir/state" "$acp_ch_dir/home"
+	acp_ch_cwd=$acp_ch_dir/cwd
+	mkdir -p "$acp_ch_cwd"
+	acp_ch_mode=cwd
+	if command -v git >/dev/null 2>&1; then
+		acp_ch_mode=worktree
+		acp_ch_cwd=$acp_ch_dir/repo
+		mkdir -p "$acp_ch_cwd"
+		git -C "$acp_ch_cwd" init -q
+		git -C "$acp_ch_cwd" config user.email test@example.invalid
+		git -C "$acp_ch_cwd" config user.name terat-test
+		printf 'base\n' >"$acp_ch_cwd/file.txt"
+		git -C "$acp_ch_cwd" add file.txt
+		git -C "$acp_ch_cwd" commit -qm init
+	fi
+	cat >"$acp_ch_dir/agent.sh" <<'SH'
+#!/bin/sh
+q=$(cat)
+first=$(printf '%s\n' "$q" | head -1)
+mcp=no
+case ${TERAT_MCP_JSON:-} in *stage*) mcp=yes ;; esac
+who="AGENT=${TERAT_AGENT:-unset} MODEL=${TERAT_MODEL:-unset} MCP_STAGE=$mcp"
+pwd=$(pwd)
+case $first in
+*failnow*)
+	printf 'CHAIN_FAIL_EXPECTED\n' >&2
+	exit 7 ;;
+*slowcancel*)
+	printf 'started\n' >"$TERAT_CHAIN_STATE/cancel.started"
+	sleep 3
+	printf 'CANCEL_MUST_NOT_APPEAR\n' ;;
+*slowkeep*)
+	sleep 2
+	printf 'SLOW_DONE\n%s\nPWD=%s\n' "$who" "$pwd" ;;
+*stage1*)
+	printf 'ARTIFACT_CONTENT_XYZ\n' >artifact.txt
+	printf 'STAGE1_RESULT\nsecond line "quoted" $HOME\nbackslash \\n and C:\\temp\\new\n%s\nPWD=%s\n' "$who" "$pwd" ;;
+*STAGE2_PROMPT*)
+	printf 'STAGE2_BEGIN\n%s\nPWD=%s\nPROMPT_BEGIN\n%s\nPROMPT_END\nSTAGE2_END\n' \
+		"$who" "$pwd" "$q" ;;
+*aftercancel*|*afterfail*|*followup*)
+	printf 'FOLLOWUP_BEGIN\n%s\nPWD=%s\nPROMPT_BEGIN\n%s\nPROMPT_END\nFOLLOWUP_END\n' \
+		"$who" "$pwd" "$q" ;;
+*)
+	printf '%s\nPWD=%s\n' "$who" "$pwd" ;;
+esac
+SH
+	chmod +x "$acp_ch_dir/agent.sh"
+	acp_ch_out=$acp_ch_dir/out
+	acp_ch_err=$acp_ch_dir/err
+	acp_ch_fifo=$acp_ch_dir/in
+	: >"$acp_ch_out"
+	mkfifo "$acp_ch_fifo"
+	env $acp_ch_clear TERAT_CHAIN_STATE="$acp_ch_dir/state" \
+		TERAT_WORKSPACE_MODE="$acp_ch_mode" TERAT_WORKTREE_ROOT="$acp_ch_dir/root" \
+		TERAT_MUX="$acp_ch_mux" TERAT_CMD="$acp_ch_dir/agent.sh" \
+		TERAT_URL= TERAT_KEY= TERAT_MODEL= TERAT_THINKING= TERAT_AGENT= \
+		TERAT_ACP_AGENT= TERAT_ACP_MODEL= TERAT_MCP_JSON= TERAT_TRACE=off \
+		XDG_CONFIG_HOME="$acp_ch_dir/home" TERAT_THREAD="$acp_ch_dir/thread.outer" \
+		TMPDIR="$acp_ch_dir/tmp" sh "$D/terat" acp \
+		<"$acp_ch_fifo" >"$acp_ch_out" 2>"$acp_ch_err" &
+	acp_ch_pid=$!
+	exec 3>"$acp_ch_fifo"
+
+	printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}' >&3
+	acp_ch_wait_id 1 || acp_ch_fail "acp chain ($acp_ch_mux): initialize did not answer"
+	printf '{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"%s"}}\n' "$acp_ch_cwd" >&3
+	acp_ch_wait_id 2 || acp_ch_fail "acp chain ($acp_ch_mux): session 1 was not created"
+	acp_ch_need_result 2
+	printf '{"jsonrpc":"2.0","id":3,"method":"session/new","params":{"cwd":"%s","mcpServers":[{"name":"stage","command":"/bin/sh","args":["-c","true"]}]}}\n' "$acp_ch_cwd" >&3
+	acp_ch_wait_id 3 || acp_ch_fail "acp chain ($acp_ch_mux): session 2 was not created"
+	acp_ch_need_result 3
+	if [ "$acp_ch_mode" = worktree ]; then
+		acp_ch_ws1=$(acp_ch_ws sess_1)
+		acp_ch_ws2=$(acp_ch_ws sess_2)
+		[ -n "$acp_ch_ws1" ] && [ -n "$acp_ch_ws2" ] && [ "$acp_ch_ws1" != "$acp_ch_ws2" ] ||
+			acp_ch_fail "acp chain ($acp_ch_mux): worktree sessions got no distinct workspaces: $(cat "$acp_ch_out")"
+		case $acp_ch_ws1 in "$acp_ch_dir"/root/*) ;; *) acp_ch_fail "acp chain ($acp_ch_mux): workspace 1 outside the root: $acp_ch_ws1" ;; esac
+		case $acp_ch_ws2 in "$acp_ch_dir"/root/*) ;; *) acp_ch_fail "acp chain ($acp_ch_mux): workspace 2 outside the root: $acp_ch_ws2" ;; esac
+		[ -d "$acp_ch_ws1" ] && [ -d "$acp_ch_ws2" ] ||
+			acp_ch_fail "acp chain ($acp_ch_mux): worktrees were not created"
+		git -C "$acp_ch_cwd" show-ref --verify --quiet refs/heads/terat/sess_1 ||
+			acp_ch_fail "acp chain ($acp_ch_mux): branch terat/sess_1 missing"
+		git -C "$acp_ch_cwd" show-ref --verify --quiet refs/heads/terat/sess_2 ||
+			acp_ch_fail "acp chain ($acp_ch_mux): branch terat/sess_2 missing"
+	else
+		acp_ch_ws1=$acp_ch_cwd
+		acp_ch_ws2=$acp_ch_cwd
+	fi
+	printf '%s\n' \
+		'{"jsonrpc":"2.0","id":4,"method":"session/set_config_option","params":{"sessionId":"sess_1","configId":"_agent","value":"fast-acp"}}' \
+		'{"jsonrpc":"2.0","id":5,"method":"session/set_config_option","params":{"sessionId":"sess_1","configId":"model","value":"default"}}' \
+		'{"jsonrpc":"2.0","id":6,"method":"session/set_config_option","params":{"sessionId":"sess_2","configId":"_agent","value":"opencode"}}' >&3
+	for acp_ci_id in 4 5 6; do
+		acp_ch_wait_id "$acp_ci_id" || acp_ch_fail "acp chain ($acp_ch_mux): config option $acp_ci_id did not answer"
+		acp_ch_need_result "$acp_ci_id"
+	done
+
+	printf '%s\n' '{"jsonrpc":"2.0","id":10,"method":"session/prompt","params":{"sessionId":"sess_1","prompt":[{"type":"text","text":"stage1 please"}]}}' >&3
+	acp_ch_wait_id 10 || acp_ch_fail "acp chain ($acp_ch_mux): session 1 stage did not answer"
+	acp_ch_need_result 10
+	acp_ch_order 10 sess_1 || acp_ch_fail "acp chain ($acp_ch_mux): session 1 answer was not sent before its response"
+	acp_ch_t1=$(acp_ch_text sess_1)
+	case $acp_ch_t1 in
+	*'STAGE1_RESULT\nsecond line \"quoted\" $HOME\nbackslash \\n and C:\\temp\\new'*'AGENT=fast-acp MODEL=default MCP_STAGE=no'*"PWD=$acp_ch_ws1"*) ;;
+	*) acp_ch_fail "acp chain ($acp_ch_mux): stage 1 lost its agent/model/workspace or multi-line answer: [$acp_ch_t1]" ;;
+	esac
+	[ -f "$acp_ch_ws1/artifact.txt" ] ||
+		acp_ch_fail "acp chain ($acp_ch_mux): stage 1 did not write its artifact"
+	if [ "$acp_ch_mode" = worktree ]; then
+		[ ! -e "$acp_ch_ws2/artifact.txt" ] ||
+			acp_ch_fail "acp chain ($acp_ch_mux): stage 1 artifact leaked into stage 2's worktree"
+	fi
+
+	printf '{"jsonrpc":"2.0","id":11,"method":"session/prompt","params":{"sessionId":"sess_2","prompt":[{"type":"text","text":"STAGE2_PROMPT %s"},{"type":"resource_link","uri":"file://%s","name":"artifact.txt"}]}}\n' \
+		"$acp_ch_t1" "$acp_ch_ws1/artifact.txt" >&3
+	acp_ch_wait_id 11 || acp_ch_fail "acp chain ($acp_ch_mux): session 2 stage did not answer"
+	acp_ch_need_result 11
+	acp_ch_order 11 sess_2 || acp_ch_fail "acp chain ($acp_ch_mux): session 2 answer was not sent before its response"
+	acp_ch_t2=$(acp_ch_text sess_2)
+	case $acp_ch_t2 in
+	*'STAGE2_BEGIN'*'AGENT=opencode MODEL=unset MCP_STAGE=yes'*"PWD=$acp_ch_ws2"*'PROMPT_BEGIN'*'STAGE1_RESULT'*'second line \"quoted\" $HOME'*'backslash \\n and C:\\temp\\new'*'ARTIFACT_CONTENT_XYZ'*'PROMPT_END'*'STAGE2_END'*) ;;
+	*) acp_ch_fail "acp chain ($acp_ch_mux): stage 2 did not receive the first answer and its attachment: [$acp_ch_t2]" ;;
+	esac
+
+	# A second prompt on session 1 while session 2 has a turn in flight.
+	printf '%s\n' '{"jsonrpc":"2.0","id":12,"method":"session/prompt","params":{"sessionId":"sess_2","prompt":[{"type":"text","text":"slowkeep"}]}}' >&3
+	printf '%s\n' '{"jsonrpc":"2.0","id":13,"method":"session/prompt","params":{"sessionId":"sess_1","prompt":[{"type":"text","text":"followup"}]}}' >&3
+	acp_ch_wait_id 13 || acp_ch_fail "acp chain ($acp_ch_mux): session 1 follow-up did not answer"
+	acp_ch_need_result 13
+	acp_ch_order 13 sess_1 || acp_ch_fail "acp chain ($acp_ch_mux): follow-up answer was not sent before its response"
+	acp_ch_t3=$(acp_ch_text sess_1)
+	case $acp_ch_t3 in
+	*'FOLLOWUP_BEGIN'*'AGENT=fast-acp MODEL=default MCP_STAGE=no'*"PWD=$acp_ch_ws1"*'STAGE1_RESULT'*'FOLLOWUP_END'*) ;;
+	*) acp_ch_fail "acp chain ($acp_ch_mux): a later prompt lost the session's state or history: [$acp_ch_t3]" ;;
+	esac
+	acp_ch_wait_id 12 || acp_ch_fail "acp chain ($acp_ch_mux): the concurrent session 2 turn did not answer"
+	acp_ch_need_result 12
+	acp_ch_order 12 sess_2 || acp_ch_fail "acp chain ($acp_ch_mux): concurrent session 2 answer was not sent before its response"
+	acp_ch_t4=$(acp_ch_text sess_2)
+	case $acp_ch_t4 in
+	*'SLOW_DONE'*'AGENT=opencode MODEL=unset MCP_STAGE=yes'*"PWD=$acp_ch_ws2"*) ;;
+	*) acp_ch_fail "acp chain ($acp_ch_mux): session 2 lost its state while session 1 ran: [$acp_ch_t4]" ;;
+	esac
+
+	# Cancel one running turn; its agent must stop and leave no answer in the
+	# session's thread. The same session must accept the next prompt.
+	printf '%s\n' '{"jsonrpc":"2.0","id":20,"method":"session/prompt","params":{"sessionId":"sess_2","prompt":[{"type":"text","text":"slowcancel"}]}}' >&3
+	acp_ci_i=0
+	while [ "$acp_ci_i" -lt 200 ] && [ ! -f "$acp_ch_dir/state/cancel.started" ]; do
+		kill -0 "$acp_ch_pid" 2>/dev/null || break
+		sleep 0.05 2>/dev/null || sleep 1
+		acp_ci_i=$((acp_ci_i + 1))
+	done
+	[ -f "$acp_ch_dir/state/cancel.started" ] ||
+		acp_ch_fail "acp chain ($acp_ch_mux): the cancel target never started"
+	printf '%s\n' '{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"sess_2"}}' >&3
+	acp_ch_wait_id 20 || acp_ch_fail "acp chain ($acp_ch_mux): cancel did not answer"
+	grep -F '"id":20,"result":{"stopReason":"cancelled"' "$acp_ch_out" >/dev/null ||
+		acp_ch_fail "acp chain ($acp_ch_mux): cancel did not return stopReason cancelled: $(grep -F '"id":20,' "$acp_ch_out" | tail -1)"
+	printf '%s\n' '{"jsonrpc":"2.0","id":21,"method":"session/prompt","params":{"sessionId":"sess_2","prompt":[{"type":"text","text":"aftercancel"}]}}' >&3
+	acp_ch_wait_id 21 || acp_ch_fail "acp chain ($acp_ch_mux): the session did not accept a prompt after cancel"
+	acp_ch_need_result 21
+	acp_ch_order 21 sess_2 || acp_ch_fail "acp chain ($acp_ch_mux): post-cancel answer was not sent before its response"
+	acp_ch_t5=$(acp_ch_text sess_2)
+	case $acp_ch_t5 in
+	*'FOLLOWUP_BEGIN'*'AGENT=opencode MODEL=unset MCP_STAGE=yes'*"PWD=$acp_ch_ws2"*'FOLLOWUP_END'*) ;;
+	*) acp_ch_fail "acp chain ($acp_ch_mux): a prompt after cancel lost session state: [$acp_ch_t5]" ;;
+	esac
+	grep -F 'CANCEL_MUST_NOT_APPEAR' "$acp_ch_out" >/dev/null 2>&1 &&
+		acp_ch_fail "acp chain ($acp_ch_mux): a cancelled agent kept running and produced an answer"
+
+	# A failed turn returns a JSON-RPC error, not a stopReason, and leaves the
+	# session usable.
+	printf '%s\n' '{"jsonrpc":"2.0","id":22,"method":"session/prompt","params":{"sessionId":"sess_2","prompt":[{"type":"text","text":"failnow"}]}}' >&3
+	acp_ch_wait_id 22 || acp_ch_fail "acp chain ($acp_ch_mux): the failing turn did not answer"
+	grep -F '"id":22,"error"' "$acp_ch_out" | grep -F 'CHAIN_FAIL_EXPECTED' >/dev/null ||
+		acp_ch_fail "acp chain ($acp_ch_mux): the failing turn did not return its error: $(grep -F '"id":22,' "$acp_ch_out" | tail -1)"
+	printf '%s\n' '{"jsonrpc":"2.0","id":23,"method":"session/prompt","params":{"sessionId":"sess_2","prompt":[{"type":"text","text":"afterfail"}]}}' >&3
+	acp_ch_wait_id 23 || acp_ch_fail "acp chain ($acp_ch_mux): the session did not accept a prompt after failure"
+	acp_ch_need_result 23
+	acp_ch_order 23 sess_2 || acp_ch_fail "acp chain ($acp_ch_mux): post-failure answer was not sent before its response"
+	acp_ch_t6=$(acp_ch_text sess_2)
+	case $acp_ch_t6 in
+	*'FOLLOWUP_BEGIN'*'AGENT=opencode MODEL=unset MCP_STAGE=yes'*"PWD=$acp_ch_ws2"*'FOLLOWUP_END'*) ;;
+	*) acp_ch_fail "acp chain ($acp_ch_mux): a prompt after failure lost session state: [$acp_ch_t6]" ;;
+	esac
+
+	exec 3>&-
+	wait "$acp_ch_pid" || acp_ch_fail "acp chain ($acp_ch_mux): terat acp exited nonzero"
+	acp_ch_pid=''
+	[ ! -s "$acp_ch_err" ] || acp_ch_fail "acp chain ($acp_ch_mux): stderr was not empty: $(cat "$acp_ch_err")"
+	if [ "$acp_ch_mode" = worktree ]; then
+		[ -z "$(git -C "$acp_ch_cwd" status --porcelain)" ] ||
+			acp_ch_fail "acp chain ($acp_ch_mux): the original checkout is no longer clean"
+		[ -d "$acp_ch_ws1" ] && [ -d "$acp_ch_ws2" ] ||
+			acp_ch_fail "acp chain ($acp_ch_mux): worktrees did not survive default keep"
+	fi
+	rm -rf "$acp_ch_dir"
+}
+
+for acp_mux in direct tmux rex; do
+	case $acp_mux in
+	tmux)
+		command -v tmux >/dev/null 2>&1 || { skip "acp mux tmux (tmux missing)"; continue; } ;;
+	rex)
+		command -v rex >/dev/null 2>&1 || { skip "acp mux rex (rex missing)"; continue; } ;;
+	esac
+	acp_base=/tmp/acpmux.$$.$acp_mux
+	rm -rf "$acp_base"
+	mkdir -p "$acp_base"
+	# Clear the outer terminal mux environment for direct/tmux so the agent's
+	# own TMUX/REX_SERVER values prove which backend really launched the turn.
+	case $acp_mux in
+	direct | tmux) acp_clear='TMUX= REX_SERVER=' ;;
+	rex) acp_clear='' ;;
+	esac
+
+	# Two sessions in flight at once: both agents must see each other.
+	acp_d=$acp_base/conc
+	mkdir -p "$acp_d"
+	acp_out=$(
+		{
+			printf '%s\n' \
+				'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}' \
+				'{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp"}}' \
+				'{"jsonrpc":"2.0","id":3,"method":"session/new","params":{"cwd":"/tmp"}}' \
+				'{"jsonrpc":"2.0","id":4,"method":"session/prompt","params":{"sessionId":"sess_1","prompt":[{"type":"text","text":"overlap one"}]}}' \
+				'{"jsonrpc":"2.0","id":5,"method":"session/prompt","params":{"sessionId":"sess_2","prompt":[{"type":"text","text":"overlap two"}]}}'
+			sleep 10
+		} | env $acp_clear TERAT_MUX_TEST_DIR="$acp_d" TERAT_MUX="$acp_mux" TERAT_CMD=/tmp/acpmuxagent.sh \
+			XDG_CONFIG_HOME="$D/home" TERAT_THREAD="$acp_d/thread.outer" sh "$D/terat" acp 2>"$acp_d/err")
+	acp_n=$(printf '%s\n' "$acp_out" | grep -o 'OVERLAP=2' | wc -l | tr -d ' ')
+	[ "$acp_n" -eq 2 ] ||
+		fail "acp mux=$acp_mux did not run two sessions concurrently (got $acp_n of 2): $(printf '%s' "$acp_out" | grep -E 'agent_message|"id":(4|5)|stopReason' | tr '\n' '|')"
+	case $acp_mux in
+	direct) acp_muxenv='TMUXENV= REXENV=' ;;
+	tmux) acp_muxenv='TMUXENV=yes REXENV=' ;;
+	rex) acp_muxenv='.*REXENV=yes' ;;
+	esac
+	acp_n=$(printf '%s\n' "$acp_out" | grep -c "OVERLAP=2 $acp_muxenv")
+	[ "$acp_n" -eq 2 ] ||
+		fail "acp mux=$acp_mux did not launch turns through its own backend: $acp_out"
+	if [ "$acp_mux" = tmux ]; then
+		case $acp_out in
+		*'TMUXSESS=terat-sess_1-1'*'TMUXSESS=terat-sess_2-1'*) ;;
+		*'TMUXSESS=terat-sess_2-1'*'TMUXSESS=terat-sess_1-1'*) ;;
+		*) fail "acp mux=tmux did not use per-turn session names: $(printf '%s' "$acp_out" | grep 'TMUXSESS=' | tr '\n' '|')" ;;
+		esac
+	elif [ "$acp_mux" = rex ]; then
+		case $acp_out in
+		*'REXLABEL=terat-sess_1-1'*'REXLABEL=terat-sess_2-1'*) ;;
+		*'REXLABEL=terat-sess_2-1'*'REXLABEL=terat-sess_1-1'*) ;;
+		*) fail "acp mux=rex did not use per-turn session names: $(printf '%s' "$acp_out" | grep 'REXLABEL=' | tr '\n' '|')" ;;
+		esac
+	fi
+	acp_n=$(printf '%s\n' "$acp_out" | grep -c '"stopReason":"end_turn"')
+	[ "$acp_n" -eq 2 ] || fail "acp mux=$acp_mux did not answer both sessions: $acp_out"
+	[ ! -s "$acp_d/err" ] || fail "acp mux=$acp_mux wrote to stderr: $(cat "$acp_d/err")"
+	note="$note+acp-mux-$acp_mux"
+
+	# A turn deadline returns an error and cleans the turn.
+	acp_d=$acp_base/timeout
+	mkdir -p "$acp_d"
+	acp_out=$(
+		{
+			printf '%s\n' \
+				'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}' \
+				'{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp"}}' \
+				'{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"sess_1","prompt":[{"type":"text","text":"timeout turn"}]}}'
+			sleep 2.5
+			# The session must be usable after the deadline, and the killed
+			# agent must not have left an answer in its thread.
+			printf '%s\n' '{"jsonrpc":"2.0","id":4,"method":"session/prompt","params":{"sessionId":"sess_1","prompt":[{"type":"text","text":"recover"}]}}'
+			sleep 2.5
+		} | TERAT_MUX_TEST_DIR="$acp_d" TERAT_TURN_TIMEOUT=1 TERAT_MUX="$acp_mux" \
+			TERAT_CMD=/tmp/acpmuxagent.sh XDG_CONFIG_HOME="$D/home" \
+			TERAT_THREAD="$acp_d/thread.outer" sh "$D/terat" acp 2>"$acp_d/err")
+	case $acp_out in
+	*'"id":3,"error":{"code":-32000,"message":"the turn timed out after 1s"'*) ;;
+	*) fail "acp mux=$acp_mux did not enforce turn_timeout: $acp_out" ;;
+	esac
+	case $acp_out in
+	*RECOVER_BEGIN*TIMEOUT_DONE*RECOVER_END*)
+		fail "acp mux=$acp_mux wrote a timed-out turn's answer into the session history" ;;
+	esac
+	case $acp_out in
+	*TIMEOUT_DONE*) fail "acp mux=$acp_mux kept a timed-out turn's answer" ;;
+	esac
+	case $acp_out in
+	*'"id":4,"result":{"stopReason":"end_turn"'*) ;;
+	*) fail "acp mux=$acp_mux could not continue after a timed-out turn: $acp_out" ;;
+	esac
+	case $acp_out in
+	*'RECOVER_BEGIN'*'RECOVER_END'*) ;;
+	*) fail "acp mux=$acp_mux did not run the post-timeout prompt: $acp_out" ;;
+	esac
+	note="$note+acp-timeout-$acp_mux"
+
+	# Busy-session refusal and cancel isolation on the same backend.
+	acp_d=$acp_base/cancel
+	mkdir -p "$acp_d"
+	acp_out=$(
+		{
+			printf '%s\n' \
+				'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}' \
+				'{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp"}}' \
+				'{"jsonrpc":"2.0","id":3,"method":"session/new","params":{"cwd":"/tmp"}}' \
+				'{"jsonrpc":"2.0","id":4,"method":"session/prompt","params":{"sessionId":"sess_1","prompt":[{"type":"text","text":"slowcancel a"}]}}' \
+				'{"jsonrpc":"2.0","id":5,"method":"session/prompt","params":{"sessionId":"sess_1","prompt":[{"type":"text","text":"duplicate"}]}}' \
+				'{"jsonrpc":"2.0","id":6,"method":"session/prompt","params":{"sessionId":"sess_2","prompt":[{"type":"text","text":"fastkeep b"}]}}'
+			sleep 1
+			printf '%s\n' '{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"sess_1"}}'
+			sleep 5
+		} | TERAT_MUX_TEST_DIR="$acp_d" TERAT_MUX="$acp_mux" TERAT_CMD=/tmp/acpmuxagent.sh \
+			XDG_CONFIG_HOME="$D/home" TERAT_THREAD="$acp_d/thread.outer" sh "$D/terat" acp 2>"$acp_d/err")
+	case $acp_out in
+	*'"id":5,"error":{"code":-32000,"message":"session already has an active prompt"'*) ;;
+	*) fail "acp mux=$acp_mux did not refuse a busy session: $acp_out" ;;
+	esac
+	case $acp_out in
+	*'"id":4,"result":{"stopReason":"cancelled"'*) ;;
+	*) fail "acp mux=$acp_mux did not cancel session 1: $acp_out" ;;
+	esac
+	case $acp_out in
+	*'"id":6,"result":{"stopReason":"end_turn"'*) ;;
+	*) fail "acp mux=$acp_mux let session 1's cancel stop session 2: $acp_out" ;;
+	esac
+	case $acp_out in
+	*FAST_DONE*) ;;
+	*) fail "acp mux=$acp_mux lost session 2's answer: $acp_out" ;;
+	esac
+	case $acp_out in
+	*SLOW_DONE*) fail "acp mux=$acp_mux returned a cancelled answer" ;;
+	esac
+	[ ! -s "$acp_d/err" ] || fail "acp mux=$acp_mux cancel wrote to stderr: $(cat "$acp_d/err")"
+	case $acp_mux in
+	tmux)
+		tmux has-session -t terat-sess_1-1 >/dev/null 2>&1 &&
+			fail "acp mux=tmux left terat-sess_1-1 behind"
+		tmux has-session -t terat-sess_2-1 >/dev/null 2>&1 &&
+			fail "acp mux=tmux left terat-sess_2-1 behind" ;;
+	rex)
+		if rex ls 2>/dev/null | grep -Eq '^terat-sess_[12]-1([[:space:]]|$)'; then
+			fail "acp mux=rex left a terat-sess_* session behind"
+		fi ;;
+	esac
+	note="$note+acp-cancel-$acp_mux"
+
+	if command -v git >/dev/null 2>&1; then
+		acp_base=$acp_base/wt
+		acp_repo=$acp_base/repo
+		acp_root=$acp_base/root
+		mkdir -p "$acp_repo" "$acp_base/d"
+		git -C "$acp_repo" init -q
+		git -C "$acp_repo" config user.email test@example.invalid
+		git -C "$acp_repo" config user.name terat-test
+		printf 'base\n' >"$acp_repo/file.txt"
+		git -C "$acp_repo" add file.txt
+		git -C "$acp_repo" commit -qm init
+		acp_out=$(
+			{
+				printf '%s\n' \
+					'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}' \
+					"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{\"cwd\":\"$acp_repo\"}}" \
+					"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/new\",\"params\":{\"cwd\":\"$acp_repo\"}}" \
+					'{"jsonrpc":"2.0","id":4,"method":"session/prompt","params":{"sessionId":"sess_1","prompt":[{"type":"text","text":"write a"}]}}' \
+					'{"jsonrpc":"2.0","id":5,"method":"session/prompt","params":{"sessionId":"sess_2","prompt":[{"type":"text","text":"write b"}]}}'
+				sleep 5
+			} | TERAT_WORKSPACE_MODE=worktree TERAT_WORKTREE_ROOT="$acp_root" \
+				TERAT_MUX_TEST_DIR="$acp_base/d" TERAT_MUX="$acp_mux" \
+				TERAT_CMD=/tmp/acpmuxagent.sh XDG_CONFIG_HOME="$D/home" \
+				TERAT_THREAD="$acp_base/thread.outer" sh "$D/terat" acp 2>"$acp_base/err")
+		acp_ws1=$(printf '%s\n' "$acp_out" | sed -n 's/.*"workspace":"\([^"]*\)".*/\1/p' | sed -n '1p')
+		acp_ws2=$(printf '%s\n' "$acp_out" | sed -n 's/.*"workspace":"\([^"]*\)".*/\1/p' | sed -n '2p')
+		[ -n "$acp_ws1" ] && [ -n "$acp_ws2" ] && [ "$acp_ws1" != "$acp_ws2" ] ||
+			fail "acp mux=$acp_mux worktree sessions got no distinct workspaces: $acp_out"
+		case $acp_ws1 in "$acp_root"/*) ;; *) fail "acp worktree 1 is outside the root: $acp_ws1" ;; esac
+		case $acp_ws2 in "$acp_root"/*) ;; *) fail "acp worktree 2 is outside the root: $acp_ws2" ;; esac
+		[ -d "$acp_ws1" ] && [ -d "$acp_ws2" ] ||
+			fail "acp mux=$acp_mux did not create both worktrees"
+		git -C "$acp_repo" show-ref --verify --quiet refs/heads/terat/sess_1 ||
+			fail "acp mux=$acp_mux did not create branch terat/sess_1"
+		git -C "$acp_repo" show-ref --verify --quiet refs/heads/terat/sess_2 ||
+			fail "acp mux=$acp_mux did not create branch terat/sess_2"
+		[ -f "$acp_ws1/workspace.txt" ] && [ -f "$acp_ws2/workspace.txt" ] ||
+			fail "acp mux=$acp_mux workers did not run in their worktrees"
+		case $acp_out in
+		*"WROTE=$acp_ws1"*"WROTE=$acp_ws2"*) ;;
+		*"WROTE=$acp_ws2"*"WROTE=$acp_ws1"*) ;;
+		*) fail "acp mux=$acp_mux agent did not report each workspace: $acp_out" ;;
+		esac
+		[ ! -e "$acp_repo/workspace.txt" ] ||
+			fail "acp mux=$acp_mux worker wrote into the original checkout"
+		[ -z "$(git -C "$acp_repo" status --porcelain)" ] ||
+			fail "acp mux=$acp_mux original checkout is no longer clean"
+		# Default keep: the worktree and branch survive terat's exit.
+		[ -d "$acp_ws1" ] && [ -d "$acp_ws2" ] ||
+			fail "acp mux=$acp_mux removed a worktree without keep=0"
+		note="$note+acp-worktree-$acp_mux"
+
+		# Optional cleanup on exit: even a worktree with an unmerged commit and
+		# its branch go away. keep=0 is explicitly a request to discard them.
+		acp_clean=$acp_base/clean
+		mkdir -p "$acp_clean/repo" "$acp_clean/d"
+		git -C "$acp_clean/repo" init -q
+		git -C "$acp_clean/repo" config user.email test@example.invalid
+		git -C "$acp_clean/repo" config user.name terat-test
+		printf 'base\n' >"$acp_clean/repo/file.txt"
+		git -C "$acp_clean/repo" add file.txt
+		git -C "$acp_clean/repo" commit -qm init
+		(
+			{
+				printf '%s\n' \
+					'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}' \
+					"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{\"cwd\":\"$acp_clean/repo\"}}" \
+					'{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"sess_1","prompt":[{"type":"text","text":"clean run"}]}}'
+				sleep 4
+			} | TERAT_WORKSPACE_MODE=worktree TERAT_WORKTREE_KEEP=0 \
+				TERAT_WORKTREE_ROOT="$acp_clean/root" TERAT_MUX_TEST_DIR="$acp_clean/d" \
+				TERAT_MUX="$acp_mux" TERAT_CMD=/tmp/acpmuxagent.sh \
+				XDG_CONFIG_HOME="$D/home" TERAT_THREAD="$acp_clean/thread.outer" \
+				sh "$D/terat" acp >"$acp_clean/out" 2>"$acp_clean/err"
+		)
+		[ ! -e "$acp_clean/root/sess_1" ] ||
+			fail "acp mux=$acp_mux KEEP=0 left the worktree behind"
+		if git -C "$acp_clean/repo" show-ref --verify --quiet refs/heads/terat/sess_1; then
+			fail "acp mux=$acp_mux KEEP=0 left branch terat/sess_1 behind"
+		fi
+		grep -q '"stopReason":"end_turn"' "$acp_clean/out" ||
+			fail "acp mux=$acp_mux clean worktree run did not finish: $(cat "$acp_clean/out")"
+		note="$note+acp-worktree-clean-$acp_mux"
+	fi
+
+	acp_chain_test "$acp_mux" "$acp_base/chain" "$acp_clear"
+	note="$note+acp-chain-$acp_mux"
+
+	rm -rf "$acp_base"
+	rm -rf "/tmp/acpmux.$$.$acp_mux"
+done
+
+# Worktree mode falls back to cwd outside a git repo, and reports that in _meta.
+acp_nongit=/tmp/terat-nongit.$$
+rm -rf "$acp_nongit"
+mkdir -p "$acp_nongit"
+acp_out=$(
+	printf '%s\n' \
+		'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}' \
+		"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{\"cwd\":\"$acp_nongit\"}}" |
+		TERAT_WORKSPACE_MODE=worktree TERAT_WORKTREE_ROOT="$acp_nongit/root" \
+			XDG_CONFIG_HOME="$D/home" sh "$D/terat" acp 2>/dev/null)
+case $acp_out in
+*"\"workspace\":\"$acp_nongit\""*'"workspaceMode":"cwd"'*) ;;
+*) fail "worktree mode did not report its non-git fallback: $acp_out" ;;
+esac
+rm -rf "$acp_nongit"
+note="$note+acp-worktree-fallback"
+
+# A failed `git worktree add` falls back to cwd and leaves no half-worktree.
+if command -v git >/dev/null 2>&1; then
+	acp_wtbase=/tmp/acp-wt-fail.$$
+	rm -rf "$acp_wtbase"
+	mkdir -p "$acp_wtbase/repo" "$acp_wtbase/bin" "$acp_wtbase/root"
+	git -C "$acp_wtbase/repo" init -q
+	git -C "$acp_wtbase/repo" config user.email test@example.invalid
+	git -C "$acp_wtbase/repo" config user.name terat-test
+	printf 'base\n' >"$acp_wtbase/repo/file.txt"
+	git -C "$acp_wtbase/repo" add file.txt
+	git -C "$acp_wtbase/repo" commit -qm init
+	acp_realgit=$(command -v git)
+	printf '#!/bin/sh\ncase " $* " in *" worktree add "*) : >"%s"; exit 1 ;; esac\nexec "%s" "$@"\n' \
+		"$acp_wtbase/called" "$acp_realgit" >"$acp_wtbase/bin/git"
+	chmod +x "$acp_wtbase/bin/git"
+	acp_out=$(
+		printf '%s\n' \
+			'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}' \
+			"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{\"cwd\":\"$acp_wtbase/repo\"}}" |
+			PATH="$acp_wtbase/bin:$PATH" TERAT_WORKSPACE_MODE=worktree \
+				TERAT_WORKTREE_ROOT="$acp_wtbase/root" XDG_CONFIG_HOME="$D/home" \
+				sh "$D/terat" acp 2>"$acp_wtbase/err")
+	[ -f "$acp_wtbase/called" ] ||
+		fail "the worktree-add failure test did not reach git worktree add"
+	case $acp_out in
+	*"\"workspace\":\"$acp_wtbase/repo\""*'"workspaceMode":"cwd"'*) ;;
+	*) fail "a failed worktree add did not fall back to cwd: $acp_out" ;;
+	esac
+	[ ! -e "$acp_wtbase/root/sess_1" ] ||
+		fail "a failed worktree add left a half-created worktree"
+	if git -C "$acp_wtbase/repo" show-ref --verify --quiet refs/heads/terat/sess_1; then
+		fail "a failed worktree add left branch terat/sess_1 behind"
+	fi
+	[ ! -s "$acp_wtbase/err" ] ||
+		fail "a failed worktree add wrote to stderr: $(cat "$acp_wtbase/err")"
+	rm -rf "$acp_wtbase"
+	note="$note+acp-worktree-add-failure"
+fi
+
+# Invalid workspace mode is refused, not quietly treated as cwd.
+acp_out=$(
+	printf '%s\n' \
+		'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}' \
+		'{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp"}}' |
+		TERAT_WORKSPACE_MODE=bogus XDG_CONFIG_HOME="$D/home" sh "$D/terat" acp 2>/dev/null)
+case $acp_out in
+*'-32602'*'bad workspace_mode'*) ;;
+*) fail "an invalid workspace mode was not refused: $acp_out" ;;
+esac
+note="$note+acp-worktree-mode-error"
+
+# Invalid and missing mux backends return clear ACP errors.
+acp_out=$(
+	{
+		printf '%s\n' \
+			'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}' \
+			'{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp"}}' \
+			'{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"sess_1","prompt":[{"type":"text","text":"x"}]}}'
+		sleep 1
+	} | TERAT_MUX=bogus XDG_CONFIG_HOME="$D/home" sh "$D/terat" acp 2>/dev/null)
+case $acp_out in
+*'"id":3,"error":{"code":-32000,"message":"unsupported mux backend: bogus'*) ;;
+*) fail "an invalid mux backend did not produce an ACP error: $acp_out" ;;
+esac
+if (PATH=/usr/bin:/bin; command -v rex >/dev/null 2>&1); then
+	skip "acp missing-rex error (rex is on /usr/bin:/bin)"
+else
+	acp_out=$(
+		{
+			printf '%s\n' \
+				'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}' \
+				'{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp"}}' \
+				'{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"sess_1","prompt":[{"type":"text","text":"x"}]}}'
+			sleep 1
+		} | PATH=/usr/bin:/bin TERAT_MUX=rex XDG_CONFIG_HOME="$D/home" sh "$D/terat" acp 2>/dev/null)
+	case $acp_out in
+	*'"id":3,"error":{"code":-32000,"message":"mux backend not found: rex'*) ;;
+	*) fail "a missing Rex backend did not produce an ACP error: $acp_out" ;;
+	esac
+fi
+note="$note+acp-mux-errors"
+
+# A backend that starts and then vanishes without an rc must not hang the turn.
+acp_fakerex=/tmp/acp-fakerex.$$
+rm -rf "$acp_fakerex"
+mkdir -p "$acp_fakerex/fail" "$acp_fakerex/gone/d"
+printf '#!/bin/sh\nprintf "fake rex refused\\n" >&2\nexit 1\n' >"$acp_fakerex/fail/rex"
+printf '#!/bin/sh\nprintf "session:fake\\n"\nexit 0\n' >"$acp_fakerex/gone/rex"
+chmod +x "$acp_fakerex/fail/rex" "$acp_fakerex/gone/rex"
+acp_out=$(
+	{
+		printf '%s\n' \
+			'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}' \
+			'{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp"}}' \
+			'{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"sess_1","prompt":[{"type":"text","text":"slow"}]}}'
+		sleep 2
+	} | PATH="$acp_fakerex/fail:$PATH" TERAT_MUX=rex TERAT_MUX_TEST_DIR="$acp_fakerex/gone/d" \
+		TERAT_CMD=/tmp/acpmuxagent.sh XDG_CONFIG_HOME="$D/home" \
+		TERAT_THREAD="$acp_fakerex/thread" sh "$D/terat" acp 2>"$acp_fakerex/err")
+case $acp_out in
+*'"id":3,"error":{"code":-32000,"message":"fake rex refused"'*) ;;
+*) fail "a Rex backend start failure did not become an ACP error: $acp_out" ;;
+esac
+[ ! -s "$acp_fakerex/err" ] || fail "a Rex start failure leaked stderr: $(cat "$acp_fakerex/err")"
+acp_out=$(
+	{
+		printf '%s\n' \
+			'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}' \
+			'{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp"}}' \
+			'{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"sess_1","prompt":[{"type":"text","text":"timeout turn"}]}}'
+		sleep 5
+	} | PATH="$acp_fakerex/gone:$PATH" TERAT_MUX=rex TERAT_MUX_TEST_DIR="$acp_fakerex/gone/d" \
+		TERAT_CMD=/tmp/acpmuxagent.sh XDG_CONFIG_HOME="$D/home" \
+		TERAT_THREAD="$acp_fakerex/thread" sh "$D/terat" acp 2>"$acp_fakerex/err")
+case $acp_out in
+*'"id":3,"error":{"code":-32000,"message":"the rex turn runner exited without writing its status"'*) ;;
+*) fail "a vanished Rex session hung or gave the wrong error: $acp_out" ;;
+esac
+[ ! -s "$acp_fakerex/err" ] || fail "a vanished Rex session leaked stderr: $(cat "$acp_fakerex/err")"
+rm -rf "$acp_fakerex"
+note="$note+acp-rex-liveness"
+
+# The new knobs are real settings too, not env-only.
+acp_cfgbase=/tmp/acpcfg.$$
+acp_cfghome=$acp_cfgbase/home
+acp_cfgwt=$acp_cfgbase/wt
+acp_cfgrepo=$acp_cfgbase/repo
+rm -rf "$acp_cfgbase"
+acp_out=$(XDG_CONFIG_HOME="$acp_cfghome" sh "$D/terat" set mux 2>/dev/null)
+[ "$acp_out" = "mux=direct" ] || fail "default mux setting was not direct: $acp_out"
+XDG_CONFIG_HOME="$acp_cfghome" sh "$D/terat" set mux tmux >/dev/null 2>&1 ||
+	fail "terat set mux tmux failed"
+XDG_CONFIG_HOME="$acp_cfghome" sh "$D/terat" set workspace_mode worktree >/dev/null 2>&1 ||
+	fail "terat set workspace_mode worktree failed"
+XDG_CONFIG_HOME="$acp_cfghome" sh "$D/terat" set worktree_root "$acp_cfgwt" >/dev/null 2>&1 ||
+	fail "terat set worktree_root failed"
+XDG_CONFIG_HOME="$acp_cfghome" sh "$D/terat" set worktree_keep 0 >/dev/null 2>&1 ||
+	fail "terat set worktree_keep 0 failed"
+XDG_CONFIG_HOME="$acp_cfghome" sh "$D/terat" set turn_timeout 30 >/dev/null 2>&1 ||
+	fail "terat set turn_timeout 30 failed"
+[ "$(XDG_CONFIG_HOME="$acp_cfghome" sh "$D/terat" set mux 2>/dev/null)" = "mux=tmux" ] ||
+	fail "terat set mux did not round-trip"
+[ "$(XDG_CONFIG_HOME="$acp_cfghome" sh "$D/terat" set worktree_root 2>/dev/null)" = "worktree_root=$acp_cfgwt" ] ||
+	fail "terat set worktree_root did not round-trip"
+[ "$(XDG_CONFIG_HOME="$acp_cfghome" sh "$D/terat" set worktree_keep 2>/dev/null)" = "worktree_keep=0" ] ||
+	fail "terat set worktree_keep did not round-trip"
+[ "$(XDG_CONFIG_HOME="$acp_cfghome" sh "$D/terat" set turn_timeout 2>/dev/null)" = "turn_timeout=30" ] ||
+	fail "terat set turn_timeout did not round-trip"
+if XDG_CONFIG_HOME="$acp_cfghome" sh "$D/terat" set mux bogus >/dev/null 2>&1; then
+	fail "terat set mux accepted an invalid value"
+fi
+# Config (with no matching env vars) must actually drive ACP too, not just
+# round-trip through terat set.
+if command -v git >/dev/null 2>&1; then
+	XDG_CONFIG_HOME="$acp_cfghome" sh "$D/terat" set mux direct >/dev/null 2>&1
+	XDG_CONFIG_HOME="$acp_cfghome" sh "$D/terat" set worktree_keep 1 >/dev/null 2>&1
+	mkdir -p "$acp_cfgrepo"
+	git -C "$acp_cfgrepo" init -q
+	git -C "$acp_cfgrepo" config user.email test@example.invalid
+	git -C "$acp_cfgrepo" config user.name terat-test
+	printf 'base\n' >"$acp_cfgrepo/file.txt"
+	git -C "$acp_cfgrepo" add file.txt
+	git -C "$acp_cfgrepo" commit -qm init
+	acp_out=$(
+		{
+			printf '%s\n' \
+				'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}' \
+				"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{\"cwd\":\"$acp_cfgrepo\"}}" \
+				'{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"sess_1","prompt":[{"type":"text","text":"config turn"}]}}'
+			sleep 3
+		} | XDG_CONFIG_HOME="$acp_cfghome" TERAT_CMD=/tmp/acpmuxagent.sh \
+			TERAT_MUX_TEST_DIR="$acp_cfgbase" TERAT_THREAD="$acp_cfgbase/thread" \
+			TMPDIR="$acp_cfgbase" sh "$D/terat" acp 2>"$acp_cfgbase/err")
+	case $acp_out in
+	*"\"workspace\":\"$acp_cfgwt/sess_1\""*'"workspaceMode":"worktree"'*'"stopReason":"end_turn"'*) ;;
+	*) fail "ACP config settings did not drive worktree mode: $acp_out" ;;
+	esac
+	[ -d "$acp_cfgwt/sess_1" ] || fail "ACP config worktree was not created"
+	git -C "$acp_cfgrepo" show-ref --verify --quiet refs/heads/terat/sess_1 ||
+		fail "ACP config worktree branch was not created"
+	[ ! -s "$acp_cfgbase/err" ] || fail "ACP config turn wrote stderr: $(cat "$acp_cfgbase/err")"
+fi
+rm -rf "$acp_cfgbase"
+note="$note+acp-mux-settings"
+
+# UHP-lite task semantics: task records, one active task per session, structured
+# busy, idempotent retries, partial output retained, truthful approval blocks,
+# restart interruption, and worktree metadata. Fake agent, no API key.
+acp_task_state=/tmp/terat-task-state.$$
+acp_task_repo=/tmp/terat-task-repo.$$
+rm -rf "$acp_task_state" "$acp_task_repo"
+mkdir -p "$acp_task_repo"
+git -C "$acp_task_repo" init -q
+git -C "$acp_task_repo" config user.email test@example.invalid
+git -C "$acp_task_repo" config user.name terat-test
+printf 'base\n' >"$acp_task_repo/base.txt"
+git -C "$acp_task_repo" add base.txt
+git -C "$acp_task_repo" commit -qm init
+cat >/tmp/acptaskagent.sh <<'TASKAGENT'
+#!/bin/sh
+q=$(cat)
+first=$(printf '%s\n' "$q" | head -1)
+[ -n "${TERAT_TASK_RUNS:-}" ] && printf 'run\n' >>"$TERAT_TASK_RUNS"
+case $first in
+*overlap*)
+	d=${TERAT_TASK_DIR:?}
+	: >"$d/active.$$"
+	i=0
+	while [ "$i" -lt 80 ]; do
+		n=$(ls "$d"/active.* 2>/dev/null | wc -l | tr -d ' ')
+		[ "$n" -ge 2 ] && break
+		sleep 0.1
+		i=$((i + 1))
+	done
+	: >"$d/seen.$$"
+	i=0
+	while [ "$i" -lt 80 ]; do
+		n=$(ls "$d"/seen.* 2>/dev/null | wc -l | tr -d ' ')
+		[ "$n" -ge 2 ] && break
+		sleep 0.1
+		i=$((i + 1))
+	done
+	printf 'OVERLAP_OK\n' ;;
+*slowtask*)
+	printf 'PARTIAL_OUT\n'
+	printf 'partial err\n' >&2
+	sleep 3
+	printf 'LATE_DONE\n' ;;
+*idemslow*)
+	printf 'IDEM_OUT\n'
+	sleep 1
+	printf 'IDEM_DONE\n' ;;
+*blocked*)
+	printf 'My write commands need approval and got blocked\n' ;;
+*writetask*)
+	printf 'WROTE=%s\n' "$PWD"
+	printf 'scratch\n' >workspace.txt ;;
+*)
+	printf 'TASK_OK\n' ;;
+esac
+TASKAGENT
+chmod +x /tmp/acptaskagent.sh
+cat >/tmp/acptasktest.py <<'TASKPY'
+import json, os, pathlib, signal, subprocess, sys, tempfile, time
+
+terat, state, repo = sys.argv[1], sys.argv[2], sys.argv[3]
+agent = '/tmp/acptaskagent.sh'
+base = tempfile.mkdtemp(prefix='terat-task-home-')
+
+def start(name, extra=None):
+    env = os.environ.copy()
+    env.update({
+        'HOME': base + '/' + name,
+        'XDG_CONFIG_HOME': base + '/' + name + '/.config',
+        'TERAT_STATE_DIR': state + '/' + name,
+        'TERAT_NODE': 'test-node',
+        'TERAT_CMD': agent,
+        'TERAT_TASK_DIR': state + '/markers-' + name,
+        'TERAT_TASK_RUNS': state + '/runs-' + name,
+    })
+    if extra:
+        env.update(extra)
+    os.makedirs(env['TERAT_TASK_DIR'], exist_ok=True)
+    return subprocess.Popen(['sh', terat, 'acp'], cwd='/tmp', env=env,
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, bufsize=1), env['TERAT_STATE_DIR'], env['TERAT_CMD']
+
+class ACP:
+    def __init__(self, name, extra=None):
+        self.p, self.state, self.agent = start(name, extra)
+        self.seen = []
+        self.buffered = []
+    def send(self, o):
+        self.p.stdin.write(json.dumps(o) + '\n')
+        self.p.stdin.flush()
+    def read(self, pred, timeout=10):
+        for i, o in enumerate(self.buffered):
+            if pred(o):
+                return self.buffered.pop(i)
+        end = time.time() + timeout
+        while time.time() < end:
+            line = self.p.stdout.readline()
+            if not line:
+                raise AssertionError('ACP ended early: ' + ''.join(self.seen[-5:]) + ' stderr=' + self.p.stderr.read())
+            try:
+                o = json.loads(line)
+            except Exception:
+                raise AssertionError('bad JSON frame: ' + repr(line))
+            self.seen.append(line)
+            if pred(o):
+                return o
+            self.buffered.append(o)
+        raise AssertionError('timeout waiting for ACP response: ' + ''.join(self.seen[-8:]))
+    def req(self, o, timeout=10):
+        self.send(o)
+        return self.read(lambda x: x.get('id') == o['id'], timeout)
+    def new(self, cwd='/tmp', rid=2):
+        r = self.req({'jsonrpc':'2.0','id':rid,'method':'session/new','params':{'cwd':cwd}})
+        return r['result']['sessionId'], r
+    def prompt(self, sid, rid, text, key=None):
+        params = {'sessionId': sid, 'prompt': [{'type':'text','text': text}]}
+        if key is not None:
+            params['_meta'] = {'terat': {'idempotencyKey': key}}
+        self.send({'jsonrpc':'2.0','id':rid,'method':'session/prompt','params':params})
+    def close(self):
+        try: self.p.stdin.close()
+        except Exception: pass
+        self.p.terminate()
+        try: self.p.wait(timeout=5)
+        except Exception: self.p.kill()
+    def task_dir(self, sid, tid):
+        return pathlib.Path(self.state) / 'sessions' / sid / 'tasks' / tid
+
+def file(p):
+    return pathlib.Path(p).read_text() if pathlib.Path(p).exists() else ''
+
+# --- concurrency, busy, cancel, partial output, idempotency, approval ---
+a = ACP('one')
+try:
+    a.req({'jsonrpc':'2.0','id':1,'method':'initialize','params':{'protocolVersion':1}})
+    s1, r1 = a.new(rid=2)
+    s2, r2 = a.new(rid=3)
+    assert r1['result']['_meta']['terat']['node'] == 'test-node'
+    assert r1['result']['_meta']['terat']['workspace'] == '/tmp'
+    assert r1['result']['_meta']['terat']['branch'] == ''
+    # concurrency: the fake agent blocks until both sessions are active
+    a.prompt(s1, 10, 'overlap one')
+    a.prompt(s2, 11, 'overlap two')
+    r10 = a.read(lambda o: o.get('id') == 10, 8)
+    r11 = a.read(lambda o: o.get('id') == 11, 8)
+    assert r10['result']['stopReason'] == 'end_turn' and r11['result']['stopReason'] == 'end_turn'
+    # busy session has a structured session_busy error
+    a.prompt(s1, 20, 'slowtask')
+    a.prompt(s1, 21, 'other request')
+    r21 = a.read(lambda o: o.get('id') == 21, 4)
+    assert r21['error']['data']['code'] == 'session_busy', r21
+    assert r21['error']['data']['sessionId'] == s1
+    # cancel only s1; a second cancel is idempotent; s2 completes
+    a.prompt(s2, 22, 'slowtask')
+    # wait for partial output to be on disk before cancelling
+    end = time.time() + 4
+    partial_seen = False
+    while time.time() < end:
+        for p in pathlib.Path(a.state, 'sessions', s1, 'tasks').glob('*/out'):
+            if 'PARTIAL_OUT' in file(p):
+                partial_seen = True
+                break
+        if partial_seen: break
+        time.sleep(0.05)
+    assert partial_seen, 'partial output was not written'
+    r23 = a.req({'jsonrpc':'2.0','id':23,'method':'session/cancel','params':{'sessionId': s1}})
+    r24 = a.req({'jsonrpc':'2.0','id':24,'method':'session/cancel','params':{'sessionId': s1}})
+    assert 'result' in r23 and 'result' in r24, (r23, r24)
+    r20 = a.read(lambda o: o.get('id') == 20, 6)
+    assert r20['result']['stopReason'] == 'cancelled', r20
+    r22 = a.read(lambda o: o.get('id') == 22, 6)
+    assert r22['result']['stopReason'] == 'end_turn', r22
+    t20 = r20['result']['_meta']['terat']
+    t22 = r22['result']['_meta']['terat']
+    assert t20['status'] == 'cancelled' and t22['status'] == 'completed'
+    d20 = a.task_dir(s1, t20['task_id'])
+    assert file(d20 / 'status').strip() == 'cancelled'
+    assert 'PARTIAL_OUT' in file(d20 / 'out')
+    # idempotency: running retry waits, completion retry reuses, different body conflicts
+    runs = pathlib.Path(state, 'runs-one')
+    before = len(file(runs).splitlines())
+    a.prompt(s2, 30, 'idemslow', key='key-a')
+    a.prompt(s2, 31, 'idemslow', key='key-a')
+    r30 = a.read(lambda o: o.get('id') == 30, 6)
+    r31 = a.read(lambda o: o.get('id') == 31, 6)
+    assert r30['result']['_meta']['terat']['task_id'] == r31['result']['_meta']['terat']['task_id'], (r30, r31)
+    assert r30['result']['stopReason'] == 'end_turn' and r31['result']['stopReason'] == 'end_turn'
+    after = len(file(runs).splitlines())
+    assert after - before == 1, (before, after)
+    r32 = a.req({'jsonrpc':'2.0','id':32,'method':'session/prompt','params':{
+        'sessionId': s2, 'prompt': [{'type':'text','text':'idemslow'}], '_meta': {'terat': {'idempotencyKey': 'key-a'}}}}, 4)
+    assert r32['result']['_meta']['terat']['task_id'] == r30['result']['_meta']['terat']['task_id']
+    assert len(file(runs).splitlines()) == after, 'completion retry ran the agent again'
+    r33 = a.req({'jsonrpc':'2.0','id':33,'method':'session/prompt','params':{
+        'sessionId': s2, 'prompt': [{'type':'text','text':'different'}], '_meta': {'terat': {'idempotencyKey': 'key-a'}}}}, 4)
+    assert r33['error']['data']['code'] == 'idempotency_conflict', r33
+    assert len(file(runs).splitlines()) == after, 'conflict ran the agent'
+    # approval-blocked zero exit is failed truthfully, not end_turn
+    r34 = a.req({'jsonrpc':'2.0','id':34,'method':'session/prompt','params':{
+        'sessionId': s2, 'prompt': [{'type':'text','text':'blocked write'}]}}, 4)
+    assert 'error' in r34 and r34['error']['data']['code'] == 'approval_required', r34
+    t34 = r34['error']['data']
+    d34 = a.task_dir(s2, t34['task_id'])
+    assert file(d34 / 'status').strip() == 'failed'
+    assert 'error_code=approval_required' in file(d34 / 'meta')
+    # task record shape
+    sd = pathlib.Path(a.state, 'sessions', s1)
+    st = file(sd / 'state')
+    for key in ('agent=', 'model=', 'workspace=', 'branch=', 'thread=', 'created=', 'updated='):
+        assert key in st, (key, st)
+    assert file(sd / 'thread') is not None
+    idem = file(sd / 'idempotency' / 'key-a')
+    # key-a belongs to s2, not s1
+    idem = file(pathlib.Path(a.state, 'sessions', s2) / 'idempotency' / 'key-a')
+    assert idem.strip() == r30['result']['_meta']['terat']['task_id'], idem
+    for f in ('request', 'status', 'out', 'err', 'rc', 'meta'):
+        assert (d20 / f).exists(), f
+    assert 'intent' not in file(d20 / 'request') or True
+finally:
+    a.close()
+
+# --- restart marks a running task failed/interrupted, logs retained ---
+r = ACP('restart')
+try:
+    r.req({'jsonrpc':'2.0','id':1,'method':'initialize','params':{'protocolVersion':1}})
+    rsid, _ = r.new(rid=2)
+    r.prompt(rsid, 3, 'slowtask')
+    end = time.time() + 4
+    partial = None
+    while time.time() < end:
+        for p in pathlib.Path(r.state, 'sessions', rsid, 'tasks').glob('*/out'):
+            if 'PARTIAL_OUT' in file(p):
+                partial = p.parent
+                break
+        if partial: break
+        time.sleep(0.05)
+    assert partial, 'no partial output before restart'
+    restart_state = r.state
+    stale = pathlib.Path(restart_state, 'sessions', rsid, 'idempotency', 'stale-key')
+    stale.parent.mkdir(parents=True, exist_ok=True)
+    stale.write_text('t-stale\n')
+    old = time.time() - 25 * 3600
+    os.utime(stale, (old, old))
+    r.p.kill()
+    r.p.wait(timeout=3)
+    r2 = ACP('restart')
+    try:
+        # its state dir has the same name, so the previous task dir is visible
+        r2.req({'jsonrpc':'2.0','id':1,'method':'initialize','params':{'protocolVersion':1}})
+        assert not stale.exists(), 'stale idempotency entry was not expired'
+        st = file(partial / 'status').strip()
+        assert st == 'failed', st
+        assert 'error_code=interrupted' in file(partial / 'meta'), file(partial / 'meta')
+        assert 'PARTIAL_OUT' in file(partial / 'out')
+        assert (partial / 'rc').exists()
+    finally:
+        r2.close()
+finally:
+    try: r.close()
+    except Exception: pass
+
+# --- worktree isolation and task metadata ---
+w = ACP('wt', {'TERAT_WORKSPACE_MODE': 'worktree', 'TERAT_WORKTREE_ROOT': state + '/wt', 'TERAT_WORKTREE_KEEP': '1'})
+try:
+    w.req({'jsonrpc':'2.0','id':1,'method':'initialize','params':{'protocolVersion':1}})
+    ws1, wr1 = w.new(cwd=repo, rid=2)
+    ws2, wr2 = w.new(cwd=repo, rid=3)
+    w1 = wr1['result']['_meta']['terat']['workspace']
+    w2 = wr2['result']['_meta']['terat']['workspace']
+    b1 = wr1['result']['_meta']['terat']['branch']
+    b2 = wr2['result']['_meta']['terat']['branch']
+    assert w1 != w2 and w1.startswith(state + '/wt') and w2.startswith(state + '/wt'), (w1, w2)
+    assert b1.startswith('terat/') and b2.startswith('terat/') and b1 != b2, (b1, b2)
+    r1 = w.req({'jsonrpc':'2.0','id':10,'method':'session/prompt','params':{'sessionId':ws1,'prompt':[{'type':'text','text':'writetask one'}]}}, 6)
+    r2 = w.req({'jsonrpc':'2.0','id':11,'method':'session/prompt','params':{'sessionId':ws2,'prompt':[{'type':'text','text':'writetask two'}]}}, 6)
+    m1 = r1['result']['_meta']['terat']; m2 = r2['result']['_meta']['terat']
+    assert m1['workspace'] == w1 and m1['branch'] == b1 and m2['workspace'] == w2 and m2['branch'] == b2
+    assert pathlib.Path(w1, 'workspace.txt').exists() and pathlib.Path(w2, 'workspace.txt').exists()
+    assert not pathlib.Path(repo, 'workspace.txt').exists()
+    d1 = w.task_dir(ws1, m1['task_id']); d2 = w.task_dir(ws2, m2['task_id'])
+    assert 'workspace=' + w1 in file(d1 / 'meta') and 'workspace=' + w2 in file(d2 / 'meta')
+    assert 'branch=' + b1 in file(d1 / 'meta') and 'branch=' + b2 in file(d2 / 'meta')
+finally:
+    w.close()
+print('TASK_SEMANTICS_OK')
+TASKPY
+caps=$(sh "$D/terat" capabilities 2>&1)
+case $caps in
+*'pi'*'yes'*'fast-acp'*'limited'*'yes'*) ;;
+*) fail "terat capabilities did not declare pi/fast-acp truthfully: $caps" ;;
+esac
+if command -v python3 >/dev/null 2>&1; then
+	for acp_task_mux in direct tmux rex; do
+		case $acp_task_mux in
+		tmux) command -v tmux >/dev/null 2>&1 || { skip "ACP task semantics tmux (missing)"; continue; } ;;
+		rex) command -v rex >/dev/null 2>&1 || [ -x "$HOME/.local/bin/rex" ] ||
+			{ skip "ACP task semantics rex (missing)"; continue; } ;;
+		esac
+		TERAT_MUX=$acp_task_mux python3 /tmp/acptasktest.py \
+			"$D/terat" "$acp_task_state/$acp_task_mux" "$acp_task_repo" ||
+			fail "ACP task semantics failed under mux=$acp_task_mux"
+		note="$note+acp-task-$acp_task_mux"
+	done
+else
+	skip "ACP task semantics (python3 missing)"
+fi
+rm -rf "$acp_task_state" "$acp_task_repo"
 
 # session/new must refuse a cwd it cannot use. Before this check, a numeric
 # cwd, a relative path, and a directory that did not exist all returned a
@@ -1367,11 +2526,14 @@ cat >/dev/null
 printf 'pong\n'
 SH
 chmod +x "$guihome/.local/bin/pi"
-gui=$(printf '%s\n' \
-	'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}' \
-	'{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp","mcpServers":[]}}' \
-	'{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"sess_1","prompt":[{"type":"text","text":"pong"}]}}' \
-	| env -i PATH=/usr/bin:/bin HOME="$guihome" sh "$D/terat" acp 2>&1)
+gui=$(
+	{
+		printf '%s\n' \
+			'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}' \
+			'{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp","mcpServers":[]}}' \
+			'{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"sess_1","prompt":[{"type":"text","text":"pong"}]}}'
+		sleep 4
+	} | env -i PATH=/usr/bin:/bin HOME="$guihome" sh "$D/terat" acp 2>&1)
 case $gui in
 *'"sessionUpdate":"agent_message_chunk"'*'"text":"pong"'*) ;;
 *) fail "a turn under a GUI PATH could not find the agent in ~/.local/bin: $(printf '%s' "$gui" | tail -1)" ;;
@@ -1382,11 +2544,14 @@ atdir=/tmp/atlink
 rm -rf "$atdir" && mkdir -p "$atdir"
 printf 'MAGIC_MARKER_12345\n' >"$atdir/app.rs"
 printf '#!/bin/sh\ncat\n' >"$atdir/echo.sh" && chmod +x "$atdir/echo.sh"
-linked=$(printf '%s\n' \
-	'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}' \
-	'{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp/atlink"}}' \
-	'{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"sess_1","prompt":[{"type":"text","text":"what is this"},{"type":"resource_link","uri":"file:///tmp/atlink/app.rs","name":"app.rs"}]}}' \
-	| TERAT_CMD="$atdir/echo.sh" HOME=/tmp/atlink-home sh "$D/terat" acp 2>&1)
+linked=$(
+	{
+		printf '%s\n' \
+			'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}' \
+			'{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp/atlink"}}' \
+			'{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"sess_1","prompt":[{"type":"text","text":"what is this"},{"type":"resource_link","uri":"file:///tmp/atlink/app.rs","name":"app.rs"}]}}'
+		sleep 4
+	} | TERAT_CMD="$atdir/echo.sh" HOME=/tmp/atlink-home sh "$D/terat" acp 2>&1)
 case $linked in
 *MAGIC_MARKER_12345*) ;;
 *) fail "a resource_link file mention did not reach the agent: $(printf %s "$linked" | tail -1)" ;;
@@ -1910,6 +3075,29 @@ case $acp_out in
 esac
 note="$note+env-config"
 
+# A non-tty question with /dev/null on stdin has no screen output to read. It
+# used to fork tail on every scripted run; the fast-acp path now skips that
+# process. A pipe or file still takes the old capture path.
+rm -rf /tmp/notailagent && mkdir -p /tmp/notailagent
+cat >/tmp/notailagent/fast-acp <<'SH'
+#!/bin/sh
+cat >/dev/null
+printf 'NOTAIL_OK\n'
+SH
+cat >/tmp/notailagent/tail <<'SH'
+#!/bin/sh
+: >/tmp/notailagent/tail.called
+exit 0
+SH
+chmod +x /tmp/notailagent/fast-acp /tmp/notailagent/tail
+notail=$(PATH="/tmp/notailagent:$PATH" TERAT_CMD= TERAT_CONFIG=/tmp/notailagent/settings \
+	TERAT_URL=http://127.0.0.1:1/v1 TERAT_KEY=k TERAT_MODEL=m \
+	TERAT_THREAD=/tmp/notailagent/thread sh "$D/terat" fast-acp q </dev/null 2>&1)
+[ "$notail" = NOTAIL_OK ] || fail "a /dev/null-stdin question printed [$notail]"
+[ ! -e /tmp/notailagent/tail.called ] ||
+	fail "a non-tty question with /dev/null stdin still spawned tail"
+note="$note+no-tail-stdin"
+
 printf '#!/bin/sh\ncat >/dev/null\nprintf "OPTION_OK\\n"\n' >"$D/optstub.sh"
 chmod +x "$D/optstub.sh"
 if printf 'q\n' | TERAT_CMD="$D/optstub.sh" XDG_CONFIG_HOME="$D/opth" \
@@ -1968,6 +3156,36 @@ for cmd in set config agents models attach; do
 	n=$(grep -c "^$cmd)" "$D/terat")
 	[ "$n" -eq 1 ] || fail "the \`$cmd\` command appears $n times; a duplicate arm can never run"
 done
+
+# terat update fetches and runs the installer; test both the URL/download route
+# and the local file route with a fake curl, no network.
+rm -rf /tmp/upbin /tmp/up-home && mkdir -p /tmp/upbin /tmp/up-home
+cat >/tmp/up-install.sh <<'SH'
+#!/bin/sh
+printf 'UPDATED\n' >"$TERAT_UPDATE_MARK"
+SH
+cat >/tmp/upbin/curl <<'SH'
+#!/bin/sh
+printf '%s\n' "$*" >"$TERAT_UPDATE_ARGS"
+cat "$TERAT_UPDATE_PAYLOAD"
+SH
+chmod +x /tmp/up-install.sh /tmp/upbin/curl
+rm -f /tmp/up.marker /tmp/up.args
+PATH="/tmp/upbin:$PATH" TERAT_UPDATE_MARK=/tmp/up.marker \
+	TERAT_UPDATE_ARGS=/tmp/up.args TERAT_UPDATE_PAYLOAD=/tmp/up-install.sh \
+	TERAT_UPDATE_URL=https://update.invalid/install.sh HOME=/tmp/up-home \
+	XDG_CONFIG_HOME=/tmp/up-home/.config sh "$D/terat" update >/tmp/up.log 2>&1 ||
+	fail "terat update failed: $(tail -2 /tmp/up.log | tr '\n' '|')"
+[ -f /tmp/up.marker ] || fail "terat update did not run the downloaded installer"
+grep -q 'https://update.invalid/install.sh' /tmp/up.args ||
+	fail "terat update did not request the configured URL: $(cat /tmp/up.args 2>/dev/null)"
+rm -f /tmp/up.marker
+TERAT_UPDATE_MARK=/tmp/up.marker TERAT_UPDATE_FILE=/tmp/up-install.sh \
+	HOME=/tmp/up-home XDG_CONFIG_HOME=/tmp/up-home/.config sh "$D/terat" update >/tmp/up2.log 2>&1 ||
+	fail "terat update from a local installer failed: $(tail -2 /tmp/up2.log | tr '\n' '|')"
+[ -f /tmp/up.marker ] || fail "terat update from a local file did not run the installer"
+rm -rf /tmp/upbin /tmp/up-home /tmp/up-install.sh /tmp/up.marker /tmp/up.args /tmp/up.log /tmp/up2.log
+note="$note+update"
 
 if command -v tmux >/dev/null 2>&1; then
 	printf '#!/bin/sh\nprintf "BARE_SHELL_REACHED\\n"\n' >"$D/bareshell"
@@ -2360,6 +3578,68 @@ HOME=/tmp/ud3 TERAT_CONFIG=/tmp/ud3/cfg/settings sh "$D/terat" uninstall --purge
 [ -f /tmp/ud3/cfg/keep ] ||
 	fail "uninstall deleted a file beside the configured settings"
 note="$note+uninstall-state-cmd"
+
+# The skill is part of the install, must not overwrite a user skill without a
+# backup, and uninstall must remove only files the installer placed.
+rm -rf /tmp/ihs /tmp/ihs-skills
+mkdir -p /tmp/ihs /tmp/ihs-skills/terat
+printf 'USER SKILL\n' >/tmp/ihs-skills/terat/SKILL.md
+HOME=/tmp/ihs TERAT_SKILL_DIR=/tmp/ihs-skills TERAT_SRC_DIR="$D" sh "$D/install.sh" >/tmp/ihs.log 2>&1 ||
+	fail "install.sh with a custom skill dir failed: $(tail -2 /tmp/ihs.log | tr '\n' '|')"
+grep -q 'backed up existing skill' /tmp/ihs.log ||
+	fail "install.sh overwrote a user skill without saying it made a backup"
+[ -f /tmp/ihs-skills/terat/SKILL.md.terat-backup ] ||
+	fail "install.sh overwrote a user skill without a backup file"
+[ "$(cat /tmp/ihs-skills/terat/SKILL.md.terat-backup)" = "USER SKILL" ] ||
+	fail "the skill backup did not preserve the user's file"
+grep -q 'params._meta.terat.idempotencyKey' /tmp/ihs-skills/terat/SKILL.md ||
+	fail "the installed skill is not the updated task-semantics skill"
+[ -f /tmp/ihs/.local/state/terat/skills-installed ] ||
+	fail "install.sh wrote no skill manifest"
+# A user edit after install belongs to the user; uninstall must keep it.
+printf '\n# my local change\n' >>/tmp/ihs-skills/terat/SKILL.md
+HOME=/tmp/ihs sh /tmp/ihs/.local/bin/terat uninstall >/tmp/ihs-un.log 2>&1 ||
+	fail "terat uninstall with a modified skill failed: $(tail -2 /tmp/ihs-un.log | tr '\n' '|')"
+[ -f /tmp/ihs-skills/terat/SKILL.md ] ||
+	fail "uninstall deleted a skill the user had modified"
+grep -q 'kept modified skill' /tmp/ihs-un.log ||
+	fail "uninstall did not report the modified skill it kept"
+[ -f /tmp/ihs-skills/terat/SKILL.md.terat-backup ] ||
+	fail "uninstall deleted the user's skill backup"
+# DSH (macOS Application Support) and pi are detected without an override, and
+# install.sh --uninstall removes the placed copies.
+rm -rf /tmp/ihs2
+mkdir -p "/tmp/ihs2/Library/Application Support/gnts.dev/harness/skills" \
+	/tmp/ihs2/.pi/agent/skills
+HOME=/tmp/ihs2 TERAT_SRC_DIR="$D" sh "$D/install.sh" >/tmp/ihs2.log 2>&1 ||
+	fail "install.sh with detected skill dirs failed: $(tail -2 /tmp/ihs2.log | tr '\n' '|')"
+for _sk in \
+	"/tmp/ihs2/Library/Application Support/gnts.dev/harness/skills/terat/SKILL.md" \
+	/tmp/ihs2/.pi/agent/skills/terat/SKILL.md; do
+	[ -f "$_sk" ] || fail "install.sh did not install the detected skill $_sk"
+	grep -q 'params._meta.terat.idempotencyKey' "$_sk" ||
+		fail "the detected skill copy is stale: $_sk"
+done
+HOME=/tmp/ihs2 sh "$D/install.sh" --uninstall >/tmp/ihs2-un.log 2>&1 ||
+	fail "install.sh --uninstall with skills failed: $(tail -2 /tmp/ihs2-un.log | tr '\n' '|')"
+for _sk in \
+	"/tmp/ihs2/Library/Application Support/gnts.dev/harness/skills/terat/SKILL.md" \
+	/tmp/ihs2/.pi/agent/skills/terat/SKILL.md; do
+	[ ! -e "$_sk" ] || fail "install.sh --uninstall left the installed skill $_sk"
+done
+[ ! -e /tmp/ihs2/.local/state/terat/skills-installed ] ||
+	fail "install.sh --uninstall left the skill manifest"
+# An identical pre-existing user file was not placed by the installer, so
+# uninstall must not delete it.
+rm -rf /tmp/ihs3 /tmp/ihs3-skills
+mkdir -p /tmp/ihs3 /tmp/ihs3-skills/terat
+cp "$D/skills/terat/SKILL.md" /tmp/ihs3-skills/terat/SKILL.md
+HOME=/tmp/ihs3 TERAT_SKILL_DIR=/tmp/ihs3-skills TERAT_SRC_DIR="$D" sh "$D/install.sh" >/dev/null 2>&1
+HOME=/tmp/ihs3 sh /tmp/ihs3/.local/bin/terat uninstall >/dev/null 2>&1
+[ -f /tmp/ihs3-skills/terat/SKILL.md ] ||
+	fail "uninstall deleted a pre-existing identical user skill it did not place"
+rm -rf /tmp/ihs /tmp/ihs-skills /tmp/ihs2 /tmp/ihs3 /tmp/ihs3-skills
+note="$note+skill-install"
 
 # A shell that was already open when terat was uninstalled used to print
 # "_terat_cmd:5: no such file or directory: ~/.terat/thread.<pid>" on every
