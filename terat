@@ -1160,17 +1160,24 @@ __TERAT_ACP_AWK__
 		printf '%s' "$1" | awk -v mode=id -f "$acp_awk"
 	}
 	# The main loop and background turn workers all write JSON lines to the
-	# same stdout. A mkdir lock serialises complete lines; it is the only
-	# shared mutable state besides the per-session files. Keep the lock hold
-	# time to one printf, and never call another emitter while holding it.
+	# same stdout. A noclobber file lock serialises complete lines without
+	# spawning mkdir on every emission; it is the only shared mutable state
+	# besides the per-session files. Keep the lock hold time to one printf,
+	# and never call another emitter while holding it.
 	acp_lock() {
 		acp_lk=$acp_tmp/emit.lock
-		while ! mkdir "$acp_lk" 2>/dev/null; do
+		while :; do
+			set -C
+			if : >"$acp_lk" 2>/dev/null; then
+				set +C
+				return 0
+			fi
+			set +C
 			sleep 0.01 2>/dev/null || sleep 1
 		done
 	}
 	acp_unlock() {
-		rmdir "$acp_lk" 2>/dev/null
+		rm -f "$acp_lk" 2>/dev/null
 	}
 	acp_emit() {
 		acp_lock
@@ -1341,7 +1348,11 @@ __TERAT_ACP_AWK__
 		[ -n "$acp_sessions_dir" ] || return 0
 		_acp_st_f=$acp_sessions_dir/$1/state
 		[ -f "$_acp_st_f" ] || return 0
-		_acp_st_n=$(date +%s 2>/dev/null || printf 0)
+		if [ -n "${2:-}" ]; then
+			_acp_st_n=$2
+		else
+			_acp_st_n=$(date +%s 2>/dev/null || printf 0)
+		fi
 		_acp_st_t=$_acp_st_f.tmp.$$
 		: >"$_acp_st_t" 2>/dev/null || return 0
 		while IFS= read -r _acp_st_l || [ -n "$_acp_st_l" ]; do
@@ -1365,7 +1376,6 @@ __TERAT_ACP_AWK__
 		fi
 		_acp_tmw_code=$7
 		[ -n "$_acp_tmw_prev" ] && _acp_tmw_code=$_acp_tmw_prev
-		_acp_tmw=$1/meta.tmp.$$
 		{
 			printf 'node=%s\n' "$2"
 			printf 'agent=%s\n' "$3"
@@ -1373,8 +1383,7 @@ __TERAT_ACP_AWK__
 			printf 'workspace=%s\n' "$5"
 			printf 'branch=%s\n' "$6"
 			printf 'error_code=%s\n' "$_acp_tmw_code"
-		} >"$_acp_tmw" 2>/dev/null && mv "$_acp_tmw" "$1/meta" 2>/dev/null ||
-			rm -f "$_acp_tmw" 2>/dev/null
+		} >"$1/meta" 2>/dev/null || :
 	}
 	acp_task_meta_error() {
 		_acp_tme_d=$1
@@ -1406,7 +1415,8 @@ __TERAT_ACP_AWK__
 	acp_task_status_set() {
 		_acp_tss_d=$1
 		_acp_tss_s=$2
-		_acp_tss_cur=$(cat "$_acp_tss_d/status" 2>/dev/null)
+		_acp_tss_cur=''
+		IFS= read -r _acp_tss_cur <"$_acp_tss_d/status" 2>/dev/null || :
 		case $_acp_tss_cur in
 		completed | failed | cancelled) return 0 ;;
 		esac
@@ -1420,8 +1430,10 @@ __TERAT_ACP_AWK__
 			rm -f "$1/rc.tmp.$$" 2>/dev/null
 	}
 	acp_blocked() {
+		# Only the final answer is agent output; raw out/err also contain
+		# system prompts and tool descriptions that mention approval.
 		grep -Eqi 'needs? (your )?approval|need approval|approval.*blocked|blocked.*approval|write.*blocked|blocked.*write|got blocked' \
-			"$1/out" "$1/err" 2>/dev/null
+			"$1/answer" 2>/dev/null
 	}
 	acp_request_sig() {
 		_acp_rs_q=$(printf '%s' "$1" | awk -v mode=text -f "$acp_awk")
@@ -1531,7 +1543,10 @@ __TERAT_ACP_AWK__
 		acp_mtdir=$5
 		case $acp_mux in
 		direct)
-			sh "$acp_mrun" </dev/null >/dev/null 2>"$acp_mtdir/muxerr" &
+			# Source the generated runner in the background subshell instead of
+			# exec'ing another sh: the runner is already POSIX sh and this saves
+			# one process spawn on every direct ACP task.
+			( . "$acp_mrun" ) </dev/null >/dev/null 2>"$acp_mtdir/muxerr" &
 			printf '%s\n' "$!" >"$acp_mtdir/pid"
 			return 0 ;;
 		tmux)
@@ -1653,7 +1668,7 @@ __TERAT_ACP_AWK__
 					esac
 			acp_mwpolls=$((acp_mwpolls + 1))
 			if [ "$acp_mwpolls" -le 30 ]; then
-				sleep 0.01 2>/dev/null || sleep 1
+				sleep 0.005 2>/dev/null || sleep 1
 			else
 				sleep 0.1 2>/dev/null || sleep 1
 			fi
@@ -1669,8 +1684,9 @@ __TERAT_ACP_AWK__
 		acp_etdir=$3
 		acp_eclear=${4:-0}
 		[ "$acp_eclear" = 1 ] && acp_state_touch "$acp_esid"
-		acp_etid=$(basename "$acp_etdir")
-		acp_estatus=$(cat "$acp_etdir/status" 2>/dev/null)
+		acp_etid=${acp_etdir##*/}
+		acp_estatus=''
+		IFS= read -r acp_estatus <"$acp_etdir/status" 2>/dev/null || :
 		acp_enode='' acp_eagent='' acp_emodel='' acp_eworkspace='' acp_ebranch='' acp_eerr=''
 		if [ -f "$acp_etdir/meta" ]; then
 			while IFS= read -r _acp_em_l || [ -n "$_acp_em_l" ]; do
@@ -1742,10 +1758,12 @@ __TERAT_ACP_AWK__
 		acp_wrsid=$1
 		acp_wrid=$2
 		acp_wrdir=$3
-		acp_wrtid=$(basename "$acp_wrdir")
+		acp_wrtid=${acp_wrdir##*/}
 		while :; do
-			acp_wrst=$(cat "$acp_wrdir/status" 2>/dev/null)
-			acp_wrbusy=$(cat "$acp_tmp/busy.$acp_wrsid" 2>/dev/null)
+			acp_wrst=''
+			IFS= read -r acp_wrst <"$acp_wrdir/status" 2>/dev/null || :
+			acp_wrbusy=''
+			IFS= read -r acp_wrbusy <"$acp_tmp/busy.$acp_wrsid" 2>/dev/null || :
 			case $acp_wrst in
 			completed | failed | cancelled)
 				# The original worker removes the busy marker under the emit
@@ -1768,8 +1786,7 @@ __TERAT_ACP_AWK__
 		exec 0</dev/null 4<&-
 		acp_sessdir=$(acp_var sessdir "$acp_tsid")
 		acp_tdir=$acp_sessdir/tasks/$acp_ttask
-		acp_line=$(cat "$acp_tdir/request" 2>/dev/null)
-		acp_q=$(printf '%s' "$acp_line" | awk -v mode=text -f "$acp_awk")
+		acp_q=$(cat "$acp_tdir/q" 2>/dev/null)
 		if [ -z "$acp_q" ]; then
 			acp_task_status_set "$acp_tdir" failed
 			acp_task_meta_error "$acp_tdir" prompt_empty
@@ -1798,17 +1815,6 @@ __TERAT_ACP_AWK__
 		acp_qf=$acp_tdir/q
 		acp_argsf=$acp_tdir/args
 		acp_runner=$acp_tdir/runner
-		: >"$acp_argsf"
-		acp_np=$(acp_paths "$acp_line")
-		if [ -n "$acp_np" ]; then
-			OLDIFS=$IFS
-			IFS='
-'
-			for acp_one in $acp_np; do
-				[ -n "$acp_one" ] && printf '%s\n' "$acp_one" >>"$acp_argsf"
-			done
-			IFS=$OLDIFS
-		fi
 		: >"$acp_outf"
 		: >"$acp_errf"
 		printf '%s\n' "$acp_q" >"$acp_qf"
@@ -1892,7 +1898,8 @@ __TERAT_ACP_AWK__
 			acp_emit_task "$acp_tsid" "$acp_treq" "$acp_tdir" 1
 			return 0
 		fi
-		acp_rc=$(cat "$acp_rcf" 2>/dev/null)
+		acp_rc=''
+		IFS= read -r acp_rc <"$acp_rcf" 2>/dev/null || :
 		case $acp_rc in
 		'' | *[!0-9]*)
 			mux_destroy "$acp_tsid" "$acp_tturn" "$acp_tdir"
@@ -2034,7 +2041,7 @@ __TERAT_ACP_AWK__
 					fi
 				done
 			fi
-		rmdir "$acp_tmp/emit.lock" 2>/dev/null
+		rm -f "$acp_tmp/emit.lock" 2>/dev/null
 	}
 	trap 'acp_cleanup; run_cleanup' EXIT
 	trap 'acp_cleanup; run_cleanup; exit 130' INT TERM
@@ -2274,7 +2281,10 @@ __TERAT_ACP_AWK__
 			acp_sessdir=$(acp_var sessdir "$acp_sid")
 			[ -n "$acp_sessdir" ] || acp_sessdir=$acp_tmp/session.$acp_sid
 			mkdir -p "$acp_sessdir/tasks" "$acp_sessdir/idempotency" 2>/dev/null || :
-			acp_idemkey=$(acp_meta idempotencyKey "$acp_line")
+			case $acp_line in
+			*idempotencyKey*) acp_idemkey=$(acp_meta idempotencyKey "$acp_line") ;;
+			*) acp_idemkey='' ;;
+			esac
 			if [ -n "$acp_idemkey" ]; then
 				acp_idemfile=$(acp_idem_path "$acp_sessdir" "$acp_idemkey")
 				acp_idem_expire "$acp_idemfile"
@@ -2323,7 +2333,8 @@ __TERAT_ACP_AWK__
 			acp_tn=${acp_tn:-0}
 			acp_tn=$((acp_tn + 1))
 			acp_task_n=$((acp_task_n + 1))
-			acp_taskid=t_$(date +%s 2>/dev/null || printf 0)_$$_$acp_task_n
+			acp_now=$(date +%s 2>/dev/null || printf 0)
+			acp_taskid=t_${acp_now}_$$_$acp_task_n
 			acp_tdir=$acp_sessdir/tasks/$acp_taskid
 			if ! mkdir -p "$acp_tdir" 2>/dev/null; then
 				acp_error "$acp_id" -32000 'could not create the task record'
@@ -2332,12 +2343,27 @@ __TERAT_ACP_AWK__
 			if ! (umask 077; printf '%s\n' "$acp_line" >"$acp_tdir/request" &&
 				printf 'in_progress\n' >"$acp_tdir/status" &&
 				: >"$acp_tdir/out" && : >"$acp_tdir/err" &&
+				printf '%s\n' "$acp_q" >"$acp_tdir/q" &&
+				: >"$acp_tdir/args" &&
 				printf '%s\n' "$$" >"$acp_tdir/owner" &&
 				printf '%s\n' "$acp_mux" >"$acp_tdir/mux" &&
 				printf '%s\n' "$acp_tn" >"$acp_tdir/turn") 2>/dev/null; then
 				rm -rf "$acp_tdir" 2>/dev/null
 				acp_error "$acp_id" -32000 'could not stage the prompt'
 				continue
+			fi
+			case $acp_line in
+			*resource_link*) acp_np=$(acp_paths "$acp_line") ;;
+			*) acp_np='' ;;
+			esac
+			if [ -n "$acp_np" ]; then
+				OLDIFS=$IFS
+				IFS='
+'
+				for acp_one in $acp_np; do
+					[ -n "$acp_one" ] && printf '%s\n' "$acp_one" >>"$acp_tdir/args"
+				done
+				IFS=$OLDIFS
 			fi
 			acp_where=$(acp_var dir "$acp_sid")
 			acp_branch=$(acp_var branch "$acp_sid")
@@ -2355,7 +2381,7 @@ __TERAT_ACP_AWK__
 			eval "acp_active_turn_$acp_sid=\$acp_tn"
 			eval "acp_active_task_$acp_sid=\$acp_taskid"
 			printf '%s\n' "$acp_taskid" >"$acp_tmp/busy.$acp_sid"
-			acp_state_touch "$acp_sid"
+			acp_state_touch "$acp_sid" "$acp_now"
 			acp_turn "$acp_sid" "$acp_id" "$acp_tn" "$acp_taskid" &
 			acp_wpid=$!
 			eval "acp_worker_$acp_sid=\$acp_wpid" ;;
@@ -3440,7 +3466,7 @@ if [ "$agent" = fast-acp ] && [ -z "${TERAT_CMD:-}" ]; then
 		;;
 	esac
 fi
-{
+prompt_body() {
 	printf 'Question: %s\n' "$q"
 	printf '\n--- context, for reference only; already true, do not act on it ---\n'
 	# The shell history comes first because it is the one part that only grows:
@@ -3456,7 +3482,16 @@ fi
 	here
 	[ -n "$out" ] && printf 'Output already on screen:\n%s\n\n' "$out"
 	[ -n "$ctx_attached" ] && { printf 'Attached files:\n'; cat "$tmp.attach"; }
-} | run_harness >"$tmp" 2>"$tmp.err" &
+}
+if [ -n "$direct_fast" ] && [ -z "$spin_fd" ]; then
+	# A non-tty fast-acp run can read its prompt from a file. This removes the
+	# writer subshell and pipe from the one-shot path; the agent still gets the
+	# same bytes on stdin.
+	prompt_body >"$tmp.in"
+	run_harness <"$tmp.in" >"$tmp" 2>"$tmp.err" &
+else
+	prompt_body | run_harness >"$tmp" 2>"$tmp.err" &
+fi
 pid=$!
 if [ -n "$direct_fast" ]; then
 	watchdog=''

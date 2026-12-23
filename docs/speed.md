@@ -655,3 +655,31 @@ fast path, single metadata read, duplicate-write removal and adaptive polling.
 Those timings include the nested agent startup and task-record I/O; real model
 latency still dominates. `test/bench-agents.sh` covers the one-shot rows;
 `test/check.sh` covers task semantics and the update/skill routes.
+
+### Final optimization pass
+
+After the task/skill work, the ACP hot path and the fast-acp one-shot prompt
+launch were tightened: noclobber lock instead of mkdir, source the direct runner
+instead of spawning a second sh, write the prompt/args once in the main loop,
+use shell builtins for status/rc and basename, skip meta/path awk when the fields
+are absent, direct-write initial metadata, combine one timestamp per prompt,
+5 ms early polling, and a prompt file instead of a writer subshell for non-tty
+fast-acp. Re-measured on 2026-12-23:
+
+| fake endpoint n=15 | direct median | through terat median | paired added | share |
+| --- | ---: | ---: | ---: | ---: |
+| fast-acp | 5.31 ms | 25.97 ms | +20.57 ms | 79% |
+| pi | 274.53 ms | 316.49 ms | +42.67 ms | 13% |
+| zerostack | 53.44 ms | 82.98 ms | +29.39 ms | 35% |
+
+| real endpoint n=15 | direct median | through terat median | paired added | share |
+| --- | ---: | ---: | ---: | ---: |
+| fast-acp | 1029.31 ms | 1263.22 ms | +136.95 ms | 11% |
+| pi | 1500.50 ms | 1546.35 ms | +44.27 ms | 3% |
+| zerostack | 1300.53 ms | 1372.27 ms | +86.70 ms | 6% |
+
+Quick ACP prompt (fake agent): direct medians ranged 167-199 ms in repeated
+n=15/25 runs (min 138.6 ms), down from the pre-optimization ~363 ms median;
+tmux and Rex remained load-sensitive (tmux ~187-319 ms, Rex ~270-335 ms).
+The one-shot base stayed within variance and the full suite passed with
+`RESULT=PASS` after this pass.

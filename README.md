@@ -517,18 +517,19 @@ permissions, and session load/resume, use `opencode acp`, `claude-agent-acp`, or
 The command itself is not the slow part on a local endpoint. A 2026-12-22
 microsecond-timed benchmark against an instant local model, with direct and
 through-terat runs interleaved in the same loop, gave median direct / through
-terat times of **fast-acp 5.36 / 27.05 ms**, **pi 281.78 / 350.07 ms**, and
-**zerostack 51.74 / 82.64 ms** (n=15; empty thread and working directory; the
-direct column includes each agent's startup and turn). Pi's own roughly 197 ms
+terat times of **fast-acp 5.31 / 25.97 ms**, **pi 274.53 / 316.49 ms**, and
+**zerostack 53.44 / 82.98 ms** (n=15; empty thread and working directory; the
+direct column includes each agent's startup and turn). Pi's own roughly 194 ms
 boot dominates its answer; fast-acp's 5 ms turn is smaller than terat's roughly
-22 ms wrapper, and zerostack's roughly 31 ms wrapper is 37% of its instant turn.
+21 ms wrapper, and zerostack's roughly 29 ms wrapper is 35% of its instant turn.
 Against the real endpoint configured on this machine (n=15, same prompt),
-medians were fast-acp 1007.09/1128.07 ms, pi 1523.65/1539.28 ms, and zerostack
-1279.88/1340.58 ms; the paired added cost was +167.67, +1.66 and +48.17 ms
-(15%, 0% and 4%). A real question is dominated by model wait, which varies by
+medians were fast-acp 1029.31/1263.22 ms, pi 1500.50/1546.35 ms, and zerostack
+1300.53/1372.27 ms; the paired added cost was +136.95, +44.27 and +86.70 ms
+(11%, 3% and 6%). A real question is dominated by model wait, which varies by
 hundreds of milliseconds or seconds between requests. The ACP task runner's
-quick fake-agent prompt median was 189.42 ms direct, 234.54 ms through tmux and
-340.37 ms through Rex (n=15). Numbers move with load and with what config the
+quick fake-agent direct prompt was ~140-200 ms depending on load, down from
+~360 ms before the optimization pass; tmux and Rex add their own margin.
+Numbers move with load and with what config the
 agent has to build; `test/bench-agents.sh` reproduces both comparisons and
 `docs/speed.md` has the method, variance and history.
 `test/check.sh` also contains an instant-answer latency gate.
