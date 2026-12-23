@@ -60,16 +60,19 @@ Use these only when `terat` is on this machine and configured
 ```sh
 terat 'question'
 terat pi 'question'          # writes files, runs shell/tests
-terat fast-acp 'question'    # read-only/review more likely; may block on approval for writes
+terat fast-acp 'question'    # can write in the workspace; restricted actions may need approval
 printf '%s\n' "$long_prompt" | terat pi    # multiline / leading-dash prompts
 ```
 
 - Configuration keys are set with `terat set url|key|model|agent|trace`. Never
   print the key or paste `~/.config/terat/settings` into output.
-- `pi` can edit files and run commands; `fast-acp` can require interactive
-  approval for shell writes and may only create files via its own tool. For
-  write-capable work prefer `pi`; for read-only review use `fast-acp` and report
-  if it blocks. Never work around approval silently.
+- `pi` can edit files and run commands. `fast-acp` is **not read-only** either:
+  terat sets `FAST_ACP_ALLOW=1`, and fast-acp can create/edit files and run
+  shell commands inside its workspace. Its approval blocks apply to restricted
+  actions (privilege, escape, interpreters, repository-changing git, etc.), not
+  to all writes. For strict read-only work use a disposable git worktree or a
+  read-only filesystem and do not rely on fast-acp's policy. Report a block
+  rather than working around approval silently.
 - Long jobs: run under `tmux` (or Rex if present) so they survive disconnects:
 
   ```sh
@@ -116,10 +119,12 @@ printf '%s\n' "$long_prompt" | terat pi    # multiline / leading-dash prompts
     user explicitly asks; cancel is not cleanup.
   - In host mode `terat capabilities` prints the per-agent write/shell/approval
     declaration. Call it only after host mode is confirmed (an older terat
-    treats an unknown command as a question). Prefer `pi` for writes/tests and
-    `fast-acp` for read-only review. A zero-exit approval block is reported as
-    `failed` with `error_code=approval_required`; report the block, never route
-    around it.
+    treats an unknown command as a question). Prefer `pi` for predictable
+    write/test workflows; fast-acp can also write in its workspace, but
+    restricted actions may be approval-blocked. For strict read-only use a
+    disposable worktree or read-only filesystem. A zero-exit approval block is
+    reported as `failed` with `error_code=approval_required`; report the block,
+    never route around it.
   - If a prompt result has no `_meta.terat.task_id`, the installed terat lacks
     task-host mode: fall back to one-shot + `tmux` (section 4) and still report
     node/agent/workspace honestly.

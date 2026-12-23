@@ -1,0 +1,3762 @@
+#!/bin/sh
+
+terat_version=1.1.0
+
+# `--version` is answered before the thread directory is created and before
+# `now_ms` shells out to `date`, both of which used to run on every invocation
+# including this one. Nothing below this point is needed to print a version.
+# Measured: 17.3ms before, 5.4ms after, against a 5.2ms `sh` floor.
+case ${1:-} in
+--version | -V)
+	printf 'terat %s\n' "$terat_version"
+	exit 0 ;;
+esac
+
+thread=${TERAT_THREAD:-${HOME:-.}/.terat/thread.$PPID}
+max=${TERAT_MAX:-180}
+tmp_base=${TMPDIR:-/tmp}
+[ -d "$tmp_base" ] && [ -w "$tmp_base" ] || tmp_base=/tmp
+nl='
+'
+# One private run directory owns every temporary file this invocation makes,
+# including generated provider configs and the ACP scratch. It is created and
+# trapped before any of them, so a signal cannot strand state in a shared dir.
+run_dir=$(mktemp -d "${tmp_base%/}/terat.XXXXXX" 2>/dev/null)
+if [ -z "$run_dir" ]; then
+	run_dir=${tmp_base%/}/terat.$$
+	(umask 077; mkdir "$run_dir" 2>/dev/null) ||
+		{ printf 'terat: cannot create a private temporary directory\n' >&2; exit 1; }
+fi
+run_cleanup() {
+	[ -n "${run_dir:-}" ] || return 0
+	rm -rf "$run_dir" 2>/dev/null
+	# Clearing the name makes the explicit tmp_files calls and the EXIT trap
+	# share one removal instead of spawning rm twice for every question.
+	run_dir=''
+	return 0
+}
+trap 'run_cleanup' EXIT
+trap 'run_cleanup; exit 130' INT TERM
+tmp=$run_dir/out
+# When an ACP task runs this one-shot terat, its raw agent stdout/stderr are
+# written straight into the task record (via symlinks) so a cancelled or
+# failed turn keeps the partial output. The final extracted answer still goes
+# to its own stdout for the ACP response.
+if [ -n "${TERAT_ACP_RAW:-}" ]; then
+	ln -s "$TERAT_ACP_RAW" "$tmp" 2>/dev/null || :
+fi
+if [ -n "${TERAT_ACP_RAW_ERR:-}" ]; then
+	ln -s "$TERAT_ACP_RAW_ERR" "$tmp.err" 2>/dev/null || :
+fi
+now_ms() {
+	_terat_t=$(date +%s%N 2>/dev/null)
+	case $_terat_t in
+	''|*[!0-9]*) _terat_t=$(date +%s 2>/dev/null)
+		case $_terat_t in ''|*[!0-9]*) _terat_t=0 ;; esac
+		_terat_t=$((_terat_t * 1000)) ;;
+	*) _terat_t=$((_terat_t / 1000000)) ;;
+	esac
+	printf '%s' "$_terat_t"
+}
+# The start time is only used to draw a trace timeline, and `now_ms` forks a
+# `date`: 6ms on every question for a number nobody reads unless tracing is on.
+# It is captured where tracing is decided instead.
+started=''
+
+# mkdir is a process: only pay for it when the directory is not there, which
+# after the first run it always is.
+if [ ! -d "${thread%/*}" ]; then
+	(umask 077; mkdir -p "${thread%/*}") 2>/dev/null
+fi
+
+terat_cfg=${TERAT_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/terat/settings}
+agents='pi claude codex opencode grok zerostack dsh fast-acp'
+
+terat_self=$0
+case $terat_self in
+*/*) terat_dir=${terat_self%/*} ;;
+*) terat_dir=. ;;
+esac
+# A .env next to the checkout is opt-in. Loading TERAT_OTLP from it used to
+# turn tracing on for every question run from the checkout, costing ~30 ms
+# (60.1 vs 30.0 ms median, 20 interleaved runs); set TERAT_ENV_FILE=1 to read it.
+if [ -r "$terat_dir/.env" ]; then
+	case ${TERAT_ENV_FILE:-} in
+	1 | on | yes | true)
+		# A real environment value always wins, per key. The old test skipped
+		# the whole file when TERAT_OTLP was set and then exported
+		# TERAT_OTLP_KEY from it anyway. Handle CRLF and a final line with no
+		# newline too.
+		cr=$(printf '\r')
+		while IFS='=' read -r env_k env_v || [ -n "${env_k:-}" ]; do
+			env_k=${env_k%"$cr"}
+			env_v=${env_v%"$cr"}
+			case $env_k in
+			TERAT_OTLP) [ -n "${TERAT_OTLP+x}" ] || { env_v=${env_v%\"}; env_v=${env_v#\"}; env_v=${env_v%\'}; env_v=${env_v#\'}; env_v=${env_v%"$cr"}; [ -n "$env_v" ] && export TERAT_OTLP=$env_v; } ;;
+			TERAT_OTLP_KEY) [ -n "${TERAT_OTLP_KEY+x}" ] || { env_v=${env_v%\"}; env_v=${env_v#\"}; env_v=${env_v%\'}; env_v=${env_v#\'}; env_v=${env_v%"$cr"}; [ -n "$env_v" ] && export TERAT_OTLP_KEY=$env_v; } ;;
+			*) ;;
+			esac
+		done <"$terat_dir/.env"
+		unset env_k env_v cr
+		;;
+	esac
+fi
+
+agent_cmd() {
+	case $1 in
+	pi) echo 'pi -p --mode json' ;;
+	claude) echo 'claude -p' ;;
+	codex) echo 'codex exec --skip-git-repo-check' ;;
+	opencode) echo 'opencode run' ;;
+	grok) echo 'grok -p {}' ;;
+	zerostack) echo 'zerostack -p {}' ;;
+	dsh) echo 'dsh --profile headless {}' ;;
+	fast-acp) echo 'fast-acp -p' ;;
+	*) return 1 ;;
+	esac
+}
+
+agent_name() {
+	case $1 in
+	pi) echo Pi ;;
+	claude) echo Claude ;;
+	codex) echo Codex ;;
+	opencode) echo opencode ;;
+	grok) echo Grok ;;
+	zerostack) echo zerostack ;;
+	dsh) echo dsh ;;
+	fast-acp) echo fast-acp ;;
+	*) return 1 ;;
+	esac
+}
+
+is_agent() { agent_cmd "$1" >/dev/null 2>&1; }
+
+# The settings file is a handful of short lines. Reading it with one awk per key
+# cost five processes on every question, about 18ms of a 97ms run, which is the
+# largest avoidable cost in terat. One pass into shell variables costs nothing:
+# `read` is a builtin, so this is the file open and a short case per line.
+cfg_agent='' cfg_url='' cfg_key='' cfg_model='' cfg_trace='' cfg_think='' cfg_live=''
+cfg_mux='' cfg_workspace_mode='' cfg_worktree_root='' cfg_worktree_keep='' cfg_turn_timeout=''
+cfg_load() {
+	cfg_agent='' cfg_url='' cfg_key='' cfg_model='' cfg_trace='' cfg_think='' cfg_live=''
+	cfg_mux='' cfg_workspace_mode='' cfg_worktree_root='' cfg_worktree_keep='' cfg_turn_timeout=''
+	[ -f "$terat_cfg" ] || return 0
+	while IFS= read -r _cfg || [ -n "$_cfg" ]; do
+		case $_cfg in
+		*=*)
+			case ${_cfg%%=*} in
+			agent) cfg_agent=${_cfg#*=} ;;
+			url) cfg_url=${_cfg#*=} ;;
+			key) cfg_key=${_cfg#*=} ;;
+			model) cfg_model=${_cfg#*=} ;;
+			trace) cfg_trace=${_cfg#*=} ;;
+			think) cfg_think=${_cfg#*=} ;;
+			live) cfg_live=${_cfg#*=} ;;
+			mux) cfg_mux=${_cfg#*=} ;;
+			workspace_mode) cfg_workspace_mode=${_cfg#*=} ;;
+			worktree_root) cfg_worktree_root=${_cfg#*=} ;;
+			worktree_keep) cfg_worktree_keep=${_cfg#*=} ;;
+			turn_timeout) cfg_turn_timeout=${_cfg#*=} ;;
+			esac ;;
+		esac
+	done <"$terat_cfg"
+}
+
+# Only the five keys terat stores can be asked for, so this is a lookup rather
+# than a parse. An unknown key answers empty, as the awk version did.
+cfg_get() {
+	case $1 in
+	agent) printf '%s\n' "$cfg_agent" ;;
+	url) printf '%s\n' "$cfg_url" ;;
+	key) printf '%s\n' "$cfg_key" ;;
+	model) printf '%s\n' "$cfg_model" ;;
+	trace) printf '%s\n' "$cfg_trace" ;;
+	think) printf '%s\n' "$cfg_think" ;;
+	live) printf '%s\n' "$cfg_live" ;;
+	mux) printf '%s\n' "$cfg_mux" ;;
+	workspace_mode) printf '%s\n' "$cfg_workspace_mode" ;;
+	worktree_root) printf '%s\n' "$cfg_worktree_root" ;;
+	worktree_keep) printf '%s\n' "$cfg_worktree_keep" ;;
+	turn_timeout) printf '%s\n' "$cfg_turn_timeout" ;;
+	esac
+}
+
+cfg_set() {
+	if [ ! -d "${terat_cfg%/*}" ]; then
+		(umask 077; mkdir -p "${terat_cfg%/*}") 2>/dev/null
+	fi
+	if [ -f "$terat_cfg" ]; then
+		cfg_in=$terat_cfg
+	else
+		cfg_in=/dev/null
+	fi
+	# The temporary copy holds the key, so remove a stale one and create the
+	# new one under umask 077. Previously the write used the caller's umask,
+	# then chmod ran after the rename, leaving a short window and a stranded
+	# 0644 file if the write stopped between those two steps.
+	rm -f "$terat_cfg.new" 2>/dev/null
+	(umask 077; awk -v k="$1" -v v="$2" '
+		index($0, k "=") == 1 { next }
+		{ print }
+		END { print k "=" v }
+	' "$cfg_in" >"$terat_cfg.new") || return 1
+	mv "$terat_cfg.new" "$terat_cfg" || return 1
+	chmod 600 "$terat_cfg" 2>/dev/null
+	# Keep the cache honest after a write, so a caller that sets and then reads
+	# in the same run does not see the previous value.
+	cfg_load
+	return 0
+}
+
+cfg_load
+
+# Undo an install from the installed copy.
+#
+# This used to live only in install.sh, so the one thing a stuck user wants -- to
+# start over -- needed a working network and a fresh download of the very script
+# they were trying to be rid of. It is the same work either way: the five files,
+# the zshrc line, the Ghostty keybind, and the Rex dofile.
+#
+# The install directory is derived exactly as install.sh derives it, and that
+# matters: an earlier attempt defaulted to the directory the running script lived
+# in, so running it from a checkout deleted the checkout's own sources. An
+# install goes to $TERAT_BIN or ~/.local/bin, so that is what gets cleaned.
+#
+# Everything here tolerates things already being gone. The point is to end up
+# uninstalled, not to complain about what is not there.
+case ${1:-} in
+update | --update)
+	# Self-update goes through the same installer every node uses, so files,
+	# zsh lines, hints, and the skill stay in one place. The installer is
+	# downloaded to the private run directory first; a failed download must not
+	# look like a successful empty pipe.
+	_update_url=${TERAT_UPDATE_URL:-https://terat.abslm.nl/install.sh}
+	_update_file=$run_dir/update-install.sh
+	if [ -n "${TERAT_UPDATE_FILE:-}" ]; then
+		cp "$TERAT_UPDATE_FILE" "$_update_file" 2>/dev/null ||
+			{ printf 'terat: cannot read update file: %s\n' "$TERAT_UPDATE_FILE" >&2; exit 1; }
+	elif command -v curl >/dev/null 2>&1; then
+		curl -fsSL "$_update_url" >"$_update_file" 2>/dev/null ||
+			{ printf 'terat: could not download %s\n' "$_update_url" >&2; exit 1; }
+	elif command -v wget >/dev/null 2>&1; then
+		wget -qO "$_update_file" "$_update_url" 2>/dev/null ||
+			{ printf 'terat: could not download %s\n' "$_update_url" >&2; exit 1; }
+	else
+		printf 'terat: update needs curl or wget\n' >&2
+		exit 1
+	fi
+	[ -s "$_update_file" ] ||
+		{ printf 'terat: update download was empty\n' >&2; exit 1; }
+	sh "$_update_file"
+	exit $? ;;
+uninstall | --uninstall)
+	# The uninstaller edits dotfiles under HOME. Refuse a missing or relative
+	# HOME rather than deleting files under a path relative to the cwd.
+	case ${HOME:-} in
+	'')
+		printf 'terat: HOME is not set; set HOME to an absolute directory\n' >&2
+		exit 1 ;;
+	/*) ;;
+	*)
+		printf 'terat: HOME must be an absolute path, not %s\n' "$HOME" >&2
+		exit 1 ;;
+	esac
+	_purge=''
+	[ "${2:-}" = --purge ] && _purge=1
+	_bindir=${TERAT_BIN:-$HOME/.local/bin}
+	_zshrc=${ZDOTDIR:-$HOME}/.zshrc
+	_ghostty=${XDG_CONFIG_HOME:-$HOME/.config}/ghostty/config
+	_rex=${XDG_CONFIG_HOME:-$HOME/.config}/rex/init.lua
+	_skill_manifest=${TERAT_SKILL_MANIFEST:-${XDG_STATE_HOME:-$HOME/.local/state}/terat/skills-installed}
+	if [ -f "$_skill_manifest" ]; then
+		while IFS='	' read -r _sp _sh _sb _splaced || [ -n "${_sp:-}" ]; do
+			[ -n "${_sp:-}" ] || continue
+			[ "${_splaced:-}" = 1 ] || continue
+			if [ ! -e "$_sp" ]; then
+				:
+			elif [ "$(cksum <"$_sp" 2>/dev/null | awk '{print $1 ":" $2}')" = "$_sh" ]; then
+				rm -f "$_sp" 2>/dev/null
+				rmdir "${_sp%/*}" 2>/dev/null
+				printf 'removed skill %s\n' "$_sp"
+				[ -n "${_sb:-}" ] && [ "$_sb" != '-' ] && [ -e "$_sb" ] &&
+					printf 'kept backup %s\n' "$_sb"
+			else
+				printf 'kept modified skill %s\n' "$_sp"
+			fi
+		done <"$_skill_manifest"
+		rm -f "$_skill_manifest" 2>/dev/null
+	fi
+
+	# Two lines now, and each removed exactly. The pattern for terat.zsh is
+	# anchored on the dot so it does not also match terat-hints.zsh, which
+	# would leave a source line pointing at a file the loop below deletes.
+	_dropped_rc=''
+	for _pat in 'source .*terat\.zsh$' 'source .*terat-hints\.zsh$'; do
+		[ -f "$_zshrc" ] || break
+		grep -q "$_pat" "$_zshrc" 2>/dev/null || continue
+		grep -v "$_pat" "$_zshrc" >"$_zshrc.terat.tmp" 2>/dev/null &&
+			cat "$_zshrc.terat.tmp" >"$_zshrc" 2>/dev/null && _dropped_rc=1
+		rm -f "$_zshrc.terat.tmp" 2>/dev/null
+	done
+	[ -n "$_dropped_rc" ] && printf 'removed the terat line from %s\n' "$_zshrc"
+
+	if [ -f "$_ghostty" ] && grep -qF 'keybind = ctrl+shift+i=text:' "$_ghostty" 2>/dev/null; then
+		# Match the meaning, not one exact sentence: the comment wording has
+		# changed over time and users edit it, and deleting only the current text
+		# left orphaned comments explaining a keybind that no longer existed.
+		grep -vF 'keybind = ctrl+shift+i=text:' "$_ghostty" 2>/dev/null |
+			grep -viE '^[[:space:]]*#.*ctrl\+shift\+i' 2>/dev/null |
+			grep -viE '^[[:space:]]*#.*ctrl\+i is the tab byte' >"$_ghostty.terat.tmp" 2>/dev/null
+		cat "$_ghostty.terat.tmp" >"$_ghostty" 2>/dev/null &&
+			printf 'removed the ctrl+shift+i keybind from %s\n' "$_ghostty"
+		rm -f "$_ghostty.terat.tmp" 2>/dev/null
+		# The block was appended after a blank line, so removing it leaves one at
+		# the end of the file.
+		while [ -s "$_ghostty" ] && [ -z "$(tail -n 1 "$_ghostty")" ]; do
+			sed -e '$d' "$_ghostty" >"$_ghostty.terat.tmp" 2>/dev/null || break
+			cat "$_ghostty.terat.tmp" >"$_ghostty" 2>/dev/null || break
+			rm -f "$_ghostty.terat.tmp" 2>/dev/null
+		done
+		rm -f "$_ghostty.terat.tmp" 2>/dev/null
+	fi
+
+	# Files first, then the Rex dofile: the dofile is only commented out once its
+	# target is genuinely gone, because a dofile on a missing path stops all of
+	# Rex, and a live checkout's dofile should be left alone.
+	for _f in terat terat.zsh terat.lua terat-trace.awk terat-trace.js terat-hints.zsh terat-correct.zsh; do
+		rm -f "$_bindir/$_f" 2>/dev/null
+	done
+	printf 'removed terat from %s\n' "$_bindir"
+
+	# The settings file holds the user's endpoint and key, and every run leaves a
+	# thread.<pid> in ~/.terat. Both are the user's, so uninstall keeps them and
+	# says where they are; --purge is the explicit request to delete them. No
+	# rm -rf: a custom TERAT_CONFIG/TERAT_STATE could name a parent directory.
+	_terat_state=${TERAT_STATE:-${HOME:-.}/.terat}
+	_terat_threads=0
+	if [ -d "$_terat_state" ]; then
+		for _f in "$_terat_state"/thread.*; do
+			[ -f "$_f" ] && _terat_threads=$((_terat_threads + 1))
+		done
+	fi
+	if [ -n "$_purge" ]; then
+		rm -f "$terat_cfg" 2>/dev/null
+		rmdir "${terat_cfg%/*}" 2>/dev/null
+		if [ "$_terat_threads" -gt 0 ]; then
+			rm -f "$_terat_state"/thread.* 2>/dev/null
+			rmdir "$_terat_state" 2>/dev/null
+			printf 'removed %s saved conversation(s) from %s\n' "$_terat_threads" "$_terat_state"
+		fi
+		[ -e "$terat_cfg" ] || printf 'removed the settings file %s\n' "$terat_cfg"
+	else
+		[ -e "$terat_cfg" ] && printf 'kept the settings file %s\n' "$terat_cfg"
+		if [ "$_terat_threads" -gt 0 ]; then
+			printf 'kept %s saved conversation(s) in %s\n' "$_terat_threads" "$_terat_state"
+		fi
+		if [ -e "$terat_cfg" ] || [ "$_terat_threads" -gt 0 ]; then
+			printf 'to remove them too: terat uninstall --purge\n'
+		fi
+	fi
+
+	if [ -f "$_rex" ] && grep -q 'terat\.lua' "$_rex" 2>/dev/null; then
+		: >"$_rex.terat.tmp"
+		_changed=''
+		while IFS= read -r _line || [ -n "$_line" ]; do
+			case $_line in
+			# Already commented out by an earlier run: leave it exactly as it is,
+			# or every second uninstall prefixes another '-- '.
+			'#'*dofile*terat\.lua* | '--'*dofile*terat\.lua*)
+				printf '%s\n' "$_line" >>"$_rex.terat.tmp" ;;
+			*dofile*terat\.lua*)
+				_res=${_line#*dofile(}
+				_res=${_res%)*}
+				case $_res in
+				*'os.getenv("HOME")'*)
+					_res=${_res##*..}
+					_res=${_res#*\"}
+					_res=${_res%\"*}
+					_res=$HOME$_res ;;
+				*)
+					_res=${_res#*\"}
+					_res=${_res%\"*} ;;
+				esac
+				if [ -e "$_res" ]; then
+					printf '%s\n' "$_line" >>"$_rex.terat.tmp"
+				else
+					printf -- '-- %s\n' "$_line" >>"$_rex.terat.tmp"
+					_changed=1
+				fi ;;
+			*) printf '%s\n' "$_line" >>"$_rex.terat.tmp" ;;
+			esac
+		done <"$_rex"
+		if [ -n "$_changed" ]; then
+			cat "$_rex.terat.tmp" >"$_rex" 2>/dev/null || :
+			rm -f "$_rex.terat.tmp" 2>/dev/null
+			printf 'commented out the Rex dofile: its terat.lua is gone, and a dofile on a missing path stops all of Rex\n'
+		else
+			rm -f "$_rex.terat.tmp" 2>/dev/null
+		fi
+	fi
+
+	printf 'terat is uninstalled; open a new shell to drop ask mode\n'
+	exit 0 ;;
+
+set)
+	shift
+	key=${1:-}
+	[ "$#" -gt 0 ] && shift
+	val=$*
+	case $key in
+	agent)
+		if [ -z "$val" ]; then
+			cur=$(cfg_get agent)
+			printf '%s\n' "${cur:-pi (default)}"
+			exit 0
+		fi
+		if ! is_agent "$val"; then
+			printf 'terat: no such agent: %s\n' "$val" >&2
+			printf 'terat: try %s\n' "$agents" >&2
+			exit 2
+		fi
+		cfg_set agent "$val" || exit 1
+		bin=$(agent_cmd "$val" | awk '{print $1}')
+		if command -v "$bin" >/dev/null 2>&1; then
+			printf 'agent=%s\n' "$val"
+		else
+			printf 'agent=%s (but `%s` is not on PATH yet)\n' "$val" "$bin"
+		fi
+		exit 0 ;;
+	url | key | model | trace | think | live | mux | workspace_mode | worktree_root | worktree_keep | turn_timeout)
+		if [ -z "$val" ]; then
+			case $key in
+			key)
+				if [ -n "$(cfg_get key)" ]; then printf 'key=(set)\n'
+				else printf 'key=(unset)\n'
+				fi ;;
+			trace)
+				printf 'trace=%s\n' "$(cfg_get trace | sed 's/^$//')" |
+					sed 's/^trace=$/trace=off/'
+				;;
+			live)
+				cur=$(cfg_get live)
+				printf 'live=%s\n' "${cur:-on}"
+				;;
+			mux)
+				cur=$(cfg_get mux)
+				printf 'mux=%s\n' "${cur:-direct}"
+				;;
+			workspace_mode)
+				cur=$(cfg_get workspace_mode)
+				printf 'workspace_mode=%s\n' "${cur:-cwd}"
+				;;
+			worktree_root)
+				cur=$(cfg_get worktree_root)
+				printf 'worktree_root=%s\n' "${cur:-$HOME/.local/state/terat/worktrees}"
+				;;
+			worktree_keep)
+				cur=$(cfg_get worktree_keep)
+				printf 'worktree_keep=%s\n' "${cur:-1}"
+				;;
+			turn_timeout)
+				cur=$(cfg_get turn_timeout)
+				printf 'turn_timeout=%s\n' "${cur:-0}"
+				;;
+			*) printf '%s=%s\n' "$key" "$(cfg_get "$key")" ;;
+			esac
+			exit 0
+		fi
+		case $key in
+		mux)
+			case $val in
+			direct | tmux | rex) ;;
+			*)
+				printf 'terat: mux takes direct, tmux or rex, not: %s\n' "$val" >&2
+				exit 2 ;;
+			esac ;;
+		workspace_mode)
+			case $val in
+			cwd | worktree) ;;
+			*)
+				printf 'terat: workspace_mode takes cwd or worktree, not: %s\n' "$val" >&2
+				exit 2 ;;
+			esac ;;
+		worktree_keep)
+			case $val in
+			0 | 1) ;;
+			*)
+				printf 'terat: worktree_keep takes 0 or 1, not: %s\n' "$val" >&2
+				exit 2 ;;
+			esac ;;
+		turn_timeout)
+			case $val in
+			'' | *[!0-9]*)
+				printf 'terat: turn_timeout takes a whole number of seconds, not: %s\n' "$val" >&2
+				exit 2 ;;
+			esac ;;
+		esac
+		if [ "$key" = think ]; then
+			case $val in
+			off | minimal | low | medium | high | xhigh | max) ;;
+			*)
+				printf 'terat: think takes off, minimal, low, medium, high, xhigh or max, not: %s\n' "$val" >&2
+				exit 2 ;;
+			esac
+		fi
+		if [ "$key" = live ]; then
+			case $val in
+			on | off) ;;
+			*)
+				printf 'terat: live takes on or off, not: %s\n' "$val" >&2
+				exit 2 ;;
+			esac
+		fi
+		if [ "$key" = trace ]; then
+			case $val in
+			on | off) ;;
+			'') cur=$(cfg_get trace); printf '%s\n' "${cur:-off}"; exit 0 ;;
+			*)
+				printf 'terat: trace takes on or off, not: %s\n' "$val" >&2
+				exit 2 ;;
+			esac
+		fi
+		cfg_set "$key" "$val" || exit 1
+		case $key in key) printf 'key=(set)\n' ;; *) printf '%s=%s\n' "$key" "$val" ;; esac
+		exit 0 ;;
+	'')
+		printf 'terat: set what?\n' >&2
+		printf 'terat: set agent %s\n' "$agents" >&2
+		printf 'terat: set url <base url>\n' >&2
+		printf 'terat: set key <api key>\n' >&2
+		printf 'terat: set model <model id>   (terat models shows them)\n' >&2
+		printf 'terat: set trace on | off      trace every question\n' >&2
+		printf 'terat: set think <level>       off, minimal, low, medium, high, xhigh or max\n' >&2
+		printf 'terat: set live on | off       show the thinking line under the spinner\n' >&2
+		printf 'terat: set mux direct | tmux | rex   ACP turn process backend\n' >&2
+		printf 'terat: set workspace_mode cwd | worktree   ACP session workspace\n' >&2
+		printf 'terat: set worktree_root <dir>  where ACP worktrees are made\n' >&2
+		printf 'terat: set worktree_keep 0 | 1  keep ACP worktrees after exit\n' >&2
+		printf 'terat: set turn_timeout <seconds>  ACP turn deadline (0 = none)\n' >&2
+		exit 2 ;;
+	*)
+		printf 'terat: cannot set: %s\n' "$key" >&2
+		printf 'terat: try agent, url, key, model, trace, think, live, mux, workspace_mode, worktree_root, worktree_keep or turn_timeout\n' >&2
+		exit 2 ;;
+	esac ;;
+config)
+	if [ -f "$terat_cfg" ]; then
+		sed 's/^key=.*/key=(set)/' "$terat_cfg"
+	else
+		printf 'terat: no settings yet; %s does not exist\n' "$terat_cfg"
+	fi
+	exit 0 ;;
+agents)
+	printf '%s\n' $agents
+	exit 0 ;;
+capabilities)
+	# What a non-interactive worker can honestly claim. ACP has no approval
+	# prompt; this is a declaration for clients and for the turn metadata, not a
+	# substitute for the harness's own policy.
+	printf 'agent\twrite\tshell\tapproval\n'
+	for _ca in $agents; do
+		case $_ca in
+		pi) printf 'pi\tyes\tyes\tno\n' ;;
+		fast-acp) printf 'fast-acp\tlimited\tyes\tyes\n' ;;
+		*) printf '%s\t?\t?\t?\n' "$_ca" ;;
+		esac
+	done
+	exit 0 ;;
+models)
+	shift
+	want=${1:-}
+	# TERAT_URL is honoured here like everywhere else: this used to read only the
+	# settings file, so a shell with the endpoint in the environment was told it
+	# had no endpoint.
+	url=${TERAT_URL:-$(cfg_get url)}
+	[ -n "$url" ] || { printf 'terat: no endpoint yet; terat set url <url>\n' >&2; exit 2; }
+	# Send the key when one is set. A router that authenticates answers 401 to
+	# an anonymous request, so without this neither the list nor --list works
+	# against anything but a totally open endpoint.
+	key=${TERAT_KEY:-$(cfg_get key)}
+	set -- "$url/models"
+	[ -n "$key" ] && set -- -H "Authorization: Bearer $key" "$@"
+	# -f so a 401 or 404 is a failure rather than a body to print: a router
+	# answering {"error":"no auth"} used to be reported as a model list.
+	# Both branches assign to json. The wget branch used to only run the
+	# download, so its output went straight to the terminal and $json stayed
+	# empty, meaning `terat models` without curl printed the JSON and then said
+	# the endpoint had returned nothing.
+	json=$(curl -sf -m 20 "$@" 2>/dev/null) ||
+		json=$(wget -q -T 20 ${key:+--header="Authorization: Bearer $key"} -O - "$url/models" 2>/dev/null) || {
+		printf 'terat: could not read %s/models\n' "${url%/}" >&2
+		exit 1
+	}
+	[ -n "$json" ] || { printf 'terat: %s/models returned nothing\n' "${url%/}" >&2; exit 1; }
+	# --list: the endpoint's own JSON, whole and indented. It is for reading what
+	# the endpoint offers and what the field names are, and a router returns that
+	# on one line of 80KB, which is not reading.
+	case $want in
+	--list)
+		printf '%s' "$json" | awk '
+			# Not a parser: a walk over the text that respects strings, which is
+			# all a model list needs. A finished line is printed when the next
+			# one starts, so this is linear in the input. Numbers are copied as
+			# they arrived rather than re-formatted, so 1.5e10 stays 1.5e10.
+			function pad(d,   p) {
+				p = ""
+				while (d-- > 0) p = p "  "
+				return p
+			}
+			function flush() {
+				if (line != "") print line
+				line = ""
+			}
+			{
+				if (NR > 1) s = s " "
+				s = s $0
+			}
+			END {
+				n = length(s)
+				d = 0
+				instr = 0
+				for (i = 1; i <= n; i++) {
+					c = substr(s, i, 1)
+					if (instr) {
+						line = line c
+						if (c == "\\") { i++; line = line substr(s, i, 1) }
+						else if (c == "\"") instr = 0
+						continue
+					}
+					if (c == "\"") { instr = 1; line = line c; continue }
+					if (c == " " || c == "\t" || c == "\r" || c == "\n") continue
+					if (c == "{" || c == "[") {
+						closer = (c == "{") ? "}" : "]"
+						j = i + 1
+						while (j <= n && (substr(s, j, 1) == " " || substr(s, j, 1) == "\t")) j++
+						line = line c
+						if (substr(s, j, 1) == closer) {
+							line = line closer
+							i = j
+						} else {
+							flush()
+							d++
+							line = pad(d)
+						}
+						continue
+					}
+					if (c == "}" || c == "]") {
+						flush()
+						d--
+						if (d < 0) d = 0
+						line = pad(d) c
+						continue
+					}
+					if (c == ",") {
+						line = line ","
+						flush()
+						line = pad(d)
+						continue
+					}
+					if (c == ":") { line = line ": "; continue }
+					line = line c
+				}
+				flush()
+			}'
+		exit 0 ;;
+	esac
+	printf '%s' "$json" | tr -d '\n\r' | awk -v filter="$want" '
+	{
+		s = $0
+		while ((i = index(s, "\"id\":")) > 0) {
+			s = substr(s, i + 5)
+			sub(/^[ \t]*"/, "", s)
+			n = index(s, "\"")
+			if (n == 0) break
+			id = substr(s, 1, n - 1)
+			s = substr(s, n + 1)
+			j = index(s, "\"id\":")
+			body = (j > 0) ? substr(s, 1, j - 1) : s
+			s = (j > 0) ? substr(s, j) : ""
+			if (id == "") continue
+			if (filter != "" && index(id, filter) == 0) continue
+			printf "%s%s\n", ((body ~ /"image"/) ? "vision\t" : "text\t"), id
+		}
+	}'
+	exit 0 ;;
+attach)
+	printf 'agent\timage\thow\n'
+	for a in $agents; do
+		case $a in
+		pi | opencode | dsh) printf '%s\tyes\tmodel input\n' "$a" ;;
+		claude | codex) printf '%s\tyes\tdirect\n' "$a" ;;
+		fast-acp) printf '%s\tyes\tflag\n' "$a" ;;
+		grok) printf '%s\tyes\tviewer\n' "$a" ;;
+		*) printf '%s\t?\tunknown\n' "$a" ;;
+		esac
+	done
+	exit 0 ;;
+esac
+
+if [ "${1:-}" = acp ]; then
+	shift
+	acp_self=$0
+	[ -L "$acp_self" ] && acp_self=$(readlink "$acp_self" 2>/dev/null && [ -n "$acp_self" ] || echo "$0")
+	case $acp_self in
+	/*) ;;
+	*/*)
+		acp_link=$0
+		case $acp_link in
+		*/*) acp_self=${acp_link%/*}/$acp_self ;;
+		esac ;;
+	esac
+	case $acp_self in
+	*/*) acp_dir=${acp_self%/*} ;;
+	*) acp_dir=. ;;
+	esac
+	acp_dir=$(cd "$acp_dir" 2>/dev/null && pwd) || acp_dir=.
+	acp_self=$acp_dir/$(basename "$acp_self")
+	[ -f "$acp_self" ] && [ -r "$acp_self" ] || acp_self=$(command -v terat 2>/dev/null)
+	acp_tmp=$run_dir
+	trap 'run_cleanup' EXIT
+	trap 'run_cleanup' INT TERM
+	# The one-shot path already lets the environment override the settings
+	# file. ACP used cfg_get directly, so a client launched with TERAT_URL,
+	# TERAT_KEY or TERAT_MODEL got the saved settings instead. Merge them once
+	# here, before any session reads a value.
+	cfg_url=${TERAT_URL:-$cfg_url}
+	cfg_key=${TERAT_KEY:-$cfg_key}
+	cfg_model=${TERAT_MODEL:-$cfg_model}
+	cfg_agent=${TERAT_ACP_AGENT:-$cfg_agent}
+	umask 077
+	# Node-local session/task records. SSH is still the transport and tmux/Rex
+	# still own a live turn; this directory is only the tiny task runner's
+	# memory on disk. TERAT_STATE_DIR lets tests and alternate homes move it.
+	acp_state_root=${TERAT_STATE_DIR:-${XDG_STATE_HOME:-${HOME:-.}/.local/state}/terat}
+	case $acp_state_root in
+	/*) ;;
+	*) acp_state_root=$(pwd)/$acp_state_root ;;
+	esac
+	acp_sessions_dir=$acp_state_root/sessions
+	if ! mkdir -p "$acp_sessions_dir" 2>/dev/null; then
+		acp_state_root=$acp_tmp/state
+		acp_sessions_dir=$acp_state_root/sessions
+		mkdir -p "$acp_sessions_dir" 2>/dev/null || acp_sessions_dir=''
+	fi
+	acp_node=${TERAT_NODE:-${TERAT_NODE_NAME:-}}
+	if [ -z "$acp_node" ]; then
+		acp_node=$(hostname -s 2>/dev/null || hostname 2>/dev/null || uname -n 2>/dev/null)
+	fi
+	acp_node=${acp_node:-local}
+	acp_awk=$acp_tmp/acp.awk
+	acp_program() {
+		cat <<'__TERAT_ACP_AWK__'
+# The three JSON jobs the ACP bridge cannot do in sh. Embedded so that one file
+# is the whole install.
+#
+# ACP is JSON-RPC; terat is sed and case statements. Between them the only hard
+# parts are reading a field out of a request and writing a string back out safely.
+# That is all this file is. The protocol lives in terat's `acp)` branch, where it
+# can be read top to bottom: one case per method, one line per field.
+#
+# Modes, chosen with -v mode=:
+#   get   print one field of the request on stdin, named by -v k=
+#   text  print the text of every content block in a session/prompt
+#   esc   escape stdin so it can sit inside a JSON string
+#
+# Deliberately not a parser. A real one is the interpreter dependency terat's
+# install story exists to avoid, and every field read here is a top-level scalar.
+
+# A top-level scalar, printed with its JSON type intact: a client that sends a
+# numeric id must not get a quoted one back. An absent field prints nothing, which
+# every caller reads as "not given".
+function scalar(txt, k,   pat, raw) {
+	pat = "\"" k "\"[ \t]*:[ \t]*\"([^\"\\\\]|\\\\.)*\""
+	if (match(txt, pat)) {
+		raw = substr(txt, RSTART, RLENGTH)
+		sub("^\"" k "\"[ \t]*:[ \t]*", "", raw)
+		return raw
+	}
+	pat = "\"" k "\"[ \t]*:[ \t]*[-0-9]+"
+	if (match(txt, pat)) {
+		raw = substr(txt, RSTART, RLENGTH)
+		sub("^\"" k "\"[ \t]*:[ \t]*", "", raw)
+		return raw
+	}
+	return ""
+}
+
+# A field as bare text: quotes stripped, escapes resolved. For a path or a value,
+# where the JSON wrapper is noise.
+# One unescape for every string read out of a request. `\/` is a legal spelling of
+# `/` in JSON and nothing else; Foundation writes paths and methods that way unless
+# the caller passes .withoutEscapingSlashes, so a client sent "session\/new" and got
+# -32601 method not found for a method terat implements. The handshake passed and
+# every call after it failed, which looks like a broken agent rather than a spelling.
+function unesc(v,   out, n, i, c, d) {
+	# One left-to-right pass. Sequential gsubs turned a literal backslash-n
+	# (`\\n` in JSON) into a backslash plus a newline, so prompt text with a
+	# Windows path or an escape sequence changed on the way to the agent.
+	out = ""
+	n = length(v)
+	for (i = 1; i <= n; i++) {
+		c = substr(v, i, 1)
+		if (c != "\\" || i == n) {
+			out = out c
+			continue
+		}
+		i++
+		d = substr(v, i, 1)
+		if (d == "n") out = out "\n"
+		else if (d == "t") out = out "\t"
+		else if (d == "r") out = out "\r"
+		else if (d == "b") out = out "\b"
+		else if (d == "f") out = out "\f"
+		else if (d == "\"") out = out "\""
+		else if (d == "\\") out = out "\\"
+		else if (d == "/") out = out "/"
+		else out = out "\\" d
+	}
+	return out
+}
+
+function bare(txt, k,   v) {
+	v = scalar(txt, k)
+	if (substr(v, 1, 1) == "\"") v = substr(v, 2, length(v) - 2)
+	return unesc(v)
+}
+
+BEGIN {
+	if (mode == "esc") {
+		# stdin is the whole question, and a question may hold a newline while a
+		# JSON string may not, so it is read as one string and escaped.
+		out = ""
+		while ((getline line) > 0) out = out (out == "" ? "" : "\n") line
+		if (out ~ /["\\\t\r\n]/) {
+			res = ""
+			n = length(out)
+			for (i = 1; i <= n; i++) {
+				c = substr(out, i, 1)
+				if (c == "\\") res = res "\\\\"
+				else if (c == "\"") res = res "\\\""
+				else if (c == "\t") res = res "\\t"
+				else if (c == "\r") res = res "\\r"
+				else if (c == "\n") res = res "\\n"
+				else res = res c
+			}
+			out = res
+		}
+		printf "%s", out
+		exit 0
+	}
+}
+
+mode == "get" {
+	printf "%s", bare($0, k)
+	next
+}
+
+# The JSON-RPC id, kept exactly as it arrived. Ids are the one field whose type
+# matters: a client that sent the string "abc" must get "abc" back, quoted, or
+# the reply is not JSON at all - and a numeric id must not gain quotes either.
+mode == "id" {
+	printf "%s", scalar($0, "id")
+	next
+}
+# The same raw token for any key, so a value's JSON type can be decided. A
+# quoted string keeps its quotes, so `"12345"` and `12345` stay distinguishable
+# and only the quoted one can be a relative path.
+mode == "raw" {
+	printf "%s", scalar($0, k)
+	next
+}
+
+# A field inside the prompt's `_meta` object. ACP clients use this for optional
+# task semantics such as the idempotency key; standard fields do not change.
+mode == "meta" {
+	printf "%s", meta_value($0, k)
+	next
+}
+
+# The `mcpServers` array, one server per line, as name TAB type TAB command TAB
+# args...  ACP sends it on session/new and expects the agent to connect to each
+# one; ignoring it meant a client configured an MCP server, got a session back,
+# and the agent never saw it (ACP-SESSION-004).
+#
+# This is the one place the bridge cannot use `scalar`: the entries are objects
+# inside an array, and a field named `name` also occurs in the sibling
+# `mcpServers` of other requests. So the array is found, bracket-matched to its
+# closing `]`, and then walked one balanced `{...}` at a time. Strings are
+# skipped as units, which is why a `]` or `}` inside a path cannot end the walk.
+function balanced(s, openc, closec,   depth, i, c, n) {
+	depth = 0
+	n = length(s)
+	for (i = 1; i <= n; i++) {
+		c = substr(s, i, 1)
+		if (c == "\"") {
+			i++
+			while (i <= n) {
+				c = substr(s, i, 1)
+				if (c == "\\") i++
+				else if (c == "\"") break
+				i++
+			}
+			continue
+		}
+		if (c == openc) depth++
+		else if (c == closec) {
+			depth--
+			if (depth == 0) return i
+		}
+	}
+	return 0
+}
+
+# Read one string field of the first top-level `_meta` object in a request.
+function meta_value(txt, k,   p, meta, obj, t, val) {
+	p = index(txt, "\"_meta\"")
+	if (p == 0) return ""
+	txt = substr(txt, p + 7)
+	p = index(txt, "{")
+	if (p == 0) return ""
+	txt = substr(txt, p)
+	t = balanced(txt, "{", "}")
+	if (t == 0) return ""
+	meta = substr(txt, 1, t)
+	# UHP-lite clients nest task options under _meta.terat; accept the older
+	# flat shape too so an existing caller continues to work.
+	p = index(meta, "\"terat\"")
+	if (p > 0) {
+		obj = substr(meta, p + 7)
+		p = index(obj, "{")
+		if (p > 0) {
+			obj = substr(obj, p)
+			t = balanced(obj, "{", "}")
+			if (t > 0) {
+				val = bare(substr(obj, 1, t), k)
+				if (val != "") return val
+			}
+		}
+	}
+	return bare(meta, k)
+}
+
+# Walk a string array (`["a","b c"]`) and return its members joined by \001.
+# Written as a scan rather than a `match()` loop: a regex that can match the
+# empty string makes `while (match(...))` spin forever, which it did.
+function strlist(s,   out, i, c, n, v, open) {
+	out = ""
+	n = length(s)
+	i = 1
+	while (i <= n) {
+		c = substr(s, i, 1)
+		if (c == "\"") {
+			v = ""
+			i++
+			while (i <= n) {
+				c = substr(s, i, 1)
+				if (c == "\\") {
+					v = v c substr(s, i + 1, 1)
+					i += 2
+					continue
+				}
+				if (c == "\"") break
+				v = v c
+				i++
+			}
+			out = out (out == "" ? "" : "\001") unesc(v)
+		}
+		i++
+	}
+	return out
+}
+
+# A JSON string literal. Paths are the input, so `\\` and `"` are the only
+# characters that must change; the rest of the protocol's escapes cannot occur
+# in a command line and are left alone rather than risking a wrong rewrite.
+function jstr(v) {
+	gsub(/\\/, "\\\\", v)
+	gsub(/"/, "\\\"", v)
+	return "\"" v "\""
+}
+
+# One stdio/HTTP/SSE server object -> one {"name":{...}} entry.
+function mcp_entry(obj,   nm, cmd, url, args, env, k, v, arr, t, p, seg) {
+	nm = bare(obj, "name")
+	cmd = bare(obj, "command")
+	url = bare(obj, "url")
+	# args: a JSON array of strings, read as units so a comma inside one survives.
+	args = ""
+	p = index(obj, "\"args\"")
+	if (p > 0) {
+		arr = substr(obj, p + 6)
+		# Skip to the '[' itself: balanced() counts from the opener, so handing it
+		# the text *after* the bracket left depth at zero and returned 0.
+		p = index(arr, "[")
+		if (p > 0) {
+			arr = substr(arr, p)
+			t = balanced(arr, "[", "]")
+			if (t > 0) args = strlist(substr(arr, 2, t - 2))
+		}
+	}
+	# env arrives as [{"name":..,"value":..}] for ACP, and both agents want an
+	# object. ACP-SESSION-006 also requires these values reach the server only
+	# through the server's own environment, so they are carried as pairs.
+	env = ""
+	p = index(obj, "\"env\"")
+	if (p > 0) {
+		arr = substr(obj, p + 5)
+		p = index(arr, "[")
+		if (p == 0) arr = ""
+		else {
+			arr = substr(arr, p)
+			t = balanced(arr, "[", "]")
+			if (t > 0) arr = substr(arr, 2, t - 2)
+		}
+		# Each element is one {...}; take them in order, skipping any brace that
+		# does not close, so a malformed tail cannot spin.
+		while ((p = index(arr, "{")) > 0) {
+			seg = substr(arr, p)
+			t = balanced(seg, "{", "}")
+			if (t == 0) break
+			v = substr(seg, 1, t)
+			k = bare(v, "name")
+			v = bare(v, "value")
+			if (k != "") env = env (env == "" ? "" : "\001") k "=" v
+			arr = substr(seg, t + 1)
+		}
+	}
+	if (nm == "" && cmd == "" && url == "") return
+	# Emit the finished {"name":{...}} entry, so a path with a space in it is
+	# never re-split by a later stage. `args` and `env` are still \001-joined
+	# here and are turned into JSON below.
+	body = ""
+	if (url != "") {
+		body = "\"type\":\"http\",\"url\":" jstr(url)
+	} else {
+		body = "\"type\":\"stdio\",\"command\":" jstr(cmd)
+		if (args != "") {
+			body = body ",\"args\":["
+			n = split(args, av, "\001")
+			for (i = 1; i <= n; i++) body = body (i > 1 ? "," : "") jstr(av[i])
+			body = body "]"
+		}
+		if (env != "") {
+			body = body ",\"env\":{"
+			n = split(env, ev, "\001")
+			for (i = 1; i <= n; i++) {
+				k = ev[i]
+				sub(/=.*/, "", k)
+				v = substr(ev[i], length(k) + 2)
+				body = body (i > 1 ? "," : "") jstr(k) ":" jstr(v)
+			}
+			body = body "}"
+		}
+	}
+	entry = jstr(nm) ":" "{" body "}"
+	all = all (all == "" ? "" : ",") entry
+}
+
+mode == "mcp" {
+	txt = $0
+	p = index(txt, "\"mcpServers\"")
+	if (p == 0) next
+	txt = substr(txt, p + 12)
+	end = balanced("[" txt, "[", "]")
+	if (end > 0) txt = substr(txt, 1, end - 1)
+	# One balanced {...} per server, in order. Entries are \001-joined, so an
+	# empty array prints `{"mcpServers":{}}` rather than an invalid object.
+	while ((p = index(txt, "{")) > 0) {
+		txt = substr(txt, p)
+		end = balanced(txt, "{", "}")
+		if (end == 0) break
+		mcp_entry(substr(txt, 1, end))
+		txt = substr(txt, end + 1)
+	}
+	next
+}
+
+END {
+	if (mode == "mcp") printf "{\"mcpServers\":{%s}}\n", all
+}
+
+# A client sends a file mention as resource_link rather than as text -- Zed's
+# @src/lib.rs, and every editor that follows the spec. Reading only text blocks
+# dropped the mention silently: the prompt still had text, so no error was raised
+# and the agent answered as though the file had never been named. terat's own
+# gesture attaches by *argument* (@file on the command line), not by a line in the
+# question, so these have to come back as paths the prompt branch can hand over,
+# not as words inside the question.
+mode == "paths" {
+	rest = $0
+	while (match(rest, "\"resource_link\"")) {
+		rest = substr(rest, RSTART + RLENGTH)
+		u = bare(rest, "uri")
+		n = bare(rest, "name")
+		p = u
+		# file:///a/b/c.rs -> /a/b/c.rs; any other scheme is not a local file.
+		sub(/^file:\/\//, "", p)
+		sub(/^file:/, "", p)
+		if (substr(p, 1, 1) != "/") p = ""
+		if (p == "" && n == "") continue
+		printf "%s\n", (p != "" ? p : n)
+	}
+}
+
+mode == "text" {
+	# The prompt is an array of content blocks; joining the text ones is the whole
+	# of what this bridge accepts. A question split across blocks is one question.
+	rest = $0
+	while (match(rest, "\"text\"[ \t]*:[ \t]*\"")) {
+		rest = substr(rest, RSTART + RLENGTH)
+		v = ""
+		open = 1
+		while (open && rest != "") {
+			c = substr(rest, 1, 1)
+			rest = substr(rest, 2)
+			if (c == "\\") { v = v c substr(rest, 1, 1); rest = substr(rest, 2) }
+			else if (c == "\"") open = 0
+			else v = v c
+		}
+		printf "%s\n", unesc(v)
+	}
+}
+__TERAT_ACP_AWK__
+	}
+	acp_program >"$acp_awk"
+
+	if [ -t 0 ]; then
+		printf 'terat: acp speaks JSON-RPC on stdin, so it is for a client, not a prompt\n' >&2
+		printf 'terat: to ask about acp: terat "what is acp"\n' >&2
+		exit 2
+	fi
+
+	acp_n=0
+	acp_esc() {
+		# JSON only needs quotes, backslashes and control characters escaped.
+		# Most task metadata and plain answers are printable ASCII; the pure
+		# shell fast path avoids one awk spawn per field on the hot ACP path.
+		case $1 in
+		*'"'* | *'\'* | *[![:print:]]*) printf '%s' "$1" | awk -v mode=esc -f "$acp_awk" ;;
+		*) printf '%s' "$1" ;;
+		esac
+	}
+	acp_get() {
+		printf '%s' "$2" | awk -v mode=get -v k="$1" -f "$acp_awk"
+	}
+	# The raw JSON token of a field, quotes included, so its type can be decided
+	# before any unescaping. `acp_get` strips the quotes, which makes the string
+	# "12345" and the number 12345 indistinguishable, and only one of those is a
+	# path. Same reason `mode == "id"` exists for ids.
+	acp_raw() {
+		printf '%s' "$2" | awk -v mode=raw -v k="$1" -f "$acp_awk"
+	}
+	acp_meta() {
+		printf '%s' "$2" | awk -v mode=meta -v k="$1" -f "$acp_awk"
+	}
+	acp_paths() {
+		printf '%s' "$1" | awk -v mode=paths -f "$acp_awk"
+	}
+	acp_get_id() {
+		printf '%s' "$1" | awk -v mode=id -f "$acp_awk"
+	}
+	# The main loop and background turn workers all write JSON lines to the
+	# same stdout. A mkdir lock serialises complete lines; it is the only
+	# shared mutable state besides the per-session files. Keep the lock hold
+	# time to one printf, and never call another emitter while holding it.
+	acp_lock() {
+		acp_lk=$acp_tmp/emit.lock
+		while ! mkdir "$acp_lk" 2>/dev/null; do
+			sleep 0.01 2>/dev/null || sleep 1
+		done
+	}
+	acp_unlock() {
+		rmdir "$acp_lk" 2>/dev/null
+	}
+	acp_emit() {
+		acp_lock
+		printf '%s\n' "$1"
+		acp_unlock
+	}
+	acp_reply() {
+		# A JSON-RPC notification has no id and must not be answered. Printing
+		# `"id":,` for session/cancel was invalid JSON.
+		[ -n "${1:-}" ] || return 0
+		acp_lock
+		printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$1" "$2"
+		acp_unlock
+	}
+	acp_error() {
+		acp_msg=$(acp_esc "$3")
+		acp_lock
+		if [ -n "${4:-}" ]; then
+			printf '{"jsonrpc":"2.0","id":%s,"error":{"code":%s,"message":"%s","data":%s}}\n' \
+				"$1" "$2" "$acp_msg" "$4"
+		else
+			printf '{"jsonrpc":"2.0","id":%s,"error":{"code":%s,"message":"%s"}}\n' \
+				"$1" "$2" "$acp_msg"
+		fi
+		acp_unlock
+	}
+	acp_no_session() {
+		acp_nsid=$(acp_esc "$2")
+		acp_lock
+		printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32002,"message":"unknown session","data":{"sessionId":"%s"}}}\n' \
+			"$1" "$acp_nsid"
+		acp_unlock
+	}
+	acp_update() {
+		# session/update text chunk: $1 session, $2 user|agent, $3 text.
+		acp_utxt=$(acp_esc "$3")
+		acp_lock
+		case $2 in
+		user)
+			printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"%s"}}}}\n' \
+				"$1" "$acp_utxt" ;;
+		agent)
+			printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"%s"}}}}\n' \
+				"$1" "$acp_utxt" ;;
+		esac
+		acp_unlock
+	}
+	acp_var() {
+		eval "printf '%s' \"\${acp_$1_$2:-}\""
+	}
+	acp_known() {
+		case " $acp_sessions " in
+		*" $1 "*) [ -n "$1" ] ;;
+		*) return 1 ;;
+		esac
+	}
+	acp_sessions=''
+	acp_task_n=0
+	acp_inited=''
+	acp_models_url=''
+	acp_models_done=''
+	acp_models=''
+	exec 4<&0
+	: >"$acp_tmp/pending"
+	acp_next() {
+		acp_got=''
+		if [ -s "$acp_tmp/pending" ]; then
+			acp_line=$(awk 'NR == 1' "$acp_tmp/pending")
+			awk 'NR > 1' "$acp_tmp/pending" >"$acp_tmp/pending.new" 2>/dev/null &&
+				mv "$acp_tmp/pending.new" "$acp_tmp/pending"
+			acp_got=1
+		elif IFS= read -r acp_line; then
+			acp_got=1
+		fi
+		[ -n "$acp_got" ]
+	}
+
+	# ACP concurrency and mux/workspace configuration.
+	acp_mux=${TERAT_MUX:-$(cfg_get mux)}
+	acp_mux=${acp_mux:-direct}
+	acp_ws_mode=${TERAT_WORKSPACE_MODE:-$(cfg_get workspace_mode)}
+	acp_ws_mode=${acp_ws_mode:-cwd}
+	acp_wt_root=${TERAT_WORKTREE_ROOT:-$(cfg_get worktree_root)}
+	acp_wt_root=${acp_wt_root:-${HOME:-.}/.local/state/terat/worktrees}
+	acp_wt_keep=${TERAT_WORKTREE_KEEP:-$(cfg_get worktree_keep)}
+	acp_wt_keep=${acp_wt_keep:-1}
+	acp_turn_timeout=${TERAT_TURN_TIMEOUT:-$(cfg_get turn_timeout)}
+	acp_turn_timeout=${acp_turn_timeout:-0}
+	acp_timeout_err=''
+	case $acp_turn_timeout in
+	'' | *[!0-9]*) acp_timeout_err="turn_timeout must be a whole number of seconds: $acp_turn_timeout" ;;
+	*)
+		while :; do
+			case $acp_turn_timeout in
+			0?*) acp_turn_timeout=${acp_turn_timeout#0} ;;
+			*) break ;;
+			esac
+		done
+		;;
+	esac
+	case $acp_wt_root in
+	/*) ;;
+	*) acp_wt_root=$(pwd)/$acp_wt_root ;;
+	esac
+	acp_mux_bin=''
+	acp_mux_err=''
+	case $acp_mux in
+	direct) ;;
+	tmux | rex)
+		acp_mux_bin=$(command -v "$acp_mux" 2>/dev/null) || acp_mux_bin=''
+		if [ -z "$acp_mux_bin" ] && [ -x "${HOME:-}/.local/bin/$acp_mux" ]; then
+			acp_mux_bin="${HOME:-}/.local/bin/$acp_mux"
+		fi
+		[ -n "$acp_mux_bin" ] ||
+			acp_mux_err="mux backend not found: $acp_mux (install it or set TERAT_MUX=direct)" ;;
+	*)
+		acp_mux_err="unsupported mux backend: $acp_mux (use direct, tmux or rex)" ;;
+	esac
+
+	# Quote one value for a generated sh file (the values are paths and
+	# environment values, never prompt text).
+	acp_shq() {
+		case $1 in
+		*\'*) printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")" ;;
+		*) printf "'%s'" "$1" ;;
+		esac
+	}
+	# Store a value in a session variable without feeding it back to eval as
+	# shell syntax. Paths and MCP JSON are client-controlled.
+	acp_set() {
+		eval "$1=$(acp_shq "$2")"
+	}
+	acp_file_get() {
+		_acp_fg_k=$1
+		[ -f "$2" ] || return 0
+		while IFS= read -r _acp_fg_l || [ -n "$_acp_fg_l" ]; do
+			case $_acp_fg_l in
+			"$_acp_fg_k"=*) printf '%s' "${_acp_fg_l#*=}"; return 0 ;;
+			esac
+		done <"$2"
+	}
+	acp_state_read() {
+		acp_sr_agent='' acp_sr_model='' acp_sr_workspace='' acp_sr_branch='' acp_sr_thread='' acp_sr_created=''
+		[ -f "$1" ] || return 0
+		while IFS= read -r _acp_sr_l || [ -n "$_acp_sr_l" ]; do
+			case $_acp_sr_l in
+			agent=*) acp_sr_agent=${_acp_sr_l#*=} ;;
+			model=*) acp_sr_model=${_acp_sr_l#*=} ;;
+			workspace=*) acp_sr_workspace=${_acp_sr_l#*=} ;;
+			branch=*) acp_sr_branch=${_acp_sr_l#*=} ;;
+			thread=*) acp_sr_thread=${_acp_sr_l#*=} ;;
+			created=*) acp_sr_created=${_acp_sr_l#*=} ;;
+			esac
+		done <"$1"
+	}
+	acp_state_write() {
+		# $1 sid, $2 agent, $3 model, $4 workspace, $5 branch, $6 thread, $7 created
+		[ -n "$acp_sessions_dir" ] || return 0
+		_acp_sw_dir=$acp_sessions_dir/$1
+		mkdir -p "$_acp_sw_dir/tasks" "$_acp_sw_dir/idempotency" 2>/dev/null || :
+		_acp_sw_now=$(date +%s 2>/dev/null || printf 0)
+		_acp_sw_created=${7:-$_acp_sw_now}
+		printf 'agent=%s\nmodel=%s\nworkspace=%s\nbranch=%s\nthread=%s\ncreated=%s\nupdated=%s\n' \
+			"$2" "$3" "$4" "$5" "$6" "$_acp_sw_created" "$_acp_sw_now" \
+			>"$_acp_sw_dir/state" 2>/dev/null || :
+	}
+	acp_state_touch() {
+		[ -n "$acp_sessions_dir" ] || return 0
+		_acp_st_f=$acp_sessions_dir/$1/state
+		[ -f "$_acp_st_f" ] || return 0
+		_acp_st_n=$(date +%s 2>/dev/null || printf 0)
+		_acp_st_t=$_acp_st_f.tmp.$$
+		: >"$_acp_st_t" 2>/dev/null || return 0
+		while IFS= read -r _acp_st_l || [ -n "$_acp_st_l" ]; do
+			case $_acp_st_l in
+			updated=*) ;;
+			*) printf '%s\n' "$_acp_st_l" ;;
+			esac
+		done <"$_acp_st_f" >>"$_acp_st_t" 2>/dev/null
+		printf 'updated=%s\n' "$_acp_st_n" >>"$_acp_st_t"
+		mv "$_acp_st_t" "$_acp_st_f" 2>/dev/null || rm -f "$_acp_st_t" 2>/dev/null
+	}
+	acp_task_meta_write() {
+		# $1 taskdir, $2 node, $3 agent, $4 model, $5 workspace, $6 branch, $7 error_code
+		_acp_tmw_prev=''
+		if [ -f "$1/meta" ]; then
+			while IFS= read -r _acp_tmw_l || [ -n "$_acp_tmw_l" ]; do
+				case $_acp_tmw_l in
+				error_code=*) _acp_tmw_prev=${_acp_tmw_l#*=} ;;
+				esac
+			done <"$1/meta"
+		fi
+		_acp_tmw_code=$7
+		[ -n "$_acp_tmw_prev" ] && _acp_tmw_code=$_acp_tmw_prev
+		_acp_tmw=$1/meta.tmp.$$
+		{
+			printf 'node=%s\n' "$2"
+			printf 'agent=%s\n' "$3"
+			printf 'model=%s\n' "$4"
+			printf 'workspace=%s\n' "$5"
+			printf 'branch=%s\n' "$6"
+			printf 'error_code=%s\n' "$_acp_tmw_code"
+		} >"$_acp_tmw" 2>/dev/null && mv "$_acp_tmw" "$1/meta" 2>/dev/null ||
+			rm -f "$_acp_tmw" 2>/dev/null
+	}
+	acp_task_meta_error() {
+		_acp_tme_d=$1
+		_acp_tme_e=$2
+		_acp_tme_prev=''
+		if [ -f "$_acp_tme_d/meta" ]; then
+			while IFS= read -r _acp_tme_l || [ -n "$_acp_tme_l" ]; do
+				case $_acp_tme_l in
+				error_code=*) _acp_tme_prev=${_acp_tme_l#*=} ;;
+				esac
+			done <"$_acp_tme_d/meta"
+		fi
+		# A terminal error already recorded (notably interrupted after a
+		# restart) is sticky; a surviving old worker must not rewrite it.
+		[ -n "$_acp_tme_prev" ] && return 0
+		_acp_tme_t=$_acp_tme_d/meta.tmp.$$
+		: >"$_acp_tme_t" 2>/dev/null || return 0
+		if [ -f "$_acp_tme_d/meta" ]; then
+			while IFS= read -r _acp_tme_l || [ -n "$_acp_tme_l" ]; do
+				case $_acp_tme_l in
+				error_code=*) ;;
+				*) printf '%s\n' "$_acp_tme_l" ;;
+				esac
+			done <"$_acp_tme_d/meta" >>"$_acp_tme_t" 2>/dev/null
+		fi
+		printf 'error_code=%s\n' "$_acp_tme_e" >>"$_acp_tme_t"
+		mv "$_acp_tme_t" "$_acp_tme_d/meta" 2>/dev/null || rm -f "$_acp_tme_t" 2>/dev/null
+	}
+	acp_task_status_set() {
+		_acp_tss_d=$1
+		_acp_tss_s=$2
+		_acp_tss_cur=$(cat "$_acp_tss_d/status" 2>/dev/null)
+		case $_acp_tss_cur in
+		completed | failed | cancelled) return 0 ;;
+		esac
+		printf '%s\n' "$_acp_tss_s" >"$_acp_tss_d/status.tmp.$$" 2>/dev/null &&
+			mv "$_acp_tss_d/status.tmp.$$" "$_acp_tss_d/status" 2>/dev/null ||
+			rm -f "$_acp_tss_d/status.tmp.$$" 2>/dev/null
+	}
+	acp_task_write_rc() {
+		printf '%s\n' "$2" >"$1/rc.tmp.$$" 2>/dev/null &&
+			mv "$1/rc.tmp.$$" "$1/rc" 2>/dev/null ||
+			rm -f "$1/rc.tmp.$$" 2>/dev/null
+	}
+	acp_blocked() {
+		grep -Eqi 'needs? (your )?approval|need approval|approval.*blocked|blocked.*approval|write.*blocked|blocked.*write|got blocked' \
+			"$1/out" "$1/err" 2>/dev/null
+	}
+	acp_request_sig() {
+		_acp_rs_q=$(printf '%s' "$1" | awk -v mode=text -f "$acp_awk")
+		_acp_rs_p=$(acp_paths "$1")
+		printf 'Q=%s\nP=%s\n' "$_acp_rs_q" "$_acp_rs_p"
+	}
+	acp_idem_path() {
+		# $1 session dir, $2 key. Keys with unsafe filename characters are hex
+		# encoded so the map stays one flat file per key.
+		_acp_ip_d=$1
+		_acp_ip_k=$2
+		[ -n "$_acp_ip_k" ] || return 1
+		case $_acp_ip_k in
+		*[!A-Za-z0-9._-]*)
+			_acp_ip_n=x-$(printf '%s' "$_acp_ip_k" | od -An -tx1 | tr -d ' \n') ;;
+		*) _acp_ip_n=$_acp_ip_k ;;
+		esac
+		printf '%s/idempotency/%s' "$_acp_ip_d" "$_acp_ip_n"
+	}
+	acp_idem_expire() {
+		[ -f "$1" ] || return 0
+		if [ -n "$(find "$1" -mmin +1440 -print 2>/dev/null)" ]; then
+			rm -f "$1" 2>/dev/null
+		fi
+	}
+	acp_fetch_models() {
+		# One /models request per ACP process (per endpoint URL). This used to
+		# run on every session/new, so creating N sessions paid N extra network
+		# round trips. The key is sent too: authenticated routers answer 401 to
+		# an anonymous request, which used to leave the model picker empty.
+		if [ -n "$2" ]; then
+			curl -s -m 8 -H "Authorization: Bearer $2" "$1/models" 2>/dev/null
+		else
+			curl -s -m 8 "$1/models" 2>/dev/null
+		fi | tr -d '\n\r' | awk '{
+			s = $0
+			while ((i = index(s, "\"id\":")) > 0) {
+				s = substr(s, i + 5)
+				sub(/^[ \t]*"/, "", s)
+				n = index(s, "\"")
+				if (n == 0) break
+				printf "%s\n", substr(s, 1, n - 1)
+				s = substr(s, n + 1)
+			}
+		}' 2>/dev/null
+	}
+
+	acp_write_runner() {
+		# $1 runner $2 workdir $3 prompt $4 args $5 out $6 err $7 rc $8 self
+		(
+			umask 077
+			{
+				printf '%s\n' '#!/bin/sh'
+				# Carry the environment the direct path would have given the
+				# nested terat. This is what makes tmux/Rex behave like direct
+				# even when their server was started with a different env.
+				# A direct child already inherits this environment; only the
+				# tmux/Rex servers need the full export list.
+				case $acp_mux in
+				direct) ;;
+				*) awk 'BEGIN {
+						for (k in ENVIRON) {
+							if (k !~ /^[A-Za-z_][A-Za-z0-9_]*$/) continue
+							if (k ~ /^(PWD|OLDPWD|SHLVL|_|TMUX|TMUX_PANE|REX_.*)$/) continue
+							v = ENVIRON[k]
+							gsub(/\047/, "\047\\\047\047", v)
+							printf "export %s=\047%s\047\n", k, v
+						}
+					}' ;;
+				esac
+				printf 'cd %s 2>/dev/null || {\n' "$(acp_shq "$2")"
+				printf "	printf 'terat: cannot enter workspace\\\\n' >%s\n" "$(acp_shq "$6")"
+				printf "	printf '1\\\\n' >%s\n" "$(acp_shq "$7.tmp")"
+				printf '	mv %s %s\n' "$(acp_shq "$7.tmp")" "$(acp_shq "$7")"
+				printf '	exit 1\n}\n'
+				printf 'set --\n'
+				printf 'while IFS= read -r acp_arg || [ -n "$acp_arg" ]; do\n'
+				printf '	[ -n "$acp_arg" ] && set -- "$@" "@$acp_arg"\n'
+				printf 'done < %s\n' "$(acp_shq "$4")"
+				printf '%s -- "$@" < %s > %s 2> %s\n' \
+					"$(acp_shq "$8")" "$(acp_shq "$3")" "$(acp_shq "$5")" "$(acp_shq "$6")"
+				printf 'acp_rc=$?\n'
+				printf "printf '%%s\\\\n' \"\$acp_rc\" > %s\n" "$(acp_shq "$7.tmp")"
+				printf 'mv %s %s\n' "$(acp_shq "$7.tmp")" "$(acp_shq "$7")"
+				printf 'exit "$acp_rc"\n'
+			} >"$1"
+		)
+	}
+
+	acp_kill_tree() {
+		# Keep the pid and signal in this frame's positional parameters:
+		# sh functions have no local variables, so storing them in globals
+		# made a recursive call clobber the parent's target and killed only
+		# the leaves. A cancelled turn then finished and wrote its answer to
+		# the thread after the cancel response.
+		for acp_kt_kid in $(pgrep -P "$1" 2>/dev/null); do
+			acp_kill_tree "$acp_kt_kid" "$2"
+		done
+		kill -"$2" "$1" 2>/dev/null
+	}
+
+	mux_start() {
+		acp_msid=$1
+		acp_mturn=$2
+		acp_mwd=$3
+		acp_mrun=$4
+		acp_mtdir=$5
+		case $acp_mux in
+		direct)
+			sh "$acp_mrun" </dev/null >/dev/null 2>"$acp_mtdir/muxerr" &
+			printf '%s\n' "$!" >"$acp_mtdir/pid"
+			return 0 ;;
+		tmux)
+			[ -n "$acp_mux_bin" ] || return 1
+			"$acp_mux_bin" new-session -d -s "terat-$acp_msid-$acp_mturn" -c "$acp_mwd" \
+				"sh $(acp_shq "$acp_mrun")" >/dev/null 2>"$acp_mtdir/muxerr"
+			return $? ;;
+		rex)
+			[ -n "$acp_mux_bin" ] || return 1
+			"$acp_mux_bin" new "terat-$acp_msid-$acp_mturn" --cwd "$acp_mwd" -- \
+				sh "$acp_mrun" >/dev/null 2>"$acp_mtdir/muxerr"
+			return $? ;;
+		esac
+		return 1
+	}
+
+	mux_cancel() {
+		acp_mcsid=$1
+		acp_mcturn=$2
+		acp_mctdir=$3
+		case $acp_mux in
+		direct)
+			acp_mpf="$acp_mctdir/pid"
+			[ -f "$acp_mpf" ] || return 0
+			acp_mpid=$(cat "$acp_mpf" 2>/dev/null)
+			case $acp_mpid in
+			'' | *[!0-9]*) return 0 ;;
+			esac
+			acp_kill_tree "$acp_mpid" TERM ;;
+		tmux)
+			[ -n "$acp_mux_bin" ] &&
+				"$acp_mux_bin" kill-session -t "terat-$acp_mcsid-$acp_mcturn" >/dev/null 2>&1 ;;
+		rex)
+			[ -n "$acp_mux_bin" ] &&
+				"$acp_mux_bin" kill "terat-$acp_mcsid-$acp_mcturn" >/dev/null 2>&1 ;;
+		esac
+		return 0
+	}
+
+	mux_destroy() {
+		acp_mdsid=$1
+		acp_mdturn=$2
+		acp_mddir=$3
+		case $acp_mux in
+		direct)
+			acp_mpf="$acp_mddir/pid"
+			if [ -f "$acp_mpf" ] && [ ! -f "$acp_mddir/rc" ]; then
+				acp_mpid=$(cat "$acp_mpf" 2>/dev/null)
+				case $acp_mpid in
+				'' | *[!0-9]*) ;;
+				*)
+					if kill -0 "$acp_mpid" 2>/dev/null; then
+						acp_kill_tree "$acp_mpid" KILL
+					fi ;;
+				esac
+			fi ;;
+		tmux)
+			[ -n "$acp_mux_bin" ] &&
+				"$acp_mux_bin" kill-session -t "terat-$acp_mdsid-$acp_mdturn" >/dev/null 2>&1 ;;
+		rex)
+			[ -n "$acp_mux_bin" ] &&
+				"$acp_mux_bin" kill "terat-$acp_mdsid-$acp_mdturn" >/dev/null 2>&1 ;;
+		esac
+		return 0
+	}
+
+	mux_wait() {
+		acp_mwsid=$1
+		acp_mwturn=$2
+		acp_mwtdir=$3
+		acp_mwdeadline=''
+		acp_mwticks=0
+		acp_mwpolls=0
+		if [ "$acp_turn_timeout" -gt 0 ]; then
+			acp_mwdeadline=$(( $(date +%s) + acp_turn_timeout ))
+		fi
+		while :; do
+			if [ -f "$acp_mwtdir/rc" ]; then
+				return 0
+			fi
+			if [ -f "$acp_tmp/cancel.$acp_mwsid" ]; then
+				return 2
+			fi
+			if [ -n "$acp_mwdeadline" ] && [ "$(date +%s)" -ge "$acp_mwdeadline" ]; then
+				mux_cancel "$acp_mwsid" "$acp_mwturn" "$acp_mwtdir"
+				return 3
+			fi
+				case $acp_mux in
+					direct)
+						if [ -f "$acp_mwtdir/pid" ]; then
+							acp_mwpid=$(cat "$acp_mwtdir/pid" 2>/dev/null)
+							if [ -n "$acp_mwpid" ] && ! kill -0 "$acp_mwpid" 2>/dev/null; then
+								sleep 0.05 2>/dev/null || sleep 1
+								[ -f "$acp_mwtdir/rc" ] && return 0
+							return 4
+						fi
+					fi ;;
+				tmux)
+						if ! "$acp_mux_bin" has-session -t "terat-$acp_mwsid-$acp_mwturn" >/dev/null 2>&1; then
+							sleep 0.05 2>/dev/null || sleep 1
+							[ -f "$acp_mwtdir/rc" ] && return 0
+						return 4
+					fi ;;
+				rex)
+					# Rex has no has-session probe; check its list after a
+					# short startup grace and then once a second. A vanished
+					# session without an rc is a backend failure, not a hang.
+					acp_mwticks=$((acp_mwticks + 1))
+					if [ "$acp_mwticks" -ge 20 ] &&
+						[ $((acp_mwticks % 10)) -eq 0 ]; then
+						if ! "$acp_mux_bin" ls 2>/dev/null |
+							awk -v l="terat-$acp_mwsid-$acp_mwturn" \
+								'$1 == l { found = 1 } END { exit !found }'; then
+							sleep 0.2 2>/dev/null || sleep 1
+								[ -f "$acp_mwtdir/rc" ] && return 0
+							return 4
+						fi
+					fi ;;
+					esac
+			acp_mwpolls=$((acp_mwpolls + 1))
+			if [ "$acp_mwpolls" -le 30 ]; then
+				sleep 0.01 2>/dev/null || sleep 1
+			else
+				sleep 0.1 2>/dev/null || sleep 1
+			fi
+		done
+	}
+
+	# Emit a finished task's ACP update/result. The busy marker is cleared only
+	# for the original worker (clear=1); an idempotent retry can emit the same
+	# task's files without disturbing a newer live turn.
+	acp_emit_task() {
+		acp_esid=$1
+		acp_ereq=$2
+		acp_etdir=$3
+		acp_eclear=${4:-0}
+		[ "$acp_eclear" = 1 ] && acp_state_touch "$acp_esid"
+		acp_etid=$(basename "$acp_etdir")
+		acp_estatus=$(cat "$acp_etdir/status" 2>/dev/null)
+		acp_enode='' acp_eagent='' acp_emodel='' acp_eworkspace='' acp_ebranch='' acp_eerr=''
+		if [ -f "$acp_etdir/meta" ]; then
+			while IFS= read -r _acp_em_l || [ -n "$_acp_em_l" ]; do
+				case $_acp_em_l in
+				node=*) acp_enode=${_acp_em_l#*=} ;;
+				agent=*) acp_eagent=${_acp_em_l#*=} ;;
+				model=*) acp_emodel=${_acp_em_l#*=} ;;
+				workspace=*) acp_eworkspace=${_acp_em_l#*=} ;;
+				branch=*) acp_ebranch=${_acp_em_l#*=} ;;
+				error_code=*) acp_eerr=${_acp_em_l#*=} ;;
+				esac
+			done <"$acp_etdir/meta"
+		fi
+		acp_etid_esc=$(acp_esc "$acp_etid")
+		acp_enode_esc=$(acp_esc "$acp_enode")
+		acp_eagent_esc=$(acp_esc "$acp_eagent")
+		acp_emodel_esc=$(acp_esc "$acp_emodel")
+		acp_eworkspace_esc=$(acp_esc "$acp_eworkspace")
+		acp_ebranch_esc=$(acp_esc "$acp_ebranch")
+		acp_emeta="\"_meta\":{\"terat\":{\"task_id\":\"$acp_etid_esc\",\"status\":\"$acp_estatus\",\"node\":\"$acp_enode_esc\",\"agent\":\"$acp_eagent_esc\",\"model\":\"$acp_emodel_esc\",\"workspace\":\"$acp_eworkspace_esc\",\"branch\":\"$acp_ebranch_esc\""
+		[ -n "$acp_eerr" ] && acp_emeta="$acp_emeta,\"error_code\":\"$(acp_esc "$acp_eerr")\""
+		acp_emeta="$acp_emeta}}"
+		acp_chunk=''
+		acp_errmsg=''
+		acp_errcode=''
+		case $acp_estatus in
+		completed)
+			if [ -f "$acp_etdir/answer" ]; then
+				acp_chunk=$(cat "$acp_etdir/answer" 2>/dev/null)
+			else
+				acp_chunk=$(cat "$acp_etdir/out" 2>/dev/null)
+			fi
+			acp_chunk=$(acp_esc "$acp_chunk") ;;
+		cancelled) ;;
+		*)
+			acp_errcode=${acp_eerr:-agent_failed}
+			acp_errmsg=$(cat "$acp_etdir/error" 2>/dev/null)
+			if [ -z "$acp_errmsg" ]; then
+				acp_errmsg=$(head -3 "$acp_etdir/err" 2>/dev/null | tr '\n' ' ')
+			fi
+			[ -n "$acp_errmsg" ] || acp_errmsg="the agent failed"
+			acp_errmsg=$(acp_esc "$acp_errmsg")
+			acp_errcode_esc=$(acp_esc "$acp_errcode")
+			acp_eerdata="{\"code\":\"$acp_errcode_esc\",\"error_code\":\"$acp_errcode_esc\",\"task_id\":\"$acp_etid_esc\",\"status\":\"failed\",\"node\":\"$acp_enode_esc\",\"agent\":\"$acp_eagent_esc\",\"model\":\"$acp_emodel_esc\",\"workspace\":\"$acp_eworkspace_esc\",\"branch\":\"$acp_ebranch_esc\"}"
+			;;
+		esac
+		acp_lock
+		[ "$acp_eclear" = 1 ] &&
+			rm -f "$acp_tmp/busy.$acp_esid" "$acp_tmp/cancel.$acp_esid" 2>/dev/null
+		case $acp_estatus in
+		completed)
+			printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"%s"}}}}\n' \
+				"$acp_esid" "$acp_chunk"
+			[ -n "${acp_ereq:-}" ] &&
+				printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn",%s}}\n' \
+					"$acp_ereq" "$acp_emeta" ;;
+		cancelled)
+			[ -n "${acp_ereq:-}" ] &&
+				printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"cancelled",%s}}\n' \
+					"$acp_ereq" "$acp_emeta" ;;
+		*)
+			[ -n "${acp_ereq:-}" ] &&
+				printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"%s","data":%s}}\n' \
+					"$acp_ereq" "$acp_errmsg" "$acp_eerdata" ;;
+		esac
+		acp_unlock
+	}
+	acp_wait_retry() {
+		acp_wrsid=$1
+		acp_wrid=$2
+		acp_wrdir=$3
+		acp_wrtid=$(basename "$acp_wrdir")
+		while :; do
+			acp_wrst=$(cat "$acp_wrdir/status" 2>/dev/null)
+			acp_wrbusy=$(cat "$acp_tmp/busy.$acp_wrsid" 2>/dev/null)
+			case $acp_wrst in
+			completed | failed | cancelled)
+				# The original worker removes the busy marker under the emit
+				# lock before writing its line. Waiting for that orders the
+				# original response before the retry's replay.
+				if [ -z "$acp_wrbusy" ] || [ "$acp_wrbusy" != "$acp_wrtid" ]; then
+					break
+				fi ;;
+			esac
+			sleep 0.05 2>/dev/null || sleep 1
+		done
+		acp_emit_task "$acp_wrsid" "$acp_wrid" "$acp_wrdir" 0
+	}
+	acp_turn() {
+		acp_tsid=$1
+		acp_treq=$2
+		acp_tturn=$3
+		acp_ttask=$4
+		umask 077
+		exec 0</dev/null 4<&-
+		acp_sessdir=$(acp_var sessdir "$acp_tsid")
+		acp_tdir=$acp_sessdir/tasks/$acp_ttask
+		acp_line=$(cat "$acp_tdir/request" 2>/dev/null)
+		acp_q=$(printf '%s' "$acp_line" | awk -v mode=text -f "$acp_awk")
+		if [ -z "$acp_q" ]; then
+			acp_task_status_set "$acp_tdir" failed
+			acp_task_meta_error "$acp_tdir" prompt_empty
+			acp_task_write_rc "$acp_tdir" 1
+			printf 'no text content in prompt\n' >"$acp_tdir/error" 2>/dev/null
+			acp_emit_task "$acp_tsid" "$acp_treq" "$acp_tdir" 1
+			return 0
+		fi
+		acp_where=$(acp_var dir "$acp_tsid")
+		acp_mdl=$(acp_var model "$acp_tsid")
+		[ -n "$acp_mdl" ] || acp_mdl=$(cfg_get model)
+		acp_mdl=${acp_mdl:-default}
+		acp_agn=$(acp_var agent "$acp_tsid")
+		[ -n "$acp_agn" ] || acp_agn=$(cfg_get agent)
+		acp_agn=${acp_agn:-pi}
+		acp_branch=$(acp_var branch "$acp_tsid")
+		acp_thr=$(acp_var thread "$acp_tsid")
+		[ -n "$acp_thr" ] || acp_thr=$acp_sessdir/thread
+		acp_thr_mcp=$(acp_var mcp_json "$acp_tsid")
+		acp_update "$acp_tsid" user "$acp_q"
+
+		acp_outf=$acp_tdir/out
+		acp_errf=$acp_tdir/err
+		acp_answerf=$acp_tdir/answer
+		acp_rcf=$acp_tdir/rc
+		acp_qf=$acp_tdir/q
+		acp_argsf=$acp_tdir/args
+		acp_runner=$acp_tdir/runner
+		: >"$acp_argsf"
+		acp_np=$(acp_paths "$acp_line")
+		if [ -n "$acp_np" ]; then
+			OLDIFS=$IFS
+			IFS='
+'
+			for acp_one in $acp_np; do
+				[ -n "$acp_one" ] && printf '%s\n' "$acp_one" >>"$acp_argsf"
+			done
+			IFS=$OLDIFS
+		fi
+		: >"$acp_outf"
+		: >"$acp_errf"
+		printf '%s\n' "$acp_q" >"$acp_qf"
+		if [ -n "$acp_agn" ]; then
+			TERAT_ACP_AGENT=$acp_agn
+			export TERAT_ACP_AGENT
+		fi
+		if [ -n "$acp_mdl" ]; then
+			TERAT_ACP_MODEL=$acp_mdl
+			export TERAT_ACP_MODEL
+		fi
+		TERAT_MCP_JSON=$acp_thr_mcp
+		TERAT_THREAD=$acp_thr
+		TERAT_ACP_RAW=$acp_outf
+		TERAT_ACP_RAW_ERR=$acp_errf
+		export TERAT_MCP_JSON TERAT_THREAD TERAT_ACP_RAW TERAT_ACP_RAW_ERR
+		if ! acp_write_runner "$acp_runner" "$acp_where" "$acp_qf" "$acp_argsf" \
+			"$acp_answerf" "$acp_errf" "$acp_rcf" "$acp_self"; then
+			acp_task_status_set "$acp_tdir" failed
+			acp_task_meta_error "$acp_tdir" runner_write
+			acp_task_write_rc "$acp_tdir" 1
+			printf 'the turn runner could not be written\n' >"$acp_tdir/error" 2>/dev/null
+			acp_emit_task "$acp_tsid" "$acp_treq" "$acp_tdir" 1
+			return 0
+		fi
+		# A cancel can arrive before the worker reaches mux_start; do not start
+		# the agent at all in that case.
+		if [ -e "$acp_tmp/cancel.$acp_tsid" ]; then
+			acp_task_status_set "$acp_tdir" cancelled
+			acp_task_write_rc "$acp_tdir" 130
+			acp_emit_task "$acp_tsid" "$acp_treq" "$acp_tdir" 1
+			return 0
+		fi
+		if ! mux_start "$acp_tsid" "$acp_tturn" "$acp_where" "$acp_runner" "$acp_tdir"; then
+			acp_said=$(cat "$acp_tdir/muxerr" 2>/dev/null)
+			[ -n "$acp_said" ] || acp_said=${acp_mux_err:-"the $acp_mux backend could not start a turn"}
+			[ -n "$acp_said" ] && printf '%s\n' "$acp_said" >>"$acp_errf" 2>/dev/null
+			mux_cancel "$acp_tsid" "$acp_tturn" "$acp_tdir"
+			mux_destroy "$acp_tsid" "$acp_tturn" "$acp_tdir"
+			acp_task_status_set "$acp_tdir" failed
+			acp_task_meta_error "$acp_tdir" backend_missing
+			acp_task_write_rc "$acp_tdir" 1
+			printf '%s\n' "$acp_said" >"$acp_tdir/error" 2>/dev/null
+			acp_emit_task "$acp_tsid" "$acp_treq" "$acp_tdir" 1
+			return 0
+		fi
+
+		mux_wait "$acp_tsid" "$acp_tturn" "$acp_tdir"
+		acp_wait_rc=$?
+		acp_cancelled=''
+		acp_timedout=''
+		[ -e "$acp_tmp/cancel.$acp_tsid" ] && acp_cancelled=1
+		[ "$acp_wait_rc" -eq 2 ] && acp_cancelled=1
+		[ "$acp_wait_rc" -eq 3 ] && acp_timedout=1
+		if [ -n "$acp_timedout" ]; then
+			mux_destroy "$acp_tsid" "$acp_tturn" "$acp_tdir"
+			acp_task_status_set "$acp_tdir" failed
+			acp_task_meta_error "$acp_tdir" timeout
+			[ -f "$acp_rcf" ] || acp_task_write_rc "$acp_tdir" 124
+			printf 'the turn timed out after %ss\n' "$acp_turn_timeout" >"$acp_tdir/error" 2>/dev/null
+			acp_emit_task "$acp_tsid" "$acp_treq" "$acp_tdir" 1
+			return 0
+		fi
+		if [ -n "$acp_cancelled" ]; then
+			mux_destroy "$acp_tsid" "$acp_tturn" "$acp_tdir"
+			acp_task_status_set "$acp_tdir" cancelled
+			[ -f "$acp_rcf" ] || acp_task_write_rc "$acp_tdir" 130
+			acp_emit_task "$acp_tsid" "$acp_treq" "$acp_tdir" 1
+			return 0
+		fi
+		if [ "$acp_wait_rc" -eq 4 ]; then
+			acp_said=$(cat "$acp_tdir/muxerr" 2>/dev/null)
+			[ -n "$acp_said" ] || acp_said=$(cat "$acp_errf" 2>/dev/null)
+			[ -n "$acp_said" ] ||
+				acp_said="the $acp_mux turn runner exited without writing its status"
+			mux_destroy "$acp_tsid" "$acp_tturn" "$acp_tdir"
+			acp_task_status_set "$acp_tdir" failed
+			acp_task_meta_error "$acp_tdir" mux_exit
+			[ -f "$acp_rcf" ] || acp_task_write_rc "$acp_tdir" 1
+			printf '%s\n' "$acp_said" >"$acp_tdir/error" 2>/dev/null
+			acp_emit_task "$acp_tsid" "$acp_treq" "$acp_tdir" 1
+			return 0
+		fi
+		acp_rc=$(cat "$acp_rcf" 2>/dev/null)
+		case $acp_rc in
+		'' | *[!0-9]*)
+			mux_destroy "$acp_tsid" "$acp_tturn" "$acp_tdir"
+			acp_task_status_set "$acp_tdir" failed
+			acp_task_meta_error "$acp_tdir" bad_rc
+			acp_task_write_rc "$acp_tdir" 1
+			printf 'the turn runner reported no valid exit status\n' >"$acp_tdir/error" 2>/dev/null
+			acp_emit_task "$acp_tsid" "$acp_treq" "$acp_tdir" 1
+			return 0 ;;
+		esac
+		if [ "$acp_rc" -ne 0 ]; then
+			acp_said=$(cat "$acp_errf" 2>/dev/null)
+			if [ -n "$acp_said" ]; then
+				acp_said=$(printf '%s' "$acp_said" | head -3 | tr '\n' ' ')
+			else
+				acp_said="the agent failed (exit $acp_rc)"
+			fi
+			mux_destroy "$acp_tsid" "$acp_tturn" "$acp_tdir"
+			acp_task_status_set "$acp_tdir" failed
+			if [ "$acp_rc" -eq 127 ] ||
+				grep -Eqi 'not installed|command not found|is not on PATH' "$acp_errf" 2>/dev/null; then
+				acp_task_meta_error "$acp_tdir" agent_not_found
+			else
+				acp_task_meta_error "$acp_tdir" agent_failed
+			fi
+			printf '%s\n' "$acp_said" >"$acp_tdir/error" 2>/dev/null
+			acp_emit_task "$acp_tsid" "$acp_treq" "$acp_tdir" 1
+			return 0
+		fi
+		if acp_blocked "$acp_tdir"; then
+			mux_destroy "$acp_tsid" "$acp_tturn" "$acp_tdir"
+			acp_task_status_set "$acp_tdir" failed
+			acp_task_meta_error "$acp_tdir" approval_required
+			printf 'the agent reported an approval block; no approval UI exists in this non-interactive turn\n' >"$acp_tdir/error" 2>/dev/null
+			acp_emit_task "$acp_tsid" "$acp_treq" "$acp_tdir" 1
+			return 0
+		fi
+		mux_destroy "$acp_tsid" "$acp_tturn" "$acp_tdir"
+		acp_task_status_set "$acp_tdir" completed
+		acp_emit_task "$acp_tsid" "$acp_treq" "$acp_tdir" 1
+		return 0
+	}
+
+	# A new ACP process never pretends a previous in-progress task finished.
+	# It is failed with code interrupted, and its output/log files stay put.
+	acp_recover() {
+		[ -n "$acp_sessions_dir" ] || return 0
+		for acp_rd in "$acp_sessions_dir"/*; do
+			[ -d "$acp_rd" ] || continue
+			if [ -d "$acp_rd/idempotency" ]; then
+				find "$acp_rd/idempotency" -type f -mmin +1440 -delete 2>/dev/null || :
+			fi
+			acp_state_read "$acp_rd/state"
+			for acp_rt in "$acp_rd"/tasks/*; do
+				[ -d "$acp_rt" ] || continue
+				acp_rst=$(cat "$acp_rt/status" 2>/dev/null)
+				[ "$acp_rst" = in_progress ] || continue
+				if [ -f "$acp_rt/owner" ]; then
+					acp_rown=$(cat "$acp_rt/owner" 2>/dev/null)
+					case $acp_rown in
+					'' | *[!0-9]*) ;;
+					*) kill -0 "$acp_rown" 2>/dev/null && continue ;;
+					esac
+				fi
+				acp_rmux=$(cat "$acp_rt/mux" 2>/dev/null)
+				acp_rturn=$(cat "$acp_rt/turn" 2>/dev/null)
+				acp_rsid=$(basename "$acp_rd")
+				case $acp_rmux in
+				tmux | rex)
+					acp_rbin=$(command -v "$acp_rmux" 2>/dev/null) || acp_rbin=''
+					[ -n "$acp_rbin" ] || [ ! -x "${HOME:-}/.local/bin/$acp_rmux" ] ||
+						acp_rbin="${HOME}/.local/bin/$acp_rmux"
+					if [ -n "$acp_rbin" ] && [ -n "$acp_rturn" ]; then
+						if [ "$acp_rmux" = tmux ]; then
+							"$acp_rbin" kill-session -t "terat-$acp_rsid-$acp_rturn" >/dev/null 2>&1
+						else
+							"$acp_rbin" kill "terat-$acp_rsid-$acp_rturn" >/dev/null 2>&1
+						fi
+					fi ;;
+				esac
+				if [ -f "$acp_rt/pid" ]; then
+					acp_rpid=$(cat "$acp_rt/pid" 2>/dev/null)
+					case $acp_rpid in
+					'' | *[!0-9]*) ;;
+					*) acp_kill_tree "$acp_rpid" KILL ;;
+					esac
+				fi
+				printf 'failed\n' >"$acp_rt/status" 2>/dev/null || :
+				acp_task_meta_write "$acp_rt" "$acp_node" \
+					"${acp_sr_agent:-}" "${acp_sr_model:-}" \
+					"${acp_sr_workspace:-}" "${acp_sr_branch:-}" interrupted
+				[ -f "$acp_rt/rc" ] || acp_task_write_rc "$acp_rt" 130
+			done
+		done
+	}
+	acp_recover
+	acp_cleaned=''
+	acp_cleanup() {
+		[ -n "$acp_cleaned" ] && return 0
+		acp_cleaned=1
+		for acp_cs in $acp_sessions; do
+			if [ -e "$acp_tmp/busy.$acp_cs" ]; then
+				: >"$acp_tmp/cancel.$acp_cs"
+				acp_ct=$(acp_var active_turn "$acp_cs")
+				acp_cdir=$(acp_var sessdir "$acp_cs")/tasks/$(acp_var active_task "$acp_cs")
+				[ -n "$acp_ct" ] && mux_cancel "$acp_cs" "$acp_ct" "$acp_cdir"
+			fi
+		done
+		for acp_cs in $acp_sessions; do
+			acp_cw=$(acp_var worker "$acp_cs")
+			[ -n "$acp_cw" ] || continue
+			acp_k=0
+			while [ -e "$acp_tmp/busy.$acp_cs" ] && [ "$acp_k" -lt 30 ]; do
+				sleep 0.1 2>/dev/null || sleep 1
+				acp_k=$((acp_k + 1))
+			done
+			if [ -e "$acp_tmp/busy.$acp_cs" ]; then
+				kill "$acp_cw" 2>/dev/null
+			fi
+			wait "$acp_cw" 2>/dev/null
+		done
+		for acp_cs in $acp_sessions; do
+			if [ -e "$acp_tmp/busy.$acp_cs" ]; then
+				acp_ct=$(acp_var active_turn "$acp_cs")
+				acp_cdir=$(acp_var sessdir "$acp_cs")/tasks/$(acp_var active_task "$acp_cs")
+				[ -n "$acp_ct" ] && mux_destroy "$acp_cs" "$acp_ct" "$acp_cdir"
+			fi
+		done
+		if [ "$acp_wt_keep" = 0 ]; then
+				for acp_cs in $acp_sessions; do
+					acp_cw=$(acp_var worktree "$acp_cs")
+					[ -n "$acp_cw" ] || continue
+					acp_cr=$(acp_var worktree_repo "$acp_cs")
+					acp_cb=$(acp_var branch "$acp_cs")
+					if [ -n "$acp_cr" ] &&
+						git -C "$acp_cr" worktree remove --force "$acp_cw" >/dev/null 2>&1; then
+						[ -n "$acp_cb" ] &&
+							git -C "$acp_cr" branch -D "$acp_cb" >/dev/null 2>&1
+					fi
+				done
+			fi
+		rmdir "$acp_tmp/emit.lock" 2>/dev/null
+	}
+	trap 'acp_cleanup; run_cleanup' EXIT
+	trap 'acp_cleanup; run_cleanup; exit 130' INT TERM
+
+	while acp_next; do
+		case $acp_line in
+		*[![:space:]]*) ;;
+		*) continue ;;
+		esac
+		acp_id=$(acp_get_id "$acp_line")
+		acp_method=$(acp_get method "$acp_line")
+		if [ -z "$acp_inited" ] && [ "$acp_method" != initialize ]; then
+			if [ -n "$acp_method" ]; then
+				acp_error "${acp_id:-null}" -32600 'initialize must come first'
+			else
+				acp_error "${acp_id:-null}" -32700 'not a JSON-RPC request'
+			fi
+			continue
+		fi
+		case $acp_method in
+		'')
+			acp_error "${acp_id:-null}" -32700 'not a JSON-RPC request' ;;
+		initialize)
+			acp_inited=1
+			acp_reply "$acp_id" '{"protocolVersion":1,"agentCapabilities":{"loadSession":false,"promptCapabilities":{},"sessionCapabilities":{}},"authMethods":[{"id":"terat-config","name":"terat set","description":"Configure the endpoint with terat set url/key."}],"agentInfo":{"name":"terat","title":"terat","version":"'"$terat_version"'"}}' ;;
+		session/new)
+			acp_where=$(acp_get cwd "$acp_line")
+			if [ -z "$acp_where" ]; then
+				acp_error "$acp_id" -32602 'session/new needs a cwd'
+				continue
+			fi
+			# A session bound to a workspace it does not have is worse than a
+			# refused session: the client believes the turn runs there, while
+			# `cd "$acp_where" 2>/dev/null || cd .` quietly runs it in terat's
+			# own directory. Measured before this check existed: a numeric cwd,
+			# a relative path, and a path that does not exist all produced a
+			# sessionId. Each refusal has its own message so a client can tell
+			# them apart.
+			#
+			# Type is decided from the raw JSON token, not from the value:
+			# `acp_get` has already stripped quotes, so `"12345"` and `12345`
+			# would look identical and a genuinely relative path named 12345
+			# would be refused as a number. The raw token keeps the quotes.
+			case $(acp_raw cwd "$acp_line") in
+			'"'*) ;;
+			*)
+				acp_error "$acp_id" -32602 'cwd must be a string'
+				continue ;;
+			esac
+			case $acp_where in
+			/*) ;;
+			*)
+				acp_error "$acp_id" -32602 'cwd must be an absolute path'
+				continue ;;
+			esac
+			if [ ! -d "$acp_where" ]; then
+				acp_error "$acp_id" -32602 'cwd must name an existing directory'
+				continue
+			fi
+			case $acp_ws_mode in
+			cwd | worktree) ;;
+			*)
+				acp_error "$acp_id" -32602 "bad workspace_mode: $acp_ws_mode (use cwd or worktree)"
+				continue ;;
+			esac
+			acp_n=$((acp_n + 1))
+			acp_sid=sess_$acp_n
+			acp_workspace_mode_actual=cwd
+			acp_worktree=''
+			acp_worktree_repo=''
+			acp_branch=''
+			if [ "$acp_ws_mode" = worktree ] && command -v git >/dev/null 2>&1; then
+				acp_repo=$(git -C "$acp_where" rev-parse --show-toplevel 2>/dev/null)
+				if [ -n "$acp_repo" ] && [ -d "$acp_repo" ] &&
+					(umask 077; mkdir -p "$acp_wt_root" 2>/dev/null); then
+					acp_base=$(git -C "$acp_where" rev-parse --verify HEAD 2>/dev/null)
+					if [ -n "$acp_base" ]; then
+						acp_wstry=0
+						while [ "$acp_wstry" -lt 20 ]; do
+							if [ "$acp_wstry" -eq 0 ]; then
+								acp_wstry_path="$acp_wt_root/$acp_sid"
+								acp_wstry_br="terat/$acp_sid"
+							else
+								acp_wstry_path="$acp_wt_root/$acp_sid-$$-$acp_wstry"
+								acp_wstry_br="terat/$acp_sid-$$-$acp_wstry"
+							fi
+							if [ ! -e "$acp_wstry_path" ] &&
+								! git -C "$acp_repo" show-ref --verify --quiet \
+									"refs/heads/$acp_wstry_br" 2>/dev/null; then
+								break
+							fi
+							acp_wstry=$((acp_wstry + 1))
+						done
+						if [ "$acp_wstry" -lt 20 ] &&
+							git -C "$acp_repo" worktree add -q -b "$acp_wstry_br" \
+								"$acp_wstry_path" "$acp_base" 2>/dev/null; then
+							acp_where=$acp_wstry_path
+							acp_worktree=$acp_wstry_path
+							acp_worktree_repo=$acp_repo
+							acp_branch=$acp_wstry_br
+							acp_workspace_mode_actual=worktree
+						fi
+					fi
+				fi
+			fi
+			acp_sessdir=${acp_sessions_dir:+$acp_sessions_dir/$acp_sid}
+			[ -n "$acp_sessdir" ] || acp_sessdir=$acp_tmp/session.$acp_sid
+			acp_thread_path=$acp_sessdir/thread
+			acp_created=$(date +%s 2>/dev/null || printf 0)
+			mkdir -p "$acp_sessdir/tasks" "$acp_sessdir/idempotency" 2>/dev/null || :
+			# A fresh session with a reused per-process sid must not inherit the
+			# previous process's conversation. Old tasks remain on disk; the live
+			# thread starts here and is saved in state.
+			: >"$acp_thread_path" 2>/dev/null || :
+			acp_sessions="$acp_sessions $acp_sid"
+			acp_set "acp_dir_$acp_sid" "$acp_where"
+			acp_set "acp_thread_$acp_sid" "$acp_thread_path"
+			acp_set "acp_sessdir_$acp_sid" "$acp_sessdir"
+			acp_set "acp_created_$acp_sid" "$acp_created"
+			acp_set "acp_worktree_$acp_sid" "$acp_worktree"
+			acp_set "acp_worktree_repo_$acp_sid" "$acp_worktree_repo"
+			acp_set "acp_branch_$acp_sid" "$acp_branch"
+			# The MCP servers this client configured for this session. ACP says the
+			# agent connects to them; ignoring the field was ACP-SESSION-004, where a
+			# client set up a server, got a session, and the agent never launched it.
+			acp_mcp=$(printf '%s' "$acp_line" | awk -v mode=mcp -f "$acp_awk")
+			acp_set "acp_mcp_json_$acp_sid" "$acp_mcp"
+			acp_m=$(cfg_get model)
+			acp_opts=''
+			acp_vals=''
+			acp_url=$(cfg_get url)
+			acp_key=$(cfg_get key)
+			if [ "$acp_models_done" != 1 ] || [ "$acp_models_url" != "$acp_url" ]; then
+				acp_models=''
+				acp_models_url=$acp_url
+				if [ -n "$acp_url" ] && command -v curl >/dev/null 2>&1; then
+					acp_models=$(acp_fetch_models "$acp_url" "$acp_key")
+				fi
+				acp_models_done=1
+			fi
+			for _am in $acp_models; do
+				acp_opts="$acp_opts${acp_opts:+,}{\"value\":\"$(acp_esc "$_am")\",\"name\":\"$(acp_esc "$_am")\"}"
+				acp_vals="$acp_vals $_am"
+			done
+			case " $acp_vals " in
+			*" $acp_m "*) ;;
+			*) [ -n "$acp_m" ] && acp_vals="$acp_vals $acp_m" && acp_opts="$acp_opts${acp_opts:+,}{\"value\":\"$(acp_esc "$acp_m")\",\"name\":\"$(acp_esc "$acp_m")\"}" ;;
+			esac
+			[ -n "$acp_opts" ] || acp_opts='{"value":"default","name":"default"}'
+			[ -n "$acp_vals" ] || acp_vals=' default'
+			acp_m=${acp_m:-default}
+			acp_set "acp_vals_$acp_sid" "$acp_vals"
+			acp_agent_now=$(acp_var agent "$acp_sid")
+			[ -n "$acp_agent_now" ] || acp_agent_now=$(cfg_get agent)
+			acp_agent_now=${acp_agent_now:-pi}
+			acp_aopts=''
+			for _aa in $agents; do
+				acp_aopts="$acp_aopts${acp_aopts:+,}{\"value\":\"$_aa\",\"name\":\"$_aa\"}"
+			done
+			acp_state_write "$acp_sid" "$acp_agent_now" "$acp_m" \
+				"$acp_where" "$acp_branch" "$acp_thread_path" "$acp_created"
+			acp_meta=",\"_meta\":{\"terat\":{\"workspace\":\"$(acp_esc "$acp_where")\",\"workspaceMode\":\"$acp_workspace_mode_actual\",\"branch\":\"$(acp_esc "$acp_branch")\",\"node\":\"$(acp_esc "$acp_node")\",\"agent\":\"$(acp_esc "$acp_agent_now")\",\"model\":\"$(acp_esc "$acp_m")\"}}"
+			acp_reply "$acp_id" "{\"sessionId\":\"$acp_sid\",\"configOptions\":[{\"type\":\"select\",\"id\":\"model\",\"category\":\"model\",\"name\":\"Model\",\"currentValue\":\"$(acp_esc "$acp_m")\",\"options\":[$acp_opts]},{\"type\":\"select\",\"id\":\"_agent\",\"category\":\"_agent\",\"name\":\"Agent\",\"currentValue\":\"$(acp_esc "$acp_agent_now")\",\"options\":[$acp_aopts]}],\"modes\":{\"currentModeId\":\"ask\",\"availableModes\":[{\"id\":\"ask\",\"name\":\"Ask\",\"description\":\"One question, one answer.\"}]}$acp_meta}" ;;
+		session/set_config_option | session/set_session_config_option)
+			acp_sid=$(acp_get sessionId "$acp_line")
+			acp_cfg=$(acp_get configId "$acp_line")
+			acp_val=$(acp_get value "$acp_line")
+			if ! acp_known "$acp_sid"; then
+				acp_no_session "$acp_id" "$acp_sid"
+			elif [ "$acp_cfg" = _agent ]; then
+				case " $agents " in
+				*" $acp_val "*)
+					[ -n "$acp_val" ] || { acp_error "$acp_id" -32602 'no value'; continue; }
+					acp_set "acp_agent_$acp_sid" "$acp_val"
+					acp_sessdir=$(acp_var sessdir "$acp_sid")
+					acp_state_read "$acp_sessdir/state"
+					acp_state_write "$acp_sid" "$acp_val" "$acp_sr_model" \
+						"$acp_sr_workspace" "$acp_sr_branch" "$acp_sr_thread" "$acp_sr_created"
+					acp_aopts=''
+					for _aa in $agents; do
+						acp_aopts="$acp_aopts${acp_aopts:+,}{\"value\":\"$_aa\",\"name\":\"$_aa\"}"
+					done
+					acp_reply "$acp_id" "{\"configOptions\":[{\"type\":\"select\",\"id\":\"_agent\",\"category\":\"_agent\",\"name\":\"Agent\",\"currentValue\":\"$(acp_esc "$acp_val")\",\"options\":[$acp_aopts]}]}" ;;
+				*) acp_error "$acp_id" -32602 "no such agent: $acp_val" ;;
+				esac
+			elif [ "$acp_cfg" != model ]; then
+				acp_error "$acp_id" -32602 "no such config option: $acp_cfg"
+			elif [ -z "$acp_val" ]; then
+				acp_error "$acp_id" -32602 'no value'
+			else
+				case " $(acp_var vals "$acp_sid") " in
+					*" $acp_val "*)
+						acp_set "acp_model_$acp_sid" "$acp_val"
+						acp_sessdir=$(acp_var sessdir "$acp_sid")
+						acp_state_read "$acp_sessdir/state"
+						acp_state_write "$acp_sid" "$acp_sr_agent" "$acp_val" \
+							"$acp_sr_workspace" "$acp_sr_branch" "$acp_sr_thread" "$acp_sr_created"
+						acp_reply "$acp_id" "{\"configOptions\":[{\"type\":\"select\",\"id\":\"model\",\"category\":\"model\",\"name\":\"Model\",\"currentValue\":\"$(acp_esc "$acp_val")\"}]}" ;;
+				*) acp_error "$acp_id" -32602 "unsupported value for model: $acp_val" ;;
+				esac
+			fi ;;
+		session/set_mode)
+			acp_sid=$(acp_get sessionId "$acp_line")
+			acp_val=$(acp_get modelId "$acp_line")
+			if ! acp_known "$acp_sid"; then
+				acp_no_session "$acp_id" "$acp_sid"
+			elif [ -z "$acp_val" ]; then
+				acp_val=$(acp_get modeId "$acp_line")
+				if [ "$acp_val" = ask ]; then
+					acp_reply "$acp_id" '{}'
+				else
+					acp_error "$acp_id" -32602 "no such mode: $acp_val"
+				fi
+				else
+					acp_set "acp_model_$acp_sid" "$acp_val"
+					acp_sessdir=$(acp_var sessdir "$acp_sid")
+					acp_state_read "$acp_sessdir/state"
+					acp_state_write "$acp_sid" "$acp_sr_agent" "$acp_val" \
+						"$acp_sr_workspace" "$acp_sr_branch" "$acp_sr_thread" "$acp_sr_created"
+					acp_reply "$acp_id" '{}'
+			fi ;;
+		session/prompt)
+			acp_sid=$(acp_get sessionId "$acp_line")
+			if ! acp_known "$acp_sid"; then
+				acp_no_session "$acp_id" "$acp_sid"
+				continue
+			fi
+			if [ -n "$acp_mux_err" ]; then
+				acp_error "$acp_id" -32000 "$acp_mux_err" \
+					"{\"code\":\"backend_missing\",\"sessionId\":\"$(acp_esc "$acp_sid")\"}"
+				continue
+			fi
+			if [ -n "$acp_timeout_err" ]; then
+				acp_error "$acp_id" -32000 "$acp_timeout_err"
+				continue
+			fi
+			acp_sessdir=$(acp_var sessdir "$acp_sid")
+			[ -n "$acp_sessdir" ] || acp_sessdir=$acp_tmp/session.$acp_sid
+			mkdir -p "$acp_sessdir/tasks" "$acp_sessdir/idempotency" 2>/dev/null || :
+			acp_idemkey=$(acp_meta idempotencyKey "$acp_line")
+			if [ -n "$acp_idemkey" ]; then
+				acp_idemfile=$(acp_idem_path "$acp_sessdir" "$acp_idemkey")
+				acp_idem_expire "$acp_idemfile"
+				if [ -f "$acp_idemfile" ]; then
+					acp_oldtid=$(cat "$acp_idemfile" 2>/dev/null)
+					acp_oldtdir=$acp_sessdir/tasks/$acp_oldtid
+					if [ -n "$acp_oldtid" ] && [ -d "$acp_oldtdir" ]; then
+						acp_oldsig=$(acp_request_sig "$(cat "$acp_oldtdir/request" 2>/dev/null)")
+						acp_newsig=$(acp_request_sig "$acp_line")
+						if [ "$acp_oldsig" != "$acp_newsig" ]; then
+							acp_error "$acp_id" -32000 'idempotency key conflict' \
+								"{\"code\":\"idempotency_conflict\",\"sessionId\":\"$(acp_esc "$acp_sid")\",\"idempotencyKey\":\"$(acp_esc "$acp_idemkey")\"}"
+							continue
+						fi
+						acp_oldst=$(cat "$acp_oldtdir/status" 2>/dev/null)
+						case $acp_oldst in
+						in_progress)
+							acp_wait_retry "$acp_sid" "$acp_id" "$acp_oldtdir" &
+							continue ;;
+						completed | failed | cancelled)
+							if [ -e "$acp_tmp/busy.$acp_sid" ]; then
+								acp_wait_retry "$acp_sid" "$acp_id" "$acp_oldtdir" &
+							else
+								acp_emit_task "$acp_sid" "$acp_id" "$acp_oldtdir" 0
+							fi
+							continue ;;
+						*) rm -f "$acp_idemfile" 2>/dev/null ;;
+						esac
+					else
+						rm -f "$acp_idemfile" 2>/dev/null
+					fi
+				fi
+			fi
+			acp_q=$(printf '%s' "$acp_line" | awk -v mode=text -f "$acp_awk")
+			if [ -z "$acp_q" ]; then
+				acp_error "$acp_id" -32602 'no text content in prompt'
+				continue
+			fi
+			if [ -e "$acp_tmp/busy.$acp_sid" ]; then
+				acp_atask=$(acp_var active_task "$acp_sid")
+				acp_error "$acp_id" -32000 'session already has an active prompt' \
+					"{\"code\":\"session_busy\",\"sessionId\":\"$(acp_esc "$acp_sid")\",\"task_id\":\"$(acp_esc "$acp_atask")\"}"
+				continue
+			fi
+			acp_tn=$(acp_var active_turn "$acp_sid")
+			acp_tn=${acp_tn:-0}
+			acp_tn=$((acp_tn + 1))
+			acp_task_n=$((acp_task_n + 1))
+			acp_taskid=t_$(date +%s 2>/dev/null || printf 0)_$$_$acp_task_n
+			acp_tdir=$acp_sessdir/tasks/$acp_taskid
+			if ! mkdir -p "$acp_tdir" 2>/dev/null; then
+				acp_error "$acp_id" -32000 'could not create the task record'
+				continue
+			fi
+			if ! (umask 077; printf '%s\n' "$acp_line" >"$acp_tdir/request" &&
+				printf 'in_progress\n' >"$acp_tdir/status" &&
+				: >"$acp_tdir/out" && : >"$acp_tdir/err" &&
+				printf '%s\n' "$$" >"$acp_tdir/owner" &&
+				printf '%s\n' "$acp_mux" >"$acp_tdir/mux" &&
+				printf '%s\n' "$acp_tn" >"$acp_tdir/turn") 2>/dev/null; then
+				rm -rf "$acp_tdir" 2>/dev/null
+				acp_error "$acp_id" -32000 'could not stage the prompt'
+				continue
+			fi
+			acp_where=$(acp_var dir "$acp_sid")
+			acp_branch=$(acp_var branch "$acp_sid")
+			acp_agn=$(acp_var agent "$acp_sid")
+			[ -n "$acp_agn" ] || acp_agn=$(cfg_get agent)
+			acp_agn=${acp_agn:-pi}
+			acp_mdl=$(acp_var model "$acp_sid")
+			[ -n "$acp_mdl" ] || acp_mdl=$(cfg_get model)
+			acp_mdl=${acp_mdl:-default}
+			acp_task_meta_write "$acp_tdir" "$acp_node" "$acp_agn" "$acp_mdl" \
+				"$acp_where" "$acp_branch" ''
+			if [ -n "$acp_idemkey" ]; then
+				(umask 077; printf '%s\n' "$acp_taskid" >"$acp_idemfile") 2>/dev/null || :
+			fi
+			eval "acp_active_turn_$acp_sid=\$acp_tn"
+			eval "acp_active_task_$acp_sid=\$acp_taskid"
+			printf '%s\n' "$acp_taskid" >"$acp_tmp/busy.$acp_sid"
+			acp_state_touch "$acp_sid"
+			acp_turn "$acp_sid" "$acp_id" "$acp_tn" "$acp_taskid" &
+			acp_wpid=$!
+			eval "acp_worker_$acp_sid=\$acp_wpid" ;;
+		session/cancel)
+			acp_csid=$(acp_get sessionId "$acp_line")
+			if acp_known "$acp_csid" && [ -e "$acp_tmp/busy.$acp_csid" ]; then
+				: >"$acp_tmp/cancel.$acp_csid"
+				acp_ct=$(acp_var active_turn "$acp_csid")
+				acp_cdir=$(acp_var sessdir "$acp_csid")/tasks/$(acp_var active_task "$acp_csid")
+				[ -n "$acp_ct" ] && mux_cancel "$acp_csid" "$acp_ct" "$acp_cdir"
+			fi
+			acp_reply "$acp_id" '{}' ;;
+		authenticate | logout)
+			acp_reply "$acp_id" '{}' ;;
+		*)
+			[ -n "$acp_id" ] && acp_error "$acp_id" -32601 "method not found: $acp_method" ;;
+		esac
+	done
+	exit 0
+fi
+
+agent=$(cfg_get agent)
+agent=${agent:-pi}
+agent=${TERAT_ACP_AGENT:-$agent}
+trace_want=''
+while :; do
+	case ${1:-} in
+	--trace)
+		trace_want=1
+		shift ;;
+	--version | -V)
+		printf 'terat %s\n' "$terat_version"
+		exit 0 ;;
+	--?*)
+		printf 'terat: no such option: %s\n' "$1" >&2
+		printf 'terat: the options are --trace, --version\n' >&2
+		printf 'terat: put -- before a question that really begins with dashes\n' >&2
+		exit 2 ;;
+	*)
+		break ;;
+	esac
+done
+if [ -z "$trace_want" ]; then
+	case ${TERAT_TRACE:-} in
+	1) trace_want=1 ;;
+	0 | off) trace_want=off ;;
+	*)
+		case $cfg_trace in
+		on) trace_want=1 ;;
+		off) trace_want=off ;;
+		esac ;;
+	esac
+fi
+if [ "${1:-}" = '--' ]; then
+	shift
+else
+	case ${1:-} in
+	'' | -*) ;;
+	*)
+		if is_agent "$1" && [ "$#" -gt 1 ]; then
+			agent=$1
+			shift
+		fi ;;
+	esac
+fi
+
+traceparent=''
+if [ "$trace_want" = 1 ] && [ -z "${TERAT_TRACE_ID:-}" ]; then
+	TERAT_TRACE_ID=$(od -An -tx1 -N16 /dev/urandom 2>/dev/null | tr -d ' \n')
+	case $TERAT_TRACE_ID in
+	????????????????????????????????) export TERAT_TRACE_ID ;;
+	*) TERAT_TRACE_ID='' ;;
+	esac
+fi
+if [ "$trace_want" != off ] && [ -n "${TERAT_TRACE_ID:-}" ]; then
+	started=$(now_ms)
+	trace_span=${TERAT_TRACE_SPAN:-$(od -An -tx1 -N8 /dev/urandom 2>/dev/null | tr -d ' \n')}
+	case $trace_span in
+	????????????????) ;;
+	*) trace_span=$(printf '%016x' $$) ;;
+	esac
+	TERAT_TRACE_SPAN=$trace_span
+	export TERAT_TRACE_SPAN
+	traceparent="00-${TERAT_TRACE_ID}-${trace_span}-01"
+fi
+
+# cfg_load already put the file into cfg_*; the extra command substitutions
+# forked a subshell for each key before any agent work happened.
+cfg_url=${TERAT_URL:-$cfg_url}
+cfg_key=${TERAT_KEY:-$cfg_key}
+cfg_model=${TERAT_MODEL:-$cfg_model}
+cfg_think=${TERAT_THINKING:-$cfg_think}
+[ -n "${TERAT_ACP_MODEL:-}" ] && cfg_model=$TERAT_ACP_MODEL
+think_arg=''
+codex_think=''
+if [ -n "$cfg_think" ]; then
+	case $agent in
+	pi)
+		# pi knows two more levels than the rest: xhigh and max.
+		case $cfg_think in
+		off | minimal | low | medium | high | xhigh | max) think_arg="--thinking${nl}$cfg_think" ;;
+		*) _bad_think=1 ;;
+		esac ;;
+	codex)
+		# codex has no "off": minimal is its lowest, which is what off means.
+		case $cfg_think in
+		off | minimal) codex_think='-c model_reasoning_effort=minimal' ;;
+		low | medium | high) codex_think="-c model_reasoning_effort=$cfg_think" ;;
+		*) _bad_think=1 ;;
+		esac ;;
+	*)
+		printf 'terat: %s has no thinking level; only pi and codex do\n' "$agent" >&2 ;;
+	esac
+	if [ -n "${_bad_think:-}" ]; then
+		printf 'terat: %s cannot do thinking level %s; it takes off, minimal, low, medium or high\n' \
+			"$agent" "$cfg_think" >&2
+		exit 2
+	fi
+fi
+
+if [ -n "$cfg_url$cfg_key$cfg_model" ]; then
+	case $agent in
+	claude)
+		[ -n "$cfg_url" ] && export ANTHROPIC_BASE_URL=${cfg_url%/v1}
+		[ -n "$cfg_url" ] && export ANTHROPIC_BASE_URL=${ANTHROPIC_BASE_URL%/}
+		[ -n "$cfg_key" ] && export ANTHROPIC_API_KEY=$cfg_key
+		[ -n "$traceparent" ] && {
+			ANTHROPIC_CUSTOM_HEADERS="traceparent: $traceparent"
+			export ANTHROPIC_CUSTOM_HEADERS
+		}
+		[ -n "$cfg_model" ] && model_arg="--model${nl}$cfg_model" ;;
+	grok)
+		[ -n "$cfg_url" ] && export GROK_BASE_URL=$cfg_url
+		[ -n "$cfg_key" ] && export GROK_API_KEY=$cfg_key
+		[ -n "$cfg_model" ] && model_arg="-m${nl}$cfg_model" ;;
+	pi)
+		if [ -n "$cfg_url" ]; then
+			pdir=$run_dir/pi
+			umask 077
+			mkdir -p "$pdir" 2>/dev/null
+			printf '{"providers":{"terat":{"baseUrl":"%s","api":"openai-completions","apiKey":"%s","models":[{"id":"%s","input":["text","image"]}]}}}\n' \
+				"$cfg_url" "${cfg_key:-none}" "${cfg_model:-none}" \
+				>"$pdir/models.json" 2>/dev/null
+			printf '{"defaultProvider":"terat","defaultModel":"%s"}\n' "${cfg_model:-none}" \
+				>"$pdir/settings.json" 2>/dev/null
+			[ -n "$cfg_model" ] && model_arg="--model${nl}$cfg_model"
+			PI_CODING_AGENT_DIR=$pdir
+			export PI_CODING_AGENT_DIR
+			terat_generated=$pdir
+		elif [ -n "$cfg_model" ]; then
+			# No endpoint configured: leave pi's own login alone and only
+			# select the model, which pi accepts on the command line.
+			model_arg="--model${nl}$cfg_model"
+		fi ;;
+	zerostack)
+		# A provider needs an endpoint; without one, leave the agent's own configuration alone.
+		if [ -n "$cfg_url" ]; then
+		# Its config lives in a platform directory that XDG variables do not
+		# move on macOS, so the one way to hand it a private endpoint is
+		# ZS_CONFIG_DIR (undocumented in --help, present in the binary). No HOME
+		# override: the agent runs shell commands, and moving $HOME would take
+		# its git config and ssh keys with it.
+		zsdir=$run_dir/zerostack
+		umask 077
+		mkdir -p "$zsdir" 2>/dev/null
+		{
+			printf 'provider = "terat"\n'
+			# Only when there is one: a literal "none" is a model name the
+			# endpoint has never heard of.
+			[ -n "$cfg_model" ] && printf 'model = "%s"\n' "$cfg_model"
+			# Exa is a web-search MCP server, on by default, and setting it up
+			# starts node before the first token: 1.4s of a 1.45s turn. terat
+			# asks one question and never asks for web search, so it goes.
+			printf 'enable-exa-mcp = false\n'
+			printf '[custom_providers.terat]\n'
+			printf 'provider_type = "openai"\n'
+			printf 'api_style = "completions"\n'
+			printf 'base_url = "%s"\n' "$cfg_url"
+			printf 'api_key_env = "TERAT_KEY"\n'
+		} >"$zsdir/config.toml" 2>/dev/null
+		[ -n "$cfg_key" ] && { TERAT_KEY=$cfg_key; export TERAT_KEY; }
+		ZS_CONFIG_DIR=$zsdir
+		export ZS_CONFIG_DIR
+		terat_generated=$zsdir
+		fi ;;
+	opencode)
+		# A provider needs an endpoint; without one, leave the agent's own configuration alone.
+		if [ -n "$cfg_url" ]; then
+		odir=$run_dir/opencode
+		umask 077
+		mkdir -p "$odir" 2>/dev/null
+		oc_hdr=''
+		[ -n "$traceparent" ] && oc_hdr=",\"headers\":{\"traceparent\":\"$traceparent\"}"
+		printf '{"$schema":"https://opencode.ai/config.json","provider":{"terat":{"npm":"@ai-sdk/openai-compatible","name":"terat","options":{"baseURL":"%s","apiKey":"%s"%s},"models":{"%s":{"name":"%s","modalities":{"input":["text","image"]}}}}},"model":"terat/%s"}\n' \
+			"$cfg_url" "${cfg_key:-none}" "$oc_hdr" \
+			"${cfg_model:-none}" "${cfg_model:-none}" "${cfg_model:-none}" \
+			>"$odir/opencode.json" 2>/dev/null
+		OPENCODE_CONFIG_DIR=$odir
+		export OPENCODE_CONFIG_DIR
+		terat_generated=$odir
+		fi ;;
+	codex)
+		extra=''
+		[ -n "$cfg_url" ] && extra="$extra -c model_providers.terat.base_url=$cfg_url"
+		[ -n "$cfg_key" ] && extra="$extra -c model_providers.terat.env_key=TERAT_KEY"
+		[ -n "$cfg_model" ] && extra="$extra -c model=$cfg_model"
+		extra="$extra -c model_providers.terat.name=terat -c model_providers.terat.wire_api=responses"
+		[ -n "$cfg_url" ] && extra="$extra -c model_provider=terat"
+		[ -n "$cfg_key" ] && { TERAT_KEY=$cfg_key; export TERAT_KEY; }
+		[ -n "$traceparent" ] && {
+			TERAT_TRACEPARENT=$traceparent
+			export TERAT_TRACEPARENT
+			extra="$extra -c model_providers.terat.env_http_headers.traceparent=TERAT_TRACEPARENT"
+		}
+		codex_extra=$extra ;;
+	dsh)
+		# A provider needs an endpoint; without one, leave the agent's own configuration alone.
+		if [ -n "$cfg_url" ]; then
+		ddir=$run_dir/dsh
+		umask 077
+		mkdir -p "$ddir/profiles/headless" 2>/dev/null
+		dsh_hdr=''
+		[ -n "$traceparent" ] &&
+			dsh_hdr="        headers:
+          traceparent: $traceparent
+"
+		printf -- '- id: llm-pi-ai\n  config:\n    providers:\n      terat:\n        displayName: terat\n        apiKeyEnv: TERAT_KEY\n        api: openai-completions\n        baseURL: %s\n%s        models:\n          - id: %s\n            name: %s\n            input: ["text", "image"]\n- id: agent-default-model\n  config:\n    provider: terat\n    model: %s\n' \
+			"$cfg_url" "$dsh_hdr" "${cfg_model:-none}" \
+			"${cfg_model:-none}" "${cfg_model:-none}" \
+			>"$ddir/profiles/headless/cordis.patch.yml" 2>/dev/null
+		[ -n "$cfg_key" ] && { TERAT_KEY=$cfg_key; export TERAT_KEY; }
+		DSH_HOME=$ddir
+		export DSH_HOME
+		terat_generated=$ddir
+		fi ;;
+	*)
+		[ -n "$cfg_url" ] && { TERAT_URL=$cfg_url; export TERAT_URL; }
+		[ -n "$cfg_key" ] && { TERAT_KEY=$cfg_key; export TERAT_KEY; }
+		[ -n "$cfg_url" ] && { OPENAI_BASE_URL=$cfg_url; export OPENAI_BASE_URL; }
+		[ -n "$cfg_key" ] && { OPENAI_API_KEY=$cfg_key; export OPENAI_API_KEY; }
+		[ -n "$cfg_model" ] && { TERAT_MODEL=$cfg_model; export TERAT_MODEL; } ;;
+	esac
+fi
+
+# MCP servers the ACP client handed us on session/new (TERAT_MCP_JSON, built by
+# the bridge). ACP says the agent connects to them; terat used to drop the field,
+# which is ACP-SESSION-004. The JSON is finished in the bridge so the escaping
+# happens once, next to the parser that already knows the field layout.
+if [ -n "${TERAT_MCP_JSON:-}" ] && [ -z "${TERAT_CMD:-}" ]; then
+	case $agent in
+	pi)
+		# pi reads <PI_CODING_AGENT_DIR>/mcp.json. That directory is normally made
+		# by the config branch above, which only runs when an endpoint is set, so
+		# it may not exist here: make it, and remember it for cleanup.
+		if [ -z "${PI_CODING_AGENT_DIR:-}" ]; then
+			pdir=$run_dir/pi
+			umask 077
+			mkdir -p "$pdir" 2>/dev/null
+			PI_CODING_AGENT_DIR=$pdir
+			export PI_CODING_AGENT_DIR
+			terat_generated=$pdir
+		fi
+		printf '%s\n' "$TERAT_MCP_JSON" >"$PI_CODING_AGENT_DIR/mcp.json" 2>/dev/null ;;
+	claude)
+		# claude takes the same object shape, but through a flag, so the file is
+		# per run and removed with the rest of the generated state.
+		mcp_file=$run_dir/mcp.json
+		umask 077
+		printf '%s\n' "$TERAT_MCP_JSON" >"$mcp_file" 2>/dev/null
+		[ -s "$mcp_file" ] && {
+			mcp_arg="--mcp-config${nl}$mcp_file"
+			terat_mcp_file=$mcp_file
+		} ;;
+	*)
+		# Only these two can be handed MCP servers for a single run. Saying so is
+		# better than accepting the field and quietly connecting nothing.
+		printf 'terat: %s cannot take MCP servers per run, so none were connected\n' \
+			"$agent" >&2 ;;
+	esac
+fi
+
+# One case lookup instead of two `$(agent_cmd)` / `$(agent_name)` forks.
+case $agent in
+pi) agent_base='pi -p --mode json'; agent_label=Pi ;;
+claude) agent_base='claude -p'; agent_label=Claude ;;
+codex) agent_base='codex exec --skip-git-repo-check'; agent_label=Codex ;;
+opencode) agent_base='opencode run'; agent_label=opencode ;;
+grok) agent_base='grok -p {}'; agent_label=Grok ;;
+zerostack) agent_base='zerostack -p {}'; agent_label=zerostack ;;
+dsh) agent_base='dsh --profile headless {}'; agent_label=dsh ;;
+fast-acp) agent_base='fast-acp -p'; agent_label=fast-acp ;;
+*) agent_base=$(agent_cmd "$agent"); agent_label=$(agent_name "$agent") ;;
+esac
+TERAT_NAME=${TERAT_NAME:-$agent_label}
+TERAT_AGENT=$agent
+export TERAT_NAME TERAT_AGENT
+# terat promises the model a shell ("if checking something is quicker than
+# asking the user, check it"), so the harness has to be allowed to use one. The
+# opt-in lives here rather than in fast-acp's defaults because terat is the one
+# making the promise; fast-acp stays inert for every other caller. Commands may
+# read anything, may write inside the working directory, and are refused for
+# privilege, escape and unbounded execution; this is text inspection, not a
+# sandbox.
+[ "$agent" = fast-acp ] && { FAST_ACP_ALLOW=1; export FAST_ACP_ALLOW; }
+if [ -n "${TERAT_CMD:-}" ]; then
+	pi_cmd=$TERAT_CMD
+else
+	codex_extra="${codex_extra:-}${codex_think:+ $codex_think}"
+	# Built-in agents keep their arguments in a newline-separated list so a
+	# path or model id with spaces survives to exec. pi_cmd is only for
+	# detection below; TERAT_CMD keeps its documented shell-word splitting.
+	pi_cmd=$agent_base
+fi
+
+# Only a literal {} argument is a placeholder. A path or model containing
+# braces must not turn argv mode on.
+q_in_argv=''
+for _a in $pi_cmd; do
+	[ "$_a" = '{}' ] && { q_in_argv=1; break; }
+done
+unset _a
+# The two greps in done_yet look for pi's `--mode json` markers. Every other
+# harness prints plain text, so on those they could only ever fail: two
+# processes per poll to learn nothing. Only ask when the protocol is in use.
+case $pi_cmd in
+*'--mode json'*) json_stream=1 ;;
+*) json_stream='' ;;
+esac
+# Filled in by done_yet from the harness's own first line when the protocol
+# is not known from the command: 1 means JSON markers, 2 means plain text.
+json_seen=''
+
+terat_sys='You answer one question per run inside a terminal. The message is the
+question first, then context that has already happened: the working directory,
+shell history whose commands were already run, and files the user attached.
+Lines beginning "cmd:" are history. Never re-run them. You have a shell: if
+checking something is quicker than asking the user to check it, check it, and
+say what you ran. Ask only when the answer genuinely is not on this machine.
+Answer the question in as few lines as it needs and stop.'
+sys_ok=''
+if [ -z "${TERAT_CMD:-}" ] && [ -z "$q_in_argv" ]; then
+	case $agent in
+	pi | claude) sys_ok=1 ;;
+	esac
+fi
+
+bare_shell=''
+if [ "$#" -eq 0 ] && [ -t 0 ] && [ -t 1 ]; then
+	bare_shell=1
+fi
+
+for _p in "$HOME/.local/bin" /opt/homebrew/bin /usr/local/bin; do
+	case ":$PATH:" in
+	*":$_p:"*) ;;
+	*) [ -d "$_p" ] && PATH=$PATH:$_p ;;
+	esac
+done
+export PATH
+unset _p
+
+if [ -z "${TERAT_CMD:-}" ] && [ -z "$bare_shell" ]; then
+	bin=${agent_base%% *}
+	if ! command -v "$bin" >/dev/null 2>&1; then
+		printf 'terat: %s is not installed, and it is what answers the question\n' "$bin" >&2
+		printf 'terat: install it, point TERAT_CMD at another harness, or ask a different agent: %s\n' "$agents" >&2
+		printf 'terat: looked on PATH=%s\n' "$PATH" >&2
+		exit 127
+	fi
+fi
+
+# One id from mint to traceparent to the pi extension. This used to mint a
+# second id here even when traceparent had already been built from the first,
+# so the router's trace and its spans did not join.
+if [ -z "$trace_id" ] && [ "$trace_want" != off ] && [ -n "${TERAT_TRACE_ID:-}" ]; then
+	trace_id=$TERAT_TRACE_ID
+fi
+if [ -z "$trace_id" ] && [ "$trace_want" = 1 ]; then
+	trace_id=$(od -An -tx1 -N16 /dev/urandom 2>/dev/null | tr -d ' \n')
+fi
+# trace_want off and no supplied id: no trace, and no pi extension either.
+dir_of() {
+	case $1 in
+	*/*) (cd "${1%/*}" 2>/dev/null && pwd) ;;
+	*) pwd ;;
+	esac
+}
+
+case $trace_id in
+*[!0-9a-f]*) trace_id= ;;
+esac
+[ ${#trace_id} -eq 32 ] || trace_id=
+if [ -n "$trace_id" ] && [ -z "${TERAT_CMD:-}" ] && [ "$agent" = pi ]; then
+	trace_span=${TERAT_TRACE_SPAN:-$(od -An -tx1 -N8 /dev/urandom 2>/dev/null | tr -d ' \n')}
+	case $trace_span in
+	????????????????) ;;
+	*) trace_span=$(printf '%016x' $$) ;;
+	esac
+	trace_ext=$(dir_of "$0")/terat-trace.js
+	if [ -f "$trace_ext" ]; then
+		TERAT_TRACE_ID=$trace_id TERAT_TRACE_SPAN=$trace_span \
+			export TERAT_TRACE_ID TERAT_TRACE_SPAN
+		[ -z "${TERAT_TRACE_PROVIDER:-}" ] && [ -n "$pdir" ] &&
+			{ TERAT_TRACE_PROVIDER=terat; export TERAT_TRACE_PROVIDER; }
+		trace_ext_arg="-e${nl}$trace_ext"
+	fi
+fi
+
+: >"$tmp.files"
+q=''
+for a in "$@"; do
+	case $a in
+	@?* | '#'?*)
+		p=${a#[@#]}
+		case $p in "~") p=$HOME ;; "~"/*) p=$HOME${p#\~} ;; esac
+		if [ -d "$p" ]; then
+			find "$p" -maxdepth 1 -type f >>"$tmp.files" 2>/dev/null
+		elif [ -f "$p" ]; then
+			printf '%s\n' "$p" >>"$tmp.files"
+		else
+			q="$q $a"
+		fi
+		;;
+	*) q="$q $a" ;;
+	esac
+done
+q=${q# }
+# Nothing attached is the common case, and an awk over an empty file is a process
+# spawned to do nothing. The empty file has to exist for the redirect below.
+: >"$tmp.uniq"
+[ -s "$tmp.files" ] && awk '!seen[$0]++' "$tmp.files" >"$tmp.uniq" 2>/dev/null
+: >"$tmp.attach"
+attach_total=0
+while IFS= read -r f; do
+	[ -n "$f" ] || continue
+	size=$(wc -c <"$f" 2>/dev/null | tr -d ' ')
+	size=${size:-0}
+	# A known image goes to fast-acp before the binary test, by extension: a
+	# small PNG with no zero byte in its first 1024 bytes is rare, but it would
+	# otherwise be inlined as text and the model would never see it.
+	if [ "$agent" = fast-acp ]; then
+		case $f in
+		*.png | *.jpg | *.jpeg | *.webp)
+			img_args_nl="${img_args_nl}${img_args_nl:+$nl}--image${nl}$f"
+			printf 'Image: %s (sent as an image, %s bytes)\n' "$f" "$size" >>"$tmp.attach"
+			continue
+			;;
+		esac
+	fi
+	# Keep od's spaces and look for a byte that is exactly 00. Concatenating the
+	# hex made `10 0a` read as `100a`, which contains 00: ordinary text was
+	# classified as binary and dropped from the model's context.
+	if od -An -tx1 -N1024 "$f" 2>/dev/null | grep -qE '( |^)00($| )'; then
+		printf 'File: %s (binary, %s bytes, not inlined)\n' "$f" "$size" >>"$tmp.attach"
+		continue
+	fi
+	room=$(( ${TERAT_ATTACH_MAX:-200000} - attach_total ))
+	if [ "$room" -le 0 ]; then
+		printf 'File: %s (not inlined: attachment budget spent)\n' "$f" >>"$tmp.attach"
+		continue
+	fi
+	printf 'File: %s\n' "$f" >>"$tmp.attach"
+	head -c "$room" "$f" >>"$tmp.attach" 2>/dev/null
+	attach_total=$((attach_total + size))
+	[ "$size" -gt "$room" ] && printf '\n[... truncated at %s bytes]' "$room" >>"$tmp.attach"
+	printf '\n\n' >>"$tmp.attach"
+done <"$tmp.uniq"
+# The file list lives inside the private run directory, so the one run_cleanup
+# removes it too. A separate rm here was a whole process on every question.
+# TERAT_CMD keeps shell word splitting for the command; image paths go in a
+# separate newline argument file so a path with spaces stays one argument.
+
+if [ -n "$bare_shell" ]; then
+	# A bare `terat` gives you a shell. It used to hardcode zsh, so on a machine
+	# without zsh (a bare VPS or container) the command exited instead. Prefer an
+	# explicit TERAT_SHELL_BIN, then zsh, then the user's own login shell, and a
+	# plain sh as the last resort.
+	_shell=${TERAT_SHELL_BIN:-}
+	if [ -z "$_shell" ]; then
+		if [ -x /bin/zsh ]; then
+			_shell=/bin/zsh
+		elif [ -n "${SHELL:-}" ] && [ -x "$SHELL" ]; then
+			_shell=$SHELL
+		else
+			_shell=/bin/sh
+		fi
+	fi
+	tmp_files
+	exec "$_shell" -l
+fi
+
+[ -z "$q" ] && IFS= read -r q
+[ -z "$q" ] && [ "$#" -eq 0 ] && exit 0
+
+out=''
+if [ ! -t 0 ]; then
+	if [ -n "$q" ]; then
+		# /dev/null and other character devices are not screen output. The old
+		# path forked tail for every non-tty question, including scripts that
+		# pass </dev/null, just to read nothing.
+		[ -c /dev/stdin ] || out=$(tail -n 200)
+	else
+		IFS= read -r q
+	fi
+fi
+
+# One argument per line for a built-in agent. Empty lines never occur because
+# every append is guarded by a non-empty variable.
+arg_file=''
+need_arg_file=''
+[ -n "${model_arg:-}" ] || [ -n "${codex_extra:-}" ] || [ -n "${think_arg:-}" ] ||
+	[ -n "${mcp_arg:-}" ] || [ -n "${trace_ext_arg:-}" ] || [ -n "${img_args_nl:-}" ] &&
+	need_arg_file=1
+if [ -z "${TERAT_CMD:-}" ] && [ -n "$need_arg_file" ]; then
+	arg_file=$run_dir/argv
+	: >"$arg_file"
+	for _a in $agent_base; do printf '%s\n' "$_a" >>"$arg_file"; done
+	[ -n "${model_arg:-}" ] && printf '%s\n' "$model_arg" >>"$arg_file"
+	for _a in ${codex_extra:-}; do printf '%s\n' "$_a" >>"$arg_file"; done
+	[ -n "${think_arg:-}" ] && printf '%s\n' "$think_arg" >>"$arg_file"
+	[ -n "${mcp_arg:-}" ] && printf '%s\n' "$mcp_arg" >>"$arg_file"
+	[ -n "${trace_ext_arg:-}" ] && printf '%s\n' "$trace_ext_arg" >>"$arg_file"
+	[ -n "${img_args_nl:-}" ] && printf '%s\n' "$img_args_nl" >>"$arg_file"
+	unset _a
+fi
+extra_file=''
+if [ -n "${TERAT_CMD:-}" ] && [ -n "${img_args_nl:-}" ]; then
+	extra_file=$run_dir/extra
+	printf '%s\n' "$img_args_nl" >"$extra_file"
+fi
+
+stop_child() {
+	[ -n "${pid:-}" ] || return 0
+	pkill -TERM -P "$pid" 2>/dev/null
+	kill -TERM "$pid" 2>/dev/null
+	# Only pay the wait when the child is still there. Most runs have already
+	# exited when bye() gets here, and this used to add 200 ms to every
+	# completed question for a kill that had nothing left to kill.
+	if kill -0 "$pid" 2>/dev/null; then
+		sleep 0.2 2>/dev/null
+	fi
+	pkill -KILL -P "$pid" 2>/dev/null
+	kill -KILL "$pid" 2>/dev/null
+	return 0
+}
+
+tmp_files() {
+	# Everything this run made lives in run_dir; one removal is the whole
+	# cleanup. The thread file is outside it and persists by design.
+	run_cleanup
+	return 0
+}
+
+give_up() {
+	trace_ask
+	tmp_files
+	exit "${1:-1}"
+}
+
+tty_out() {
+	[ -t 1 ] || [ -n "${TERAT_TTY:-}" ]
+}
+
+spin_fd=''
+if [ -t 1 ]; then
+	spin_fd=1
+elif [ -n "${TERAT_TTY:-}" ] && ( : >/dev/tty ) 2>/dev/null; then
+	exec 9>/dev/tty && spin_fd=9
+fi
+
+# Progressive display for the one-shot fast-acp path. The child gets a path in
+# FAST_ACP_FRAMES and writes small line records while the answer streams:
+#   L <line>   a complete line of model text
+#   P <text>   the current incomplete line (replaces the previous P)
+#   P          no incomplete line
+#   T          the turn ended in tool calls; its text was only progress
+#   F          the final answer ended
+# Only a tty uses this. Non-tty output and every other harness keep the old
+# path byte for byte, and the raw stdout file is still the answer of record.
+stream_frames=''
+stream_off=0
+stream_partial=''
+stream_started=0
+stream_rows=0
+stream_final=''
+stream_cols=''
+stream_used=''
+if [ "$agent" = fast-acp ] && [ -z "${TERAT_CMD:-}" ] && [ -z "$json_stream" ] && [ -n "$spin_fd" ]; then
+	: >"$tmp.frames"
+	FAST_ACP_FRAMES=$tmp.frames
+	export FAST_ACP_FRAMES
+	stream_frames=1
+else
+	unset FAST_ACP_FRAMES
+fi
+
+spin_draw() {
+	[ -n "$spin_fd" ] || return 0
+	# The second argument is text, not a format: thinking can contain a
+	# backslash, and %b would eat it.
+	printf '%b%s' "$1" "${2-}" >&"$spin_fd" 2>/dev/null || :
+}
+
+# Text, not a format: answer lines must not have backslashes interpreted.
+stream_text() {
+	[ -n "$spin_fd" ] && printf '%s' "$1" >&"$spin_fd" 2>/dev/null || :
+}
+
+stream_cols_get() {
+	[ -n "$stream_cols" ] && return 0
+	stream_cols=${COLUMNS:-}
+	if [ -z "$stream_cols" ]; then
+		_st_sz=$(stty size </dev/tty 2>/dev/null)
+		case $_st_sz in *' '*) stream_cols=${_st_sz#* } ;; esac
+	fi
+	case $stream_cols in ''|*[!0-9]*) stream_cols=80 ;; esac
+	[ "$stream_cols" -ge 20 ] || stream_cols=80
+}
+
+# Print one committed answer line above the spinner. Leading blank lines are
+# ignored; later blank lines are kept. The header matches label()'s rule: a
+# space after the colon when the answer does not start with whitespace.
+stream_line() {
+	_st_line=$1
+	case $_st_line in
+	*[![:space:]]*) ;;
+	*) [ "$stream_started" = 1 ] || return 0 ;;
+	esac
+	spin_draw '\r\033[K'
+	if [ "$stream_started" = 0 ]; then
+		case ${_st_line%%[![:space:]]*} in
+		'') _st_head="${TERAT_NAME:-Pi}: " ;;
+		*) _st_head="${TERAT_NAME:-Pi}:" ;;
+		esac
+		stream_text "$_st_head"
+		stream_text "$_st_line"
+		_st_len=$(( ${#_st_head} + ${#_st_line} ))
+		stream_started=1
+	else
+		stream_text "$_st_line"
+		_st_len=${#_st_line}
+	fi
+	stream_text "$nl"
+	stream_cols_get
+	_st_rows=$(( (_st_len + stream_cols - 1) / stream_cols ))
+	[ "$_st_rows" -ge 1 ] || _st_rows=1
+	stream_rows=$(( stream_rows + _st_rows ))
+}
+
+# A tool turn's text is only a preamble. Put the cursor back where the spinner
+# was and clear every row this turn printed.
+stream_clear_turn() {
+	if [ "$stream_rows" -gt 0 ]; then
+		spin_draw '\r\033[K'
+		_st_i=0
+		while [ "$_st_i" -lt "$stream_rows" ]; do
+			spin_draw '\033[1A\r\033[K'
+			_st_i=$((_st_i + 1))
+		done
+	fi
+	stream_rows=0
+	stream_started=0
+	stream_partial=''
+	live=''
+	live_kind=''
+}
+
+stream_poll() {
+	[ "$stream_frames" = 1 ] || return 0
+	_st_sz=$(wc -c <"$tmp.frames" 2>/dev/null)
+	_st_sz=${_st_sz:-0}
+	[ "$_st_sz" -gt "$stream_off" ] || return 0
+	tail -c +$((stream_off + 1)) "$tmp.frames" >"$tmp.fchunk" 2>/dev/null || return 0
+	_st_n=$(wc -c <"$tmp.fchunk" 2>/dev/null)
+	_st_n=${_st_n:-0}
+	[ "$_st_n" -gt 0 ] || return 0
+	# A record is written as one line, but the reader can still see half of
+	# one between two polls. Wait for the newline instead of parsing a prefix.
+	_st_last=$(tail -c 1 "$tmp.fchunk" 2>/dev/null)
+	[ -n "$_st_last" ] && return 0
+	stream_off=$((stream_off + _st_n))
+	while IFS= read -r _st_rec; do
+		case $_st_rec in
+		'L '*)
+			stream_line "${_st_rec#L }"
+			;;
+		'L')
+			stream_line ''
+			;;
+		'P '*)
+			stream_partial=${_st_rec#P }
+			;;
+		'P')
+			stream_partial=''
+			;;
+		'T')
+			stream_clear_turn
+			;;
+		'F')
+			if [ -n "$stream_partial" ]; then
+				stream_line "$stream_partial"
+				stream_partial=''
+			fi
+			stream_final=1
+			;;
+		esac
+	done <"$tmp.fchunk"
+}
+
+wipe() {
+	spin_draw '\r\033[K\033[?25h'
+}
+
+bye() {
+	stop_child
+	[ -n "${watchdog:-}" ] && kill "$watchdog" 2>/dev/null
+	wipe
+	tmp_files
+	exit "$1"
+}
+
+trap 'bye 130' INT TERM
+
+spin() {
+	case ${LC_ALL:-${LC_CTYPE:-${LANG:-}}} in
+	*[Uu][Tt][Ff]*8*) frames='⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏' ;;
+	*) frames='- \ | /' ;;
+	esac
+	elapsed=0
+	nap_ms=100
+	# One frame per 80ms of waiting, no matter how often the loop checks for the
+	# answer. Drawing on every poll tied the animation to the poll interval,
+	# which ramps from 1ms to 100ms: the spinner ran at hundreds of frames a
+	# second and then crawled, which reads as a glitch rather than as progress.
+	draw_at=0
+	frame_ms=80
+	# The thinking a reasoning model writes to stderr, under the spinner in
+	# gray and pulsing slowly, and kept on its own row instead of being wiped
+	# when the answer arrives: it used to flash for a frame and vanish.
+	# `terat set live off` or TERAT_LIVE=off gives the plain spinner back.
+	live_want=${TERAT_LIVE:-$cfg_live}
+	case ${live_want:-on} in
+	off | 0 | no | false) show_live=0 ;;
+	*) show_live=1 ;;
+	esac
+	live=''
+	live_kind=''
+	pulse=0
+	pulse_at=0
+	pulse_ms=160
+	spin_kept=''
+	spin_draw '\033[?25l'
+	# The frames live in the positional parameters and rotate, so advancing one
+	# costs nothing and no frame is drawn by the poll itself.
+	set -- $frames
+	while kill -0 "$pid" 2>/dev/null; do
+		kill -0 "$pid" 2>/dev/null || break
+		if [ "$draw_at" -le 0 ]; then
+			if [ "$stream_frames" = 1 ]; then
+				stream_poll
+			fi
+			frame=$1
+			shift
+			set -- "$@" "$frame"
+			draw_at=$frame_ms
+			if [ "$show_live" = 1 ]; then
+				new=''
+				new_kind=''
+				if [ "$stream_frames" = 1 ]; then
+					new=${stream_partial:-}
+					[ -n "${new:-}" ] && new_kind=text
+				elif [ "$tmp" -nt "$tmp.live" ]; then
+					: >"$tmp.live"
+					new=$(tail -c 600 "$tmp" 2>/dev/null | sed -n 's/.*"text":"\([^"\\]*\).*/\1/p' | tail -n 1)
+					[ -z "${new:-}" ] && new=$(tail -c 240 "$tmp" 2>/dev/null | tail -n 1 | tr -d '\r' 2>/dev/null)
+					[ -n "${new:-}" ] && new_kind=text
+				fi
+				if [ -z "${new:-}" ] && [ -s "$tmp.err" ] && [ "$tmp.err" -nt "$tmp.elive" ]; then
+					: >"$tmp.elive"
+					new=$(tail -c 240 "$tmp.err" 2>/dev/null | tail -n 1 | tr -d '\r' 2>/dev/null)
+					[ -n "${new:-}" ] && new_kind=think
+				fi
+				case ${new:-} in '' | '{'*) new='' ; new_kind='' ;; esac
+				if [ -n "$new_kind" ]; then
+					# Thinking gives way to the answer: finish the thinking
+					# line with a newline, keep it, and continue below it.
+					if [ "$live_kind" = think ] && [ "$new_kind" != think ]; then
+						spin_draw '\033[0m\033[?25h\n\033[?25l'
+						spin_kept=1
+						live=''
+						live_kind=''
+					fi
+					live=$new
+					live_kind=$new_kind
+				fi
+				# A complete line was just committed above the spinner, so the
+				# partial preview must not linger on the spinner row.
+				if [ "$stream_frames" = 1 ] && [ -z "${stream_partial:-}" ] && [ "$live_kind" = text ]; then
+					live=''
+					live_kind=''
+				fi
+			fi
+			if [ "$pulse_at" -le 0 ]; then
+				pulse=$((pulse + 1))
+				k=$((pulse % 14))
+				[ "$k" -gt 7 ] && k=$((14 - k))
+				shade=$((240 + k * 2))
+				pulse_at=$pulse_ms
+			fi
+			if [ "$show_live" = 1 ] && [ -n "${live:-}" ]; then
+				[ "${#live}" -gt 56 ] && {
+					rest=${live#????????????????????????????????????????????????????????}
+					live=${live%"$rest"}
+				}
+				case $live_kind in
+				think) spin_draw "\r\033[K\033[1;97m$frame\033[0m \033[38;5;${shade:-244}m" "$live" ;;
+				*) spin_draw "\r\033[K\033[1;97m$frame\033[0m " "$live" ;;
+				esac
+			else
+				spin_draw "\r\033[K\033[1;97m$frame\033[0m"
+			fi
+		fi
+		if done_yet; then
+			: >"$tmp.stopped"
+			stop_child
+			break
+		fi
+		# Ramp the interval up, because the cost of being wrong is paid
+		# once: a harness that exits in 2ms was detected 5ms late instead of
+		# 20ms, and a turn that runs for a second still spends only its first
+		# 100ms at the short interval. `|| sleep 1` is the old fallback for a
+		# sleep that does not take fractions.
+		if [ "$elapsed" -lt 100 ]; then
+			nap_ms=5
+			# A spawned sleep costs about 1.5ms here, so the first look is
+			# cheaper at 1ms than at 5ms: the floor is the spawn, not the nap.
+			if [ "$elapsed" -lt 20 ]; then
+				nap_ms=1
+				sleep 0.001 2>/dev/null || sleep 0.005 2>/dev/null || sleep 1
+			else
+				sleep 0.005 2>/dev/null || sleep 1
+			fi
+		elif [ "$elapsed" -lt 1200 ]; then
+			nap_ms=20
+			sleep 0.02 2>/dev/null || sleep 1
+		else
+			nap_ms=100
+			sleep 0.1 2>/dev/null || sleep 1
+		fi
+		elapsed=$((elapsed + nap_ms))
+		# The poll's own cost is not in nap_ms, so the frame cadence would
+		# drift late at 1ms without it.
+		draw_at=$((draw_at - nap_ms - 1))
+		pulse_at=$((pulse_at - nap_ms - 1))
+	done
+	# The run ended on a thinking line: keep it, on its own row, above the
+	# answer instead of erasing it.
+	if [ "$show_live" = 1 ] && [ "$live_kind" = think ] && [ -n "${live:-}" ]; then
+		spin_draw '\n\033[0m\033[?25h'
+		spin_kept=1
+	fi
+}
+# A version number that moves when the harness writes, without a process.
+#
+# This used to be `wc -c`: one spawn per poll, and a streaming harness makes a
+# poll every 100ms for the whole answer, so a ten second turn paid a hundred
+# processes to learn that the file had grown. Comparing the file's mtime against
+# a marker it also writes is two builtins and no spawn at all.
+#
+# The timestamp granularity is the risk: on a filesystem with one second
+# timestamps a write is invisible until the second turns over. That is bounded
+# and harmless here, because the grace period in done_yet is 4000ms: a file
+# being written every second still never looks quiet for four.
+arr_version=0
+arrived() {
+	if [ "$tmp" -nt "$tmp.mark" ]; then
+		: >"$tmp.mark"
+		arr_version=$((arr_version + 1))
+	fi
+	REPLY=$arr_version
+}
+
+# Harnesses say "the endpoint is not there" in their first line and then keep
+# retrying: zerostack prints a WARN and retries three times, dsh sat for 17s. The
+# spinner kept going with no error until the grace expired. None of these are
+# answers, so the run ends as soon as one appears.
+failed_yet() {
+	[ -s "$tmp" ] || return 1
+	IFS= read -r _first <"$tmp" || :
+	case ${_first:-} in
+	*"Connection error"* | *"connection refused"* | *"Connection refused"* | *"ECONNREFUSED"* | 	*"no such host"* | *"Could not resolve"* | *"TRANSPORT:"* | *"error sending request"* | 	*"Failed to fetch"* | *"API Error: 4"* | *"API Error: 5"* | *"Failed to authenticate"* | 	*"Invalid API key"* | *"unrecognized_model"* | *"not_configured"*)
+		return 0
+		;;
+	esac
+	return 1
+}
+
+done_yet() {
+	# Nothing written yet is the state of most polls at the start, and the two
+	# greps and the wc below were three processes to learn nothing. `-s` is a
+	# builtin.
+	[ -s "$tmp" ] || { last=0; g=0; return 1; }
+	failed_yet && return 0
+	# Once per run, work out which protocol this harness speaks, from its first
+	# complete line. `read` is a builtin; the marker greps below are not, and on
+	# a plain-text harness they could only ever fail. json_seen: empty unknown,
+	# 1 JSON, 2 plain text.
+	if [ -z "$json_seen" ] && [ -z "$json_stream" ]; then
+		if IFS= read -r _dy <"$tmp" 2>/dev/null; then
+			case $_dy in
+			'{'*) json_seen=1 ;;
+			*) json_seen=2 ;;
+			esac
+		fi
+	fi
+	if [ -n "$json_stream" ] || [ "$json_seen" = 1 ]; then
+		# agent_end only closes one low-level run; pi documents automatic
+		# retry, compaction recovery and queued follow-ups after it. agent_settled
+		# is the event that means "no more work". If an older pi never sends
+		# it, the loop still stops when the child exits.
+		grep -q '"type":"agent_settled"' "$tmp" 2>/dev/null && return 0
+		grep -q '"type":"session"' "$tmp" 2>/dev/null && return 1
+	fi
+	arrived
+	size=$REPLY
+	[ "$size" -gt 0 ] || { last=0; g=0; return 1; }
+	[ "$size" = "$last" ] || { last=$size; g=0; return 1; }
+	# Counted in milliseconds, not polls: the poll interval now changes during a
+	# run, and a poll count would silently mean a shorter grace for a faster
+	# loop. 4000ms is what 40 polls of 0.1s used to be.
+	#
+	# A harness that can run tools goes quiet for the length of a model call
+	# between every turn, so 4000ms of silence is a working run, not a finished
+	# one: terat was killing the agent mid-task and reporting "no answer". A
+	# living child is the only case the grace is consulted for (the loop returns
+	# as soon as the process exits), so a longer one costs nothing on exit.
+	grace=${TERAT_GRACE_MS:-}
+	if [ -z "$grace" ]; then
+		case $agent in
+		fast-acp) grace=25000 ;;
+		*) grace=4000 ;;
+		esac
+	fi
+	g=$((g + ${nap_ms:-100}))
+	[ "$g" -ge "$grace" ]
+}
+
+tool_busy() {
+	[ -s "$tmp" ] || return 1
+	s=$(grep -c '"type":"tool_execution_start"' "$tmp" 2>/dev/null)
+	e=$(grep -c '"type":"tool_execution_end"' "$tmp" 2>/dev/null)
+	[ "${s:-0}" -gt "${e:-0}" ]
+}
+
+here() {
+	printf 'Where: %s\n' "$PWD"
+	# This was `ls`, `wc -l`, `head -n`, `tr` and `tr`: five processes to list a
+	# directory, count it, cut it to twenty and join it with spaces. Globbing and
+	# a while loop are builtins, so it costs nothing. `set --` is local to a
+	# function in POSIX sh, so the caller's arguments are untouched.
+	set -- *
+	if [ ! -e "$1" ] && [ ! -L "$1" ]; then
+		# Only dotfiles in here, which is when `ls` fell back to -A.
+		set --
+		for _g in .[!.]* ..?*; do
+			[ -e "$_g" ] || [ -L "$_g" ] || continue
+			set -- "$@" "$_g"
+		done
+		[ "$#" -gt 0 ] || return 0
+	fi
+	total=$#
+	limit=${TERAT_LIST:-20}
+	names=''
+	_seen=0
+	for _g in "$@"; do
+		_seen=$((_seen + 1))
+		[ "$_seen" -gt "$limit" ] && break
+		names="$names $_g"
+	done
+	names=${names# }
+	[ "$total" -gt "$limit" ] && names="$names... ($total in all)"
+	printf 'Here: %s\n' "$names"
+	printf '\n'
+}
+
+clean() {
+	# One process for "keep the last 200 lines and drop DSML control blocks".
+	# The ring is filled in awk; piping tail into a second awk cost a fork on
+	# every question that had a thread. Reads the whole file, as measured.
+	awk -v keep=200 '
+		{ ring[NR % keep] = $0; n = NR }
+		END {
+			start = n - keep + 1
+			if (start < 1) start = 1
+			for (i = start; i <= n; i++) {
+				line = ring[i % keep]
+				if (line ~ /^user: /) {
+					if (block ~ /DSML|<\|.*\|>/) block = ""
+					printf "%s", block
+					block = line "\n"
+					continue
+				}
+				block = block line "\n"
+			}
+			if (block !~ /DSML|<\|.*\|>/) printf "%s", block
+		}
+	' "$1"
+}
+
+run_harness() {
+	# Built-in agents use the newline argv file: spaces and braces in a path
+	# or model id are one argument, and {} is replaced only as a whole word.
+	if [ -n "${arg_file:-}" ]; then
+		prompt=''
+		[ -n "$q_in_argv" ] && prompt=$(cat)
+		set --
+		while IFS= read -r _a; do
+			if [ "$_a" = '{}' ]; then
+				set -- "$@" "$prompt"
+			else
+				set -- "$@" "$_a"
+			fi
+		done <"$arg_file"
+		if [ -z "$q_in_argv" ] && [ -n "$sys_ok" ]; then
+			set -- "$@" --append-system-prompt "$terat_sys"
+		fi
+		exec "$@"
+	fi
+	# TERAT_CMD is deliberately shell-word split, as documented; use a wrapper
+	# on PATH when the command itself has spaces.
+	set --
+	if [ -n "$q_in_argv" ]; then
+		prompt=$(cat)
+		unset _carry
+		for _a in $pi_cmd; do
+			if [ "$_a" = '{}' ]; then
+				[ -n "${_carry+x}" ] && set -- "$@" "$_carry"
+				_carry="$prompt"
+			elif [ -n "${_carry+x}" ]; then
+				set -- "$@" "$_carry"
+				unset _carry
+				set -- "$@" "$_a"
+			else
+				set -- "$@" "$_a"
+			fi
+		done
+		[ -n "${_carry+x}" ] && set -- "$@" "$_carry"
+	else
+		for _a in $pi_cmd; do set -- "$@" "$_a"; done
+		[ -n "$sys_ok" ] && set -- "$@" --append-system-prompt "$terat_sys"
+	fi
+	if [ -n "${extra_file:-}" ]; then
+		while IFS= read -r _a; do set -- "$@" "$_a"; done <"$extra_file"
+	fi
+	exec "$@"
+}
+ctx_attached=''
+[ -s "$tmp.attach" ] && ctx_attached=1
+# The change markers are made before the harness starts so a first write cannot
+# race them. The watchdog gets its own marker: both readers writing one file
+# made each hide the other's change.
+: >"$tmp.mark"
+: >"$tmp.live"
+: >"$tmp.elive"
+: >"$tmp.wmark"
+# fast-acp is given the same limit as a wall-clock deadline in one-shot mode,
+# so it can enforce TERAT_MAX itself without terat spawning a watchdog subshell
+# and a sleep on every question. Other agents keep the watchdog: they have no
+# common deadline flag, and it also stops an agent that goes idle with no tool
+# running. A fast-acp build without FAST_ACP_DEADLINE_MS still has its own
+# per-request/tool limits; the deadline is not a sandbox. The variable has to
+# be exported before the harness child is forked.
+direct_fast=''
+if [ "$agent" = fast-acp ] && [ -z "${TERAT_CMD:-}" ]; then
+	case $max in
+	'' | *[!0-9]*) ;;
+	*)
+		if [ "$max" -gt 0 ]; then
+			FAST_ACP_DEADLINE_MS=$((max * 1000))
+			export FAST_ACP_DEADLINE_MS
+			direct_fast=1
+		fi
+		;;
+	esac
+fi
+{
+	printf 'Question: %s\n' "$q"
+	printf '\n--- context, for reference only; already true, do not act on it ---\n'
+	# The shell history comes first because it is the one part that only grows:
+	# a prompt cache reads the request from the start, and putting the listing
+	# before it means one new file in the directory invalidates the whole
+	# prefix. Measured on the local router, append-only context first turned a
+	# 0 cached token request into 2560 of 2767.
+	[ -s "$thread" ] && {
+		printf 'Shell history (commands already run, output already shown):\n'
+		clean "$thread"
+		printf '\n'
+	}
+	here
+	[ -n "$out" ] && printf 'Output already on screen:\n%s\n\n' "$out"
+	[ -n "$ctx_attached" ] && { printf 'Attached files:\n'; cat "$tmp.attach"; }
+} | run_harness >"$tmp" 2>"$tmp.err" &
+pid=$!
+if [ -n "$direct_fast" ]; then
+	watchdog=''
+else
+	idle=0
+	(
+		while [ ! -e "$tmp.stop" ]; do
+			sleep 1
+			if tool_busy; then
+				idle=0
+				continue
+			fi
+			if [ "$tmp" -nt "$tmp.wmark" ]; then
+				: >"$tmp.wmark"
+				idle=0
+				continue
+			fi
+			idle=$((idle + 1))
+			if [ "$idle" -ge "$max" ]; then
+				: >"$tmp.to"
+				stop_child
+				break
+			fi
+		done
+	) >/dev/null 2>&1 &
+	watchdog=$!
+fi
+
+# T1: a non-tty fast-acp run needs no spinner loop. Its one-shot child exits
+# when the answer is done, so waiting on the pid removes the sleep spawns the
+# poll loop paid; the watchdog still supervises timeouts. Other agents keep
+# the poll for early-stop on endpoint errors, and pi keeps it for agent_settled.
+wait_direct=''
+if [ "$agent" = fast-acp ] && [ -z "${TERAT_CMD:-}" ] && [ -z "$spin_fd" ] && [ -z "$json_stream" ]; then
+	wait_direct=1
+fi
+if [ -n "$wait_direct" ]; then
+	wait "$pid" 2>/dev/null
+	rc=$?
+else
+	spin
+	wait "$pid" 2>/dev/null
+	rc=$?
+fi
+: >"$tmp.stop"
+if [ -n "${watchdog:-}" ]; then
+	kill "$watchdog" 2>/dev/null
+	wait "$watchdog" 2>/dev/null
+fi
+if [ "$stream_frames" = 1 ]; then
+	stream_poll
+	if [ "$stream_final" = 1 ] && [ "$stream_started" = 1 ]; then
+		stream_used=1
+	else
+		# No final marker (an error or a killed run): retract any transient
+		# text and let the ordinary answer path report what happened.
+		stream_clear_turn
+	fi
+fi
+wipe
+
+answer() {
+	awk '
+		function unescape(s,   out, c2) {
+			out = ""
+			while (s != "") {
+				c2 = substr(s, 1, 2)
+				if (c2 == "\\n") { out = out "\n"; s = substr(s, 3); continue }
+				if (c2 == "\\t") { out = out "\t"; s = substr(s, 3); continue }
+				if (c2 == "\\\"") { out = out "\""; s = substr(s, 3); continue }
+				if (c2 == "\\\\") { out = out "\\"; s = substr(s, 3); continue }
+				if (substr(s, 1, 1) == "\"") break
+				out = out substr(s, 1, 1); s = substr(s, 2)
+			}
+			return out
+		}
+		/"type":"message_end"/ && /"role":"assistant"/ {
+			rest = $0; text = ""
+			while ((i = index(rest, "\"type\":\"text\",\"text\":\"")) > 0) {
+				rest = substr(rest, i + 22)
+				text = text unescape(rest)
+				rest = substr(rest, 2)
+			}
+			if (text != "") last = text
+		}
+		/^[[:space:]]*\{[[:space:]]*"role":"assistant"[[:space:]]*,[[:space:]]*"content":/ {
+			i = index($0, "\"content\":\"")
+			if (i > 0) {
+				t = unescape(substr($0, i + 11))
+				if (t != "") last = t
+			}
+			next
+		}
+		NF && !/^[[:space:]]*\{[[:space:]]*"role":/ && !/^\{/ && !/^\}/ { plain = plain $0 "\n" }
+		# Leading blank lines were stripped by a second awk in the caller. Doing
+		# it here saves a process on every answer, and `plain` cannot start with
+		# one because only non-empty lines are appended to it.
+		END {
+			sub(/^\n+/, "", last)
+			# A structured message is the answer; plain lines are the fallback
+			# for harnesses that never speak JSON. The old order let a stray
+			# plain line beat the parsed message.
+			if (last != "") printf "%s\n", last
+			else if (plain != "") printf "%s", plain
+		}
+	'
+}
+
+trace_ask() {
+	[ "$trace_want" = off ] && return 0
+	if [ -z "${TERAT_OTLP:-}" ] || [ ! -s "$tmp" ]; then
+		return 0
+	fi
+	self=$0
+	[ -L "$self" ] && self=$(readlink "$self" 2>/dev/null) && [ -n "$self" ] || self=$0
+	trace_dir=$(dir_of "$self")
+	if [ ! -r "$trace_dir/terat-trace.awk" ]; then
+		printf 'terat: tracing is on but terat-trace.awk is not beside %s\n' "$self" >&2
+		printf 'terat: no trace was sent for this question\n' >&2
+		return 0
+	fi
+	[ -n "$started" ] || started=$(now_ms)
+	trace=$trace_id
+	[ -n "$trace" ] || trace=$(od -An -tx1 -N16 /dev/urandom 2>/dev/null | tr -d ' \n')
+	case $trace in
+	????????????????????????????????) ;;
+	*) trace=$(printf '%08x%08x%08x%08x' $$ "$(date +%s)" 0 1) ;;
+	esac
+	body=$(mktemp "${tmp_base%/}/terat.trace.XXXXXX" 2>/dev/null)
+	if [ -z "$body" ]; then
+		body=${tmp_base%/}/terat.trace.$$
+		(umask 077; : >"$body") 2>/dev/null
+	fi
+	TERAT_TRACE_Q=$q TERAT_TRACE_A=$ans TERAT_TRACE_CWD=$PWD \
+		awk -v trace="$trace" \
+		-v seed="$(printf '%s' "$trace" | cut -c1-9)" \
+		-v nowms="$(now_ms)" \
+		-v began="$started" \
+		-f "$trace_dir/terat-trace.awk" "$tmp" >"$body" 2>/dev/null
+	if [ -s "$body" ] && command -v curl >/dev/null 2>&1; then
+		auth=
+		[ -n "${TERAT_OTLP_KEY:-}" ] && auth="Authorization: Bearer $TERAT_OTLP_KEY"
+		dbg=
+		case ${TERAT_OTLP_DEBUG:-} in
+		'' | 0 | no | false) ;;
+		1 | yes | true) dbg=$tmp_base/terat.otlp.log ;;
+		*) dbg=$TERAT_OTLP_DEBUG ;;
+		esac
+		(
+			# Detach from the caller's stdio. This is backgrounded, but a
+			# background child still holds terat's stdout open, so
+			# `out=$(terat ...)`, a pipe, or CI waits for curl to finish: 73ms
+			# became 1258ms on this machine with tracing on. A terminal shows
+			# nothing, because there the pipe is not being read to EOF.
+			exec </dev/null >/dev/null 2>&1
+			code=$(curl -sS -m 10 -X POST "$TERAT_OTLP" \
+				-H 'Content-Type: application/json' \
+				${auth:+-H "$auth"} \
+				--data-binary @"$body" \
+				-o "$body.res" -w '%{http_code}' 2>"$body.err")
+			if [ -n "$dbg" ]; then
+				{
+					printf '%s %s %s\n' \
+						"$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null)" \
+						"${code:-curl-failed}" "$TERAT_OTLP"
+					[ -s "$body.res" ] && sed 's/^/  response: /' "$body.res" | head -5
+					[ -s "$body.err" ] && sed 's/^/  stderr: /' "$body.err" | head -5
+				} >>"$dbg" 2>/dev/null
+			fi
+			rm -f "$body.res" "$body.err" "$body"
+		) &
+	else
+		rm -f "$body"
+	fi
+}
+
+if [ ! -s "$tmp" ]; then
+	[ -s "$tmp.err" ] && head -5 "$tmp.err" >&2
+	if [ -e "$tmp.to" ]; then
+		printf 'terat: no output for %ss with no tool running, so the run looks stuck\n' "$max" >&2
+	elif [ "$rc" -eq 0 ]; then
+		printf 'terat: no answer (the harness exited 0 and printed nothing)\n' >&2
+	else
+		printf 'terat: no answer (the harness exited %s)\n' "$rc" >&2
+	fi
+	give_up
+fi
+
+# Decide the protocol once, at answer time too: a harness that exits before a
+# poll leaves json_seen empty, and treating its plain text as an unknown
+# protocol made answer() fork awk for a one-line reply.
+if [ -z "$json_seen" ] && [ -z "$json_stream" ]; then
+	if IFS= read -r _an <"$tmp" 2>/dev/null; then
+		case $_an in
+		'{'*) json_seen=1 ;;
+		*) json_seen=2 ;;
+		esac
+	fi
+fi
+if [ "$json_stream" = 1 ] || [ "$json_seen" = 1 ]; then
+	ans=$(answer <"$tmp")
+else
+	# Plain text answer with builtins only. Same lines as answer()'s `plain`:
+	# non-empty lines joined by newlines, leading blanks dropped.
+	ans=''
+	while IFS= read -r _an || [ -n "$_an" ]; do
+		case $_an in
+		*[![:space:]]*) ;;
+		*) continue ;;
+		esac
+		if [ -z "$ans" ]; then ans=$_an; else ans="$ans
+$_an"; fi
+	done <"$tmp"
+fi
+label() {
+	case ${ans%%[![:space:]]*} in
+	'') printf '%s: %s\n' "${TERAT_NAME:-Pi}" "$ans" ;;
+	*) printf '%s:%s\n' "${TERAT_NAME:-Pi}" "$ans" ;;
+	esac
+}
+
+if [ "$rc" -ne 0 ] && [ -n "$ans" ] && [ ! -e "$tmp.stopped" ]; then
+	printf 'terat: the harness exited %s; it said:\n' "$rc" >&2
+	printf '%s\n' "$ans" >&2
+	give_up
+fi
+
+if [ -z "$ans" ]; then
+	msg=$(sed -n 's/.*"type":"error"[^}]*"message":"\([^"]*\)".*/\1/p' "$tmp" 2>/dev/null | head -1)
+	if [ -z "$msg" ]; then
+		msg=$(awk '
+			/"errorMessage":"/ {
+				i = index($0, "\"errorMessage\":\"") + 16
+				rest = substr($0, i); out = ""
+				while (rest != "") {
+					c = substr(rest, 1, 2)
+					if (c == "\\\"") { out = out "\""; rest = substr(rest, 3); continue }
+					if (c == "\\\\") { out = out "\\"; rest = substr(rest, 3); continue }
+					if (substr(rest, 1, 1) == "\"") break
+					out = out substr(rest, 1, 1); rest = substr(rest, 2)
+				}
+				if (out != "") { print out; exit }
+			}' "$tmp" 2>/dev/null)
+	fi
+	[ -n "$msg" ] || msg=$(grep -v '^[[:space:]]*$' "$tmp.err" 2>/dev/null | head -1)
+	if [ -e "$tmp.to" ]; then
+		printf 'terat: no output for %ss with no tool running, so the run looks stuck\n' "$max" >&2
+	elif [ -n "$msg" ]; then
+		printf 'terat: %s\n' "$msg" >&2
+	else
+		printf 'terat: no answer (the run ended without a reply)\n' >&2
+	fi
+	give_up
+fi
+
+if tty_out; then
+	if [ "$stream_used" != 1 ]; then
+		cols=${COLUMNS:-}
+		if [ -z "$cols" ]; then
+			# stty prints one line, "rows cols". Taking the second field with shell
+			# expansion avoids the awk this used to pipe to on every tty answer.
+			_size=$(stty size </dev/tty 2>/dev/null)
+			case $_size in
+			*' '*) cols=${_size#* } ;;
+			esac
+		fi
+		[ -n "$cols" ] || cols=$(tput cols 2>/dev/null)
+		case $cols in ''|*[!0-9]*) cols=80 ;; esac
+		[ "$cols" -ge 20 ] || cols=80
+		[ -n "${TERAT_TTY:-}" ] || [ -n "${spin_kept:-}" ] || printf '\n'
+		case ${ans%%[![:space:]]*} in
+		'') line="${TERAT_NAME:-Pi}: $ans" ;;
+		*) line="${TERAT_NAME:-Pi}:$ans" ;;
+		esac
+		# Fold only when a line is actually wider than the terminal. A short
+		# answer used to pay for fold (and for stty|awk finding the width) even
+		# when there was nothing to wrap.
+		wide=0
+		_rest=$line
+		while :; do
+			_seg=${_rest%%"$nl"*}
+			[ "${#_seg}" -ge "$cols" ] && { wide=1; break; }
+			case $_rest in
+			*"$nl"*) _rest=${_rest#*"$nl"} ;;
+			*) break ;;
+			esac
+		done
+		if [ "$wide" = 1 ] && command -v fold >/dev/null 2>&1; then
+			printf '%s\n' "$line" | fold -s -w $((cols - 1))
+		else
+			printf '%s\n' "$line"
+		fi
+	fi
+else
+	printf '%s\n' "$ans"
+fi
+if [ ! -e "$thread" ]; then
+	(umask 077; : >"$thread") 2>/dev/null
+fi
+printf 'user: %s\nassistant: %s\n' "$q" "$ans" 2>/dev/null >>"$thread"
+
+trace_ask
+tmp_files

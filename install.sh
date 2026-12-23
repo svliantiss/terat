@@ -646,6 +646,11 @@ if [ -z "$on_path" ]; then
 	*) say "not on PATH; add it:  echo 'export PATH=\"$bindir:\$PATH\"' >> ~/.zshrc" ;;
 	esac
 fi
+_other_terat=$(command -v terat 2>/dev/null || :)
+if [ -n "$_other_terat" ] && [ "$_other_terat" != "$bindir/terat" ]; then
+	say "note: another terat is on PATH at $_other_terat; plain terat may still run that copy"
+	say "note: run $_other_terat from that path (with sudo if it is root-owned) to update it, or put $bindir first on PATH"
+fi
 
 if [ -d "${XDG_CONFIG_HOME:-$HOME/.config}/rex" ]; then
 	say "Rex: for Cmd+Shift+I there, add to its init.lua: dofile(\"$bindir/terat.lua\")"

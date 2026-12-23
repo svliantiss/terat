@@ -2194,7 +2194,12 @@ case $first in
 	sleep 1
 	printf 'IDEM_DONE\n' ;;
 *blocked*)
-	printf 'My write commands need approval and got blocked\n' ;;
+	printf 'I need your approval to continue\n' ;;
+*piclean*)
+	printf '{"type":"message_update","message":{"role":"assistant","content":[{"type":"text","text":"I need your approval to continue"}]}}\n'
+	printf '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"pong"}]}}\n'
+	printf '{"type":"agent_settled"}\n'
+	printf 'pi system prompt mentions: need your approval to continue\n' >&2 ;;
 *writetask*)
 	printf 'WROTE=%s\n' "$PWD"
 	printf 'scratch\n' >workspace.txt ;;
@@ -2351,6 +2356,18 @@ try:
     d34 = a.task_dir(s2, t34['task_id'])
     assert file(d34 / 'status').strip() == 'failed'
     assert 'error_code=approval_required' in file(d34 / 'meta')
+    # A clean final answer must not be failed because the raw pi stream or
+    # stderr carries the same approval phrase from its system prompt/skill.
+    r35 = a.req({'jsonrpc':'2.0','id':35,'method':'session/prompt','params':{
+        'sessionId': s2, 'prompt': [{'type':'text','text':'piclean'}]}}, 4)
+    assert 'result' in r35 and r35['result']['stopReason'] == 'end_turn', r35
+    t35 = r35['result']['_meta']['terat']
+    assert t35['status'] == 'completed', t35
+    d35 = a.task_dir(s2, t35['task_id'])
+    assert 'approval' in file(d35 / 'out'), file(d35 / 'out')
+    assert 'approval' in file(d35 / 'err'), file(d35 / 'err')
+    assert file(d35 / 'answer').strip() == 'pong', file(d35 / 'answer')
+    assert file(d35 / 'status').strip() == 'completed'
     # task record shape
     sd = pathlib.Path(a.state, 'sessions', s1)
     st = file(sd / 'state')
@@ -2434,7 +2451,7 @@ print('TASK_SEMANTICS_OK')
 TASKPY
 caps=$(sh "$D/terat" capabilities 2>&1)
 case $caps in
-*'pi'*'yes'*'fast-acp'*'limited'*'yes'*) ;;
+*'pi'*'yes'*'fast-acp'*'yes'*'yes'*) ;;
 *) fail "terat capabilities did not declare pi/fast-acp truthfully: $caps" ;;
 esac
 if command -v python3 >/dev/null 2>&1; then
@@ -3184,7 +3201,24 @@ TERAT_UPDATE_MARK=/tmp/up.marker TERAT_UPDATE_FILE=/tmp/up-install.sh \
 	HOME=/tmp/up-home XDG_CONFIG_HOME=/tmp/up-home/.config sh "$D/terat" update >/tmp/up2.log 2>&1 ||
 	fail "terat update from a local installer failed: $(tail -2 /tmp/up2.log | tr '\n' '|')"
 [ -f /tmp/up.marker ] || fail "terat update from a local file did not run the installer"
-rm -rf /tmp/upbin /tmp/up-home /tmp/up-install.sh /tmp/up.marker /tmp/up.args /tmp/up.log /tmp/up2.log
+# A copy invoked from a bin directory updates that same bin directory; this is
+# what keeps `/usr/local/bin/terat update` from installing a shadowed copy under
+# ~/.local/bin while plain `terat` stays old.
+rm -rf /tmp/up-target /tmp/up-target-marker && mkdir -p /tmp/up-target/bin
+cp "$D/terat" /tmp/up-target/bin/terat
+cat >/tmp/up-target-install.sh <<'SH'
+#!/bin/sh
+printf '%s\n' "${TERAT_BIN:-}" >"$TERAT_UPDATE_MARK"
+SH
+chmod +x /tmp/up-target-install.sh
+TERAT_UPDATE_MARK=/tmp/up-target-marker TERAT_UPDATE_FILE=/tmp/up-target-install.sh \
+	HOME=/tmp/up-home XDG_CONFIG_HOME=/tmp/up-home/.config \
+	sh /tmp/up-target/bin/terat update >/tmp/up3.log 2>&1 ||
+	fail "terat update from a bin copy failed: $(tail -2 /tmp/up3.log | tr '\n' '|')"
+[ "$(cat /tmp/up-target-marker 2>/dev/null)" = /tmp/up-target/bin ] ||
+	fail "terat update did not target its own bin directory: [$(cat /tmp/up-target-marker 2>/dev/null)]"
+rm -rf /tmp/upbin /tmp/up-home /tmp/up-install.sh /tmp/up.marker /tmp/up.args /tmp/up.log /tmp/up2.log \
+	/tmp/up3.log /tmp/up-target /tmp/up-target-marker /tmp/up-target-install.sh
 note="$note+update"
 
 if command -v tmux >/dev/null 2>&1; then

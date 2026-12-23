@@ -233,6 +233,36 @@ update | --update)
 	# look like a successful empty pipe.
 	_update_url=${TERAT_UPDATE_URL:-https://terat.abslm.nl/install.sh}
 	_update_file=$run_dir/update-install.sh
+	# Update the copy that is running when it lives in a bin directory. That
+	# keeps `/usr/local/bin/terat update` from silently installing a second,
+	# shadowed copy in ~/.local/bin while plain `terat` stays old.
+	_update_bin=''
+	if [ -z "${TERAT_BIN:-}" ]; then
+		_update_self=$0
+		case $_update_self in
+		*/*) ;;
+		*)
+			if [ -f "$_update_self" ]; then
+				_update_self=./$_update_self
+			else
+				_update_self=$(command -v "$0" 2>/dev/null || printf '%s' "$0")
+			fi ;;
+		esac
+		if [ -L "$_update_self" ]; then
+			_update_link=$(readlink "$_update_self" 2>/dev/null || :)
+			case $_update_link in
+			'') ;;
+			/*) _update_self=$_update_link ;;
+			*) _update_self=${_update_self%/*}/$_update_link ;;
+			esac
+		fi
+		_update_dir=${_update_self%/*}
+		[ "$_update_dir" = "$_update_self" ] && _update_dir=.
+		_update_dir=$(cd "$_update_dir" 2>/dev/null && pwd) || _update_dir=''
+		case $_update_dir in
+		*/bin) _update_bin=$_update_dir ;;
+		esac
+	fi
 	if [ -n "${TERAT_UPDATE_FILE:-}" ]; then
 		cp "$TERAT_UPDATE_FILE" "$_update_file" 2>/dev/null ||
 			{ printf 'terat: cannot read update file: %s\n' "$TERAT_UPDATE_FILE" >&2; exit 1; }
@@ -248,8 +278,22 @@ update | --update)
 	fi
 	[ -s "$_update_file" ] ||
 		{ printf 'terat: update download was empty\n' >&2; exit 1; }
-	sh "$_update_file"
-	exit $? ;;
+	if [ -n "$_update_bin" ]; then
+		TERAT_BIN=$_update_bin sh "$_update_file"
+	else
+		sh "$_update_file"
+	fi
+	_update_rc=$?
+	_update_expected=${_update_bin:-${TERAT_BIN:-$HOME/.local/bin}}/terat
+	_update_after=$(command -v terat 2>/dev/null || :)
+	if [ "$_update_rc" -eq 0 ] && [ -n "$_update_after" ] &&
+		[ "$_update_after" != "$_update_expected" ]; then
+		printf 'terat: note: PATH resolves terat to %s, not the updated %s\n' \
+			"$_update_after" "$_update_expected" >&2
+		printf 'terat: update that copy too or put %s first on PATH\n' \
+			"${_update_expected%/*}" >&2
+	fi
+	exit "$_update_rc" ;;
 uninstall | --uninstall)
 	# The uninstaller edits dotfiles under HOME. Refuse a missing or relative
 	# HOME rather than deleting files under a path relative to the cwd.
@@ -561,7 +605,7 @@ capabilities)
 	for _ca in $agents; do
 		case $_ca in
 		pi) printf 'pi\tyes\tyes\tno\n' ;;
-		fast-acp) printf 'fast-acp\tlimited\tyes\tyes\n' ;;
+		fast-acp) printf 'fast-acp\tyes\tyes\tyes\n' ;;
 		*) printf '%s\t?\t?\t?\n' "$_ca" ;;
 		esac
 	done

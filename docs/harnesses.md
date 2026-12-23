@@ -29,18 +29,21 @@ at a terminal. In terat's one-shot probes:
 
 - `pi` created files and ran tests inside the working directory.
 - `fast-acp` ran with `FAST_ACP_ALLOW=1`, so reads and in-workspace writes were
-  allowed, but some commands still returned fast-acp's approval refusal ("that
-  needs your approval: it can change the machine" or a more specific policy
-  message). With no approval UI in terat, the agent could report in its answer
-  that its writes/tests were blocked; on another task it could create files but
-  not run the test it wanted.
+  allowed — it can create/edit files and run shell commands in the workspace,
+  and it is not a read-only agent — but some restricted commands still returned
+  fast-acp's approval refusal ("that needs your approval: it can change the
+  machine" or a more specific policy message). With no approval UI in terat,
+  the agent could report in its answer that a restricted action was blocked; on
+  another task it could create files but not run the test it wanted. For strict
+  read-only work, use a disposable worktree or a read-only filesystem.
 
 That is a limitation, not a silent success. `terat` does not answer
 `session/request_permission`; a turn either stays inside the harness's own
 non-interactive policy or receives a refusal. A nonzero harness exit becomes a
 JSON-RPC error (first stderr lines included), while an agent that exits 0 after
 an internal tool refusal can only report the block in its text. Choose an agent
-whose policy fits the task (`pi` for write/test workflows in these probes), or
+whose policy fits the task (`pi` for write/test workflows in these probes),
+use a disposable worktree/read-only filesystem when strict isolation matters, or
 use fast-acp through a client that implements its ACP permission requests.
 
 Thinking level is the one setting only two agents have: `pi` takes

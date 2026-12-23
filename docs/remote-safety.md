@@ -24,9 +24,10 @@ turns a shell script into a sandbox.
   repository-changing `git` commands, for example). There is no approval UI in
   terat, so the worker either stays within policy or gets a refusal the agent
   may report as blocked; it does not silently gain approval. `pi` can write
-  files and run tests in a non-interactive run. If you need per-command
-  approval, use a client that speaks to fast-acp directly and implements
-  `session/request_permission`, or a real sandbox.
+  files and run tests in a non-interactive run. fast-acp is not read-only either;
+  for strict read-only work use a disposable worktree or a read-only filesystem.
+  If you need per-command approval, use a client that speaks to fast-acp directly
+  and implements `session/request_permission`, or a real sandbox.
 - Keep the model key on the machine that runs the agent, in a mode-600 settings
   file or an environment variable fed from a secret manager. SSH does not copy
   it for you; do not put it in an SSH command line, `TERAT_CMD`, or a URL.
@@ -184,9 +185,11 @@ a sandbox:
   refused rather than approved; fast-acp's own message is "that needs your
   approval: it can change the machine" (or a more specific policy message). The
   agent may mention the block in its answer, and terat exposes no approval
-  prompt. Use `pi` when the task needs file writes and test execution that
-  fast-acp's policy refuses, or drive fast-acp's ACP mode from a client with a
-  real permission UI.
+  prompt. fast-acp can still write inside the workspace, so do not treat this
+  as a read-only guarantee; use a disposable worktree or read-only filesystem
+  when strict read-only is required. Use `pi` when the task needs file writes
+  and test execution that fast-acp's policy refuses, or drive fast-acp's ACP
+  mode from a client with a real permission UI.
 - Other harnesses bring their own policies, sandboxes, approvals and
   configuration. terat does not make them uniform. ACP `session/request_permission`
   is not implemented by terat, so an approval prompt from a harness is not

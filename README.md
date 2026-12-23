@@ -156,13 +156,16 @@ and use their own file tools if they have one. A binary file is never inlined.
 installer. It is a minimal ACP agent and one-shot harness reading the same
 `TERAT_URL`, `TERAT_KEY`, and `TERAT_MODEL` values. terat's `fast-acp` row runs
 it and sets `FAST_ACP_ALLOW=1` for one-shot questions, which offers its `sh`
-tool. That policy inspects the command text; it is not a sandbox, and a
+tool. **It is not a read-only guarantee:** fast-acp can create/edit files and
+run shell commands inside its workspace. That policy inspects the command text;
+it is not a sandbox, and a
 determined command can get past it. Some commands still need approval
 (privilege, escape, interpreters, and repository-changing `git` operations, for
 example); fast-acp refuses those, and terat has no approval UI, so the agent may
-report in its answer that it was blocked. `pi` can write files and run tests in
-a non-interactive run where fast-acp may stop at such a refusal. If fast-acp is
-not installed, use `pi` or install fast-acp separately.
+report in its answer that it was blocked. For strict read-only work, use a
+disposable git worktree or a read-only filesystem rather than relying on the
+agent's policy; `pi` can write files and run tests in a non-interactive run.
+If fast-acp is not installed, use `pi` or install fast-acp separately.
 
 Anything that reads the question on stdin or as a `{}` argument, and writes the
 answer on stdout, can be an agent today:
