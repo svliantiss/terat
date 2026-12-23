@@ -211,6 +211,53 @@ cfg_set() {
 
 cfg_load
 
+# The running copy's bin directory, when it is an installed `*/bin/terat`.
+# Update and uninstall use this so `terat` in /usr/local/bin does not silently
+# modify a different copy in ~/.local/bin.
+terat_self_bindir() {
+	_tsb_self=$0
+	case $_tsb_self in
+	*/*) ;;
+	*)
+		if [ -f "$_tsb_self" ]; then
+			_tsb_self=./$_tsb_self
+		else
+			_tsb_self=$(command -v "$0" 2>/dev/null || printf '%s' "$0")
+		fi ;;
+	esac
+	if [ -L "$_tsb_self" ]; then
+		_tsb_link=$(readlink "$_tsb_self" 2>/dev/null || :)
+		case $_tsb_link in
+		'') ;;
+		/*) _tsb_self=$_tsb_link ;;
+		*) _tsb_self=${_tsb_self%/*}/$_tsb_link ;;
+		esac
+	fi
+	_tsb_dir=${_tsb_self%/*}
+	[ "$_tsb_dir" = "$_tsb_self" ] && _tsb_dir=.
+	_tsb_dir=$(cd "$_tsb_dir" 2>/dev/null && pwd) || _tsb_dir=''
+	case $_tsb_dir in
+	*/bin) printf '%s\n' "$_tsb_dir" ;;
+	*) return 1 ;;
+	esac
+}
+
+# JSON string contents for exec events: no quotes around the result, and no
+# newline at the end. Only exec/--json pays for this awk.
+json_quote() {
+	printf '%s' "$1" | awk '
+		BEGIN { ORS = "" }
+		{
+			if (NR > 1) printf "\\n"
+			s = $0
+			gsub(/\\/, "\\\\", s)
+			gsub(/"/, "\\\"", s)
+			gsub(/\t/, "\\t", s)
+			gsub(/\r/, "\\r", s)
+			printf "%s", s
+		}'
+}
+
 # Undo an install from the installed copy.
 #
 # This used to live only in install.sh, so the one thing a stuck user wants -- to
@@ -226,6 +273,61 @@ cfg_load
 # Everything here tolerates things already being gone. The point is to end up
 # uninstalled, not to complain about what is not there.
 case ${1:-} in
+exec | -p | --print)
+	# Headless one-shot: no spinner, no ask-mode label, no thread history.
+	# It is still the normal one-shot harness underneath so agents, retries,
+	# timeouts, worktrees and errors behave identically.
+	shift
+	exec_mode=1
+	exec_json=''
+	thread=/dev/null
+	_exec_agent=''
+	while [ "$#" -gt 0 ]; do
+		case $1 in
+		--json)
+			exec_json=1
+			shift ;;
+		--trace)
+			TERAT_TRACE=1
+			export TERAT_TRACE
+			shift ;;
+		-h | --help)
+			printf 'usage: terat exec [options] [agent] [--] [question...]\n'
+			printf '       --json          print run.started/run.completed NDJSON events\n'
+			printf '       -C, --cwd DIR   run in DIR\n'
+			printf '       --agent NAME    select the agent (same as the positional agent)\n'
+			printf '       --model NAME    override TERAT_MODEL for this run\n'
+			printf '       --trace         enable tracing for this run\n'
+			printf '       --              end exec options (use for prompts beginning with dashes)\n'
+			printf 'One task, answer on stdout; exit 0 on success and nonzero on failure.\n'
+			exit 0 ;;
+		-C | --cwd)
+			[ "$#" -ge 2 ] || { printf 'terat: exec: %s needs a directory\n' "$1" >&2; exit 2; }
+			cd "$2" 2>/dev/null ||
+				{ printf 'terat: exec: no such directory: %s\n' "$2" >&2; exit 2; }
+			shift 2 ;;
+		--agent)
+			[ "$#" -ge 2 ] || { printf 'terat: exec: --agent needs a name\n' >&2; exit 2; }
+			_exec_agent=$2
+			shift 2 ;;
+		--model)
+			[ "$#" -ge 2 ] || { printf 'terat: exec: --model needs a model id\n' >&2; exit 2; }
+			TERAT_MODEL=$2
+			export TERAT_MODEL
+			shift 2 ;;
+		--)
+			shift
+			break ;;
+		--?*)
+			printf 'terat: exec: unknown option: %s\n' "$1" >&2
+			printf 'terat: exec options: --json, -C DIR, --agent NAME, --model NAME, --trace, --\n' >&2
+			exit 2 ;;
+		*) break ;;
+		esac
+	done
+	if [ -n "$_exec_agent" ]; then
+		set -- "$_exec_agent" "$@"
+	fi ;;
 update | --update)
 	# Self-update goes through the same installer every node uses, so files,
 	# zsh lines, hints, and the skill stay in one place. The installer is
@@ -238,30 +340,11 @@ update | --update)
 	# shadowed copy in ~/.local/bin while plain `terat` stays old.
 	_update_bin=''
 	if [ -z "${TERAT_BIN:-}" ]; then
-		_update_self=$0
-		case $_update_self in
-		*/*) ;;
-		*)
-			if [ -f "$_update_self" ]; then
-				_update_self=./$_update_self
-			else
-				_update_self=$(command -v "$0" 2>/dev/null || printf '%s' "$0")
-			fi ;;
-		esac
-		if [ -L "$_update_self" ]; then
-			_update_link=$(readlink "$_update_self" 2>/dev/null || :)
-			case $_update_link in
-			'') ;;
-			/*) _update_self=$_update_link ;;
-			*) _update_self=${_update_self%/*}/$_update_link ;;
-			esac
-		fi
-		_update_dir=${_update_self%/*}
-		[ "$_update_dir" = "$_update_self" ] && _update_dir=.
-		_update_dir=$(cd "$_update_dir" 2>/dev/null && pwd) || _update_dir=''
-		case $_update_dir in
-		*/bin) _update_bin=$_update_dir ;;
-		esac
+		_update_bin=$(terat_self_bindir) || _update_bin=''
+	fi
+	if [ -n "$_update_bin" ] && [ ! -w "$_update_bin" ]; then
+		printf 'terat: %s is not writable; rerun with sudo or set TERAT_BIN\n' "$_update_bin" >&2
+		exit 1
 	fi
 	if [ -n "${TERAT_UPDATE_FILE:-}" ]; then
 		cp "$TERAT_UPDATE_FILE" "$_update_file" 2>/dev/null ||
@@ -308,7 +391,10 @@ uninstall | --uninstall)
 	esac
 	_purge=''
 	[ "${2:-}" = --purge ] && _purge=1
-	_bindir=${TERAT_BIN:-$HOME/.local/bin}
+	_bindir=${TERAT_BIN:-}
+	if [ -z "$_bindir" ]; then
+		_bindir=$(terat_self_bindir) || _bindir=$HOME/.local/bin
+	fi
 	_zshrc=${ZDOTDIR:-$HOME}/.zshrc
 	_ghostty=${XDG_CONFIG_HOME:-$HOME/.config}/ghostty/config
 	_rex=${XDG_CONFIG_HOME:-$HOME/.config}/rex/init.lua
@@ -368,9 +454,16 @@ uninstall | --uninstall)
 	# Files first, then the Rex dofile: the dofile is only commented out once its
 	# target is genuinely gone, because a dofile on a missing path stops all of
 	# Rex, and a live checkout's dofile should be left alone.
+	_uninstall_failed=''
 	for _f in terat terat.zsh terat.lua terat-trace.awk terat-trace.js terat-hints.zsh terat-correct.zsh; do
-		rm -f "$_bindir/$_f" 2>/dev/null
+		[ -e "$_bindir/$_f" ] || [ -L "$_bindir/$_f" ] || continue
+		rm -f "$_bindir/$_f" 2>/dev/null ||
+			{ printf 'terat: could not remove %s (rerun with sudo or set TERAT_BIN)\n' "$_bindir/$_f" >&2; _uninstall_failed=1; }
 	done
+	if [ -n "$_uninstall_failed" ]; then
+		printf 'terat: uninstall incomplete\n' >&2
+		exit 1
+	fi
 	printf 'removed terat from %s\n' "$_bindir"
 
 	# The settings file holds the user's endpoint and key, and every run leaves a
@@ -2773,7 +2866,7 @@ if [ -z "${TERAT_CMD:-}" ] && [ -z "$q_in_argv" ]; then
 fi
 
 bare_shell=''
-if [ "$#" -eq 0 ] && [ -t 0 ] && [ -t 1 ]; then
+if [ -z "${exec_mode:-}" ] && [ "$#" -eq 0 ] && [ -t 0 ] && [ -t 1 ]; then
 	bare_shell=1
 fi
 
@@ -2852,6 +2945,11 @@ for a in "$@"; do
 	esac
 done
 q=${q# }
+# Headless exec with no prompt argument reads all of stdin, not just its first
+# line; one-shot ask mode keeps its historical first-line read.
+if [ -n "${exec_mode:-}" ] && [ -z "$q" ] && [ ! -t 0 ]; then
+	q=$(cat)
+fi
 # Nothing attached is the common case, and an awk over an empty file is a process
 # spawned to do nothing. The empty file has to exist for the redirect below.
 : >"$tmp.uniq"
@@ -2979,17 +3077,24 @@ tmp_files() {
 }
 
 give_up() {
+	# With --json, a failure still leaves one parseable event on stdout.
+	if [ -n "${exec_json:-}" ]; then
+		_gu_rc=${1:-1}
+		printf '{"type":"run.failed","status":"failed","exit_code":%s}\n' "$_gu_rc"
+	fi
 	trace_ask
 	tmp_files
 	exit "${1:-1}"
 }
 
 tty_out() {
+	# exec owns stdout: never draw the interactive spinner/label, even on a tty.
+	[ -n "${exec_mode:-}" ] && return 1
 	[ -t 1 ] || [ -n "${TERAT_TTY:-}" ]
 }
 
 spin_fd=''
-if [ -t 1 ]; then
+if [ -z "${exec_mode:-}" ] && [ -t 1 ]; then
 	spin_fd=1
 elif [ -n "${TERAT_TTY:-}" ] && ( : >/dev/tty ) 2>/dev/null; then
 	exec 9>/dev/tty && spin_fd=9
@@ -3510,6 +3615,10 @@ if [ "$agent" = fast-acp ] && [ -z "${TERAT_CMD:-}" ]; then
 		;;
 	esac
 fi
+if [ -n "${exec_json:-}" ]; then
+	printf '{"type":"run.started","agent":"%s","model":"%s","workspace":"%s"}\n' \
+		"$(json_quote "${agent:-}")" "$(json_quote "${cfg_model:-}")" "$(json_quote "$PWD")"
+fi
 prompt_body() {
 	printf 'Question: %s\n' "$q"
 	printf '\n--- context, for reference only; already true, do not act on it ---\n'
@@ -3791,7 +3900,11 @@ if [ -z "$ans" ]; then
 	give_up
 fi
 
-if tty_out; then
+if [ -n "${exec_json:-}" ]; then
+	printf '{"type":"run.completed","status":"completed","exit_code":0,"agent":"%s","model":"%s","workspace":"%s","answer":"%s"}\n' \
+		"$(json_quote "${agent:-}")" "$(json_quote "${cfg_model:-}")" "$(json_quote "$PWD")" \
+		"$(json_quote "$ans")"
+elif tty_out; then
 	if [ "$stream_used" != 1 ]; then
 		cols=${COLUMNS:-}
 		if [ -z "$cols" ]; then

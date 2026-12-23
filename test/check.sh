@@ -3221,6 +3221,59 @@ rm -rf /tmp/upbin /tmp/up-home /tmp/up-install.sh /tmp/up.marker /tmp/up.args /t
 	/tmp/up3.log /tmp/up-target /tmp/up-target-marker /tmp/up-target-install.sh
 note="$note+update"
 
+# terat exec: headless one-shot, no label/spinner/thread, JSON events, and
+# failure exit codes. Stubs keep it deterministic and free.
+rm -rf /tmp/execstub /tmp/exec-thread /tmp/exec-read /tmp/exec-log
+cat >/tmp/execstub <<'SH'
+#!/bin/sh
+cat >/dev/null
+printf 'EXEC_OK\n'
+SH
+cat >/tmp/exec-read <<'SH'
+#!/bin/sh
+cat
+SH
+chmod +x /tmp/execstub /tmp/exec-read
+out=$(TERAT_CMD=/tmp/execstub TERAT_ENV_FILE=0 TERAT_TRACE=off TERAT_THREAD=/tmp/exec-thread 	sh "$D/terat" exec 'question' </dev/null 2>/tmp/exec-log)
+[ "$out" = EXEC_OK ] || fail "terat exec printed [$(printf '%s' "$out" | head -3)] instead of the answer"
+[ ! -e /tmp/exec-thread ] || fail "terat exec wrote the ask-mode thread"
+printf 'SECRET_HISTORY\n' >/tmp/exec-thread
+out=$(TERAT_CMD=/tmp/exec-read TERAT_ENV_FILE=0 TERAT_TRACE=off TERAT_THREAD=/tmp/exec-thread 	sh "$D/terat" exec 'question' </dev/null 2>/tmp/exec-log)
+case $out in *SECRET_HISTORY*) fail "terat exec read ask-mode history" ;; esac
+out=$(TERAT_CMD=/tmp/execstub TERAT_ENV_FILE=0 TERAT_TRACE=off 	sh "$D/terat" exec --json 'question' </dev/null 2>/tmp/exec-log)
+# No prompt argument reads all of stdin for exec (not just one line).
+out=$(printf 'first line\nsecond line\n' | TERAT_CMD=/tmp/exec-read TERAT_ENV_FILE=0 TERAT_TRACE=off \
+	sh "$D/terat" exec 2>/tmp/exec-log)
+case $out in *'first line'*'second line'*) ;; *) fail "terat exec did not read multiline stdin: [$out]" ;; esac
+out=$(TERAT_CMD=/tmp/execstub TERAT_ENV_FILE=0 TERAT_TRACE=off \
+	sh "$D/terat" exec --json 'question' </dev/null 2>/tmp/exec-log)
+case $out in *'"type":"run.started"'*) ;; *) fail "terat exec --json had no run.started event: [$out]" ;; esac
+case $out in *'"type":"run.completed"'*'"answer":"EXEC_OK"'*) ;; *) fail "terat exec --json had no completed answer: [$out]" ;; esac
+TERAT_CMD=/tmp/execstub TERAT_ENV_FILE=0 TERAT_TRACE=off 	sh "$D/terat" exec --json 'question' </dev/null >/dev/null 2>&1 || fail "terat exec --json failed"
+cat >/tmp/execfail <<'SH'
+#!/bin/sh
+cat >/dev/null
+exit 3
+SH
+chmod +x /tmp/execfail
+TERAT_CMD=/tmp/execfail TERAT_ENV_FILE=0 TERAT_TRACE=off 	sh "$D/terat" exec --json 'question' </dev/null >/tmp/exec-log 2>&1 &&
+	fail "terat exec --json returned success for a failed harness"
+grep -q '"type":"run.failed"' /tmp/exec-log || fail "terat exec --json had no run.failed event"
+note="$note+exec"
+rm -rf /tmp/execstub /tmp/exec-read /tmp/exec-thread /tmp/exec-log /tmp/execfail
+
+# uninstall from a bin copy removes that copy, not another terat under HOME.
+rm -rf /tmp/un-target /tmp/un-home && mkdir -p /tmp/un-target/bin /tmp/un-home/.local/bin
+cp "$D/terat" /tmp/un-target/bin/terat
+printf '#!/bin/sh\n' >/tmp/un-home/.local/bin/terat
+chmod +x /tmp/un-home/.local/bin/terat
+HOME=/tmp/un-home XDG_CONFIG_HOME=/tmp/un-home/.config 	TERAT_SKILL_MANIFEST=/tmp/un-home/.local/state/terat/skills-installed 	sh /tmp/un-target/bin/terat uninstall >/tmp/un.log 2>&1 ||
+	fail "terat uninstall from a bin copy failed: $(tail -2 /tmp/un.log | tr '\n' '|')"
+[ ! -e /tmp/un-target/bin/terat ] || fail "terat uninstall did not remove the running bin copy"
+[ -e /tmp/un-home/.local/bin/terat ] || fail "terat uninstall removed a different bin copy"
+note="$note+uninstall-target"
+rm -rf /tmp/un-target /tmp/un-home /tmp/un.log
+
 if command -v tmux >/dev/null 2>&1; then
 	printf '#!/bin/sh\nprintf "BARE_SHELL_REACHED\\n"\n' >"$D/bareshell"
 	chmod +x "$D/bareshell"

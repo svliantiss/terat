@@ -245,10 +245,10 @@ Lessons:
   make those first-class and keep its overhead visible.
 - **Close the headless/swarm feature gap.** llx exposes `exec`, `--json`,
   `--schema`, exit codes and cross-agent orchestration; hax exposes `-p`/`--json`;
-  terat has headless one-shot and concurrent ACP tasks but no `exec` alias,
-  structured event stream or schema output. Adding a stable headless JSON/schema
-  contract and a documented orchestration recipe would help swarms more than
-  chasing a few milliseconds.
+  terat now has `terat exec` with headless stdout answers, `--json` run events,
+  exit codes and concurrent ACP tasks, but still no `--schema` output or
+  built-in cross-agent orchestration. Adding a schema contract and a documented
+  orchestration recipe would help swarms more than chasing a few milliseconds.
 - **Use native harnesses directly when one agent on one machine is the whole
   job, and through terat when you need ACP, remote nodes, worktrees, retries or
   multiple agents.** `TERAT_CMD` already runs all three; first-class credential

@@ -4,6 +4,26 @@ For a program driving terat, not a person typing at it. Every command and number
 below was run on this machine; where something is not supported it says so rather
 than leaving it to be discovered.
 
+## One task without ACP: `terat exec`
+
+When a swarm worker only needs one answer and no continuing session, use the
+headless one-shot form:
+
+```sh
+terat exec 'question'
+terat exec --json --agent pi -C /repo 'question'
+terat exec --model some/model 'question'
+```
+
+It runs the normal one-shot harness with no UI, spinner, label or ask-mode
+history; the answer is the only thing on stdout (stderr carries diagnostics).
+Exit status is 0 on success and nonzero on failure. `--json` prints NDJSON events
+(`run.started`, then `run.completed` with `answer`, or `run.failed` with
+`exit_code`) for a driver to branch on. `--schema` is not implemented; validate
+structured data in the driver. Use ACP (`terat acp`) when you need concurrent
+sessions, task ids, idempotent retries or worktrees; `exec` is the lightweight
+one-task path.
+
 ## Does the protocol need fixing first? No.
 
 Two bugs were found by an app doing exactly this, and both were fixed in terat

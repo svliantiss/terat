@@ -1,6 +1,6 @@
 ---
 name: terat
-description: Run AI work with terat, either on this machine or on another configured machine in the fleet (svlbox, home Pi, office Pi). Use when the user wants AI, to delegate/offload work to another machine, run parallel agent workers, keep work running after the laptop sleeps, or when the repo/data lives on a terat node. Covers deciding whether you are on a terat node or a client, one-shot and host-mode ACP task runs over SSH, idempotent retries, and picking the right node and agent.
+description: Run AI work with terat, either on this machine or on another configured machine in the fleet (svlbox, home Pi, office Pi). Use when the user wants AI, to delegate/offload work to another machine, run parallel agent workers, keep work running after the laptop sleeps, or when the repo/data lives on a terat node. Covers deciding whether you are on a terat node or a client, one-shot and headless `terat exec` swarm workers, host-mode ACP task runs over SSH, idempotent retries, update/uninstall, and picking the right node and agent.
 ---
 
 # terat — local node and fleet client
@@ -61,11 +61,20 @@ Use these only when `terat` is on this machine and configured
 terat 'question'
 terat pi 'question'          # writes files, runs shell/tests
 terat fast-acp 'question'    # can write in the workspace; restricted actions may need approval
+terat exec 'question'        # headless: answer on stdout, no UI/history
+terat exec --json 'question' # run.started/run.completed/run.failed NDJSON
+terat exec -C /repo --agent pi 'question'
 printf '%s\n' "$long_prompt" | terat pi    # multiline / leading-dash prompts
 ```
 
 - Configuration keys are set with `terat set url|key|model|agent|trace`. Never
   print the key or paste `~/.config/terat/settings` into output.
+- For swarms use `terat exec` per worker (or ACP sessions for concurrency):
+  it prints only the answer on stdout, exits 0 on success and nonzero on
+  failure, and `--json` emits `run.started`, `run.completed` (with `answer`) or
+  `run.failed` events that a driver can branch on. It accepts `-C DIR`,
+  `--agent NAME`, `--model NAME`, `--trace` and `--`. It has no ask-mode
+  history/spinner and no `--schema` support; the driver validates JSON itself.
 - `pi` can edit files and run commands. `fast-acp` is **not read-only** either:
   terat sets `FAST_ACP_ALLOW=1`, and fast-acp can create/edit files and run
   shell commands inside its workspace. Its approval blocks apply to restricted
@@ -214,7 +223,10 @@ printf '%s\n' "$prompt" | ssh svlbox 'cd /path/to/repo && terat pi'
 - Local node: `terat update` downloads the official installer and runs it. It
   preserves settings, conversations, worktrees and task records, and updates the
   installed skill (backing up a user-modified one). Use `TERAT_UPDATE_URL` for a
-  mirror or `TERAT_UPDATE_FILE=/path/to/install.sh` for an offline installer.
+  mirror or `TERAT_UPDATE_FILE=/path/to/install.sh` for an offline installer. It
+  updates the bin directory of the copy you ran; if plain `terat` is root-owned
+  in `/usr/local/bin`, use `sudo terat update`. A conflicting earlier PATH copy
+  is reported.
 - Remote client: update one node over the existing SSH route:
 
   ```sh
@@ -228,6 +240,11 @@ printf '%s\n' "$prompt" | ssh svlbox 'cd /path/to/repo && terat pi'
 - Update only the node(s) the user asked for; there is no central push or
   discovery. After updating, a new DSH/agent chat sees the refreshed skill; this
   session may need to reload it.
+- Uninstall with `terat uninstall` (or `sudo terat uninstall` for a root-owned
+  copy, and `--purge` to remove settings and saved conversations). It removes the
+  running bin copy and installer-owned skills, keeps modified skills/backups, and
+  does not touch a different copy under `~/.local/bin` when run from
+  `/usr/local/bin`.
 
 ## 8. Safety
 

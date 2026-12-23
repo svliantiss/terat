@@ -70,8 +70,10 @@ terat update
 `terat update` downloads the same installer and runs it, preserving settings,
 conversations, worktrees and task records; the skill and its backups are handled
 by the installer. Set `TERAT_UPDATE_URL` to use a mirror, or
-`TERAT_UPDATE_FILE=/path/to/install.sh` for a local installer. On a fleet, update
-a remote node over the existing SSH transport:
+`TERAT_UPDATE_FILE=/path/to/install.sh` for a local installer. It updates the
+bin directory of the copy you ran; a root-owned `/usr/local/bin/terat` therefore
+needs `sudo terat update`, and a second `terat` earlier on PATH is reported. On a
+fleet, update a remote node over the existing SSH transport:
 
 ```sh
 ssh svlbox 'terat update'
@@ -278,6 +280,7 @@ The common commands are:
 | command | what it does |
 | --- | --- |
 | `terat [agent] 'question'` | ask one question |
+| `terat exec [--json] [agent] 'question'` | headless one task: answer on stdout, no spinner/label/history |
 | `terat` (no arguments, tty) | start a login shell: `$TERAT_SHELL_BIN`, then zsh, then `$SHELL`, then sh |
 | `terat --trace 'question'` | force tracing for one question |
 | `terat set KEY VALUE` | write a setting |
@@ -290,7 +293,12 @@ The common commands are:
 
 `terat --version` prints the release, `terat -- 'question'` takes a leading dash,
 `terat agents` lists names, and `terat attach` prints the image matrix. The
-command needs an agent on `PATH`; it adds `~/.local/bin`, `/opt/homebrew/bin`, and
+`exec` form is the headless one-shot: no interactive UI, no ask-mode history,
+answer on stdout, success exit 0 and failure nonzero. It also accepts `-C DIR`,
+`--agent NAME`, `--model NAME`, `--trace`, and `--json`; `--json` prints NDJSON
+`run.started`, `run.completed` (with `answer`) or `run.failed` events so a swarm
+driver can branch on them. (It does not implement localix-style `--schema`.)
+The command needs an agent on `PATH`; it adds `~/.local/bin`, `/opt/homebrew/bin`, and
 `/usr/local/bin` to its own `PATH` when those exist. With no agent installed and a
 tty, `terat` falls into the bare-shell path, using `$TERAT_SHELL_BIN`, zsh,
 `$SHELL`, or sh. A container with no zsh still gets a shell; without an agent it
@@ -602,7 +610,9 @@ It removes the installed `terat`, `terat.zsh`, `terat.lua`, `terat-trace.awk`,
 comments out a Rex `dofile` only when its target is gone. It also removes skill
 files the installer placed and still owns (from
 `~/.local/state/terat/skills-installed`), keeping modified skills and backups.
-It uses `$TERAT_BIN` or `~/.local/bin`, so it cleans the install, not a checkout.
+It cleans the bin directory of the copy you ran when that is `*/bin`, otherwise
+`$TERAT_BIN` or `~/.local/bin`; a root-owned copy needs `sudo terat uninstall`.
+It cleans the install, not a checkout.
 
 Your settings and conversations are yours, so uninstall keeps them by default:
 it tells you where the settings file and the `thread.*` files are. Add `--purge`
