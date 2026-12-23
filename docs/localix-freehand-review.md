@@ -1,7 +1,8 @@
 # localix-cli and Freehand: what they are, and where terat fits
 
-Read on 2026-12-22. These are two full **agent harnesses**: each owns the loop,
-the model call, the tools and the session. Terat is a different layer: it wraps
+Read on 2026-12-22 and tested on 2026-12-23. These are full **agent harnesses**:
+each owns the loop, the model call, the tools and the session. Terat is a
+different layer: it wraps
 whichever harness you already have, gives it terminal ergonomics and speaks ACP
 to editors. That difference matters before any feature table: a harness can be
 better or worse than another harness, but it is not a drop-in replacement for a
@@ -14,8 +15,12 @@ Sources: [localix-cli](https://github.com/localixai/localix-cli) (README, `docs/
 `docs/acp.md`, `docs/security.md`, `src/freehand/prompt.md`,
 [project page](https://microsoft.github.io/FreeHand/), paper
 [arXiv:2612.02442](https://arxiv.org/abs/2612.02442), alpha 0.1.6 at the
-time of reading). Their numbers and benchmark claims below are theirs, not
-reproduced here; I did not install or benchmark either.
+time of reading). Also compared: [hax](https://usehax.dev/) 0.8.0
+([GitHub](https://github.com/OleksandrChekhovskyi/hax)) and the
+[ACP Rust SDK](https://github.com/agentclientprotocol/rust-sdk).
+The project claims in the feature sections below are theirs; the last section
+records our local measurements of llx 0.14.1, Freehand 0.1.6, hax 0.8.0 and
+terat 1.1.0.
 
 ## At a glance
 
@@ -126,14 +131,77 @@ Its weak points against these two are equally clear:
    surface into terat. Copy the clarity: say what terat does not protect, and
    let the harness provide the sandbox/approval semantics.
 
+## Tested locally: llx 0.14.1, Freehand 0.1.6, hax 0.8.0 (2026-12-23)
+
+All three agents were installed in isolated directories (release binaries for
+llx and hax; Freehand 0.1.6 in a `uv` venv) and pointed at the same local
+instant Chat Completions endpoint. The prompt was the same (`reply with the
+single word ok`), the working directory was empty, stdout/stderr were discarded,
+and every harness was warmed once before 15 interleaved runs (order rotated).
+llx used `exec --no-advice --provider localbench -m fake` with a custom host;
+hax used the one-off `openai-compatible` provider; Freehand used
+`--provider openai-chat`; terat used `terat fast-acp` and a direct fast-acp run
+was the lower bound.
+
+| command | one-shot median (min) | `--version` median |
+| --- | ---: | ---: |
+| llx 0.14.1 | **10.36 ms** (9.99) | 6.51 ms |
+| hax 0.8.0 | **21.16 ms** (19.96) | 5.99 ms |
+| Freehand 0.1.6 | **293.88 ms** (289.24) | 94.53 ms |
+| terat + fast-acp | **29.54 ms** (28.66) | 5.88 ms |
+| fast-acp direct | **5.60 ms** (5.27) | 4.51 ms |
+
+On an instant endpoint, **llx is the fastest full harness**: 10.36 ms is about
+2.85x faster than `terat + fast-acp` and 2.04x faster than hax. **hax is faster
+than `terat + fast-acp` by about 8.4 ms (1.40x)**, though still slower than
+direct fast-acp and about 2x slower than llx. Freehand's Python process dominates
+its fixed cost: ~95 ms just for `--version` and ~294 ms for the simple one-shot,
+roughly 10x the `terat + fast-acp` turn on the same endpoint. Terat's wrapper
+cost is visible in the last two rows: fast-acp alone is 5.60 ms, and through
+terat it is 29.54 ms.
+
+With the real endpoint configured on this machine (n=5, same prompt, high model
+variance) the medians were: `terat + fast-acp` 1210.92 ms, fast-acp direct
+1269.90 ms, hax 1323.74 ms, llx 1413.92 ms, Freehand 1467.80 ms. These are one
+small sample dominated by model wait; no harness has a defensible end-to-end
+lead there. The instant-endpoint column is the process/harness comparison.
+
+### hax in the same frame
+
+hax is a full C coding agent, not a wrapper: a ~2 MB binary (vendor claim: ~5 MB
+memory), inline terminal REPL, JSONL sessions, streaming Markdown, a roughly
+550-word prompt and five tools (`read`, `write`, `edit`, `bash`, `task_wait`),
+local-model discovery, and one-shot `-p`/`--json`. It deliberately omits MCP
+marketplaces, plugins, IDE panels, and permission prompts. Its startup is
+essentially level with terat (`--version` 5.99 ms vs 5.88 ms), while its
+instant one-shot is faster than `terat + fast-acp` (21.16 ms vs 29.54 ms) because
+it is the harness itself, not a wrapper around one. hax does not solve terat's
+problem — it is another harness terat could drive, not a terminal/ACP bridge for
+the harnesses you already use.
+
+### The ACP Rust SDK is not a peer agent
+
+[agentclientprotocol/rust-sdk](https://github.com/agentclientprotocol/rust-sdk)
+is a library for building ACP clients, agents, proxies and conductors, not a
+runnable coding agent with a model loop or prompt. Its `simple_agent` example
+only answers `initialize` over stdio. There is therefore no meaningful
+"is terat faster than the Rust SDK" one-shot measurement. A separate comparison
+would be an ACP control-plane benchmark (initialize/session/new/prompt framing)
+against an SDK-built agent, which measures transport overhead rather than agent
+speed. Hax is also not an ACP agent in the tested configuration; terat's ACP
+bridge is complementary to it.
+
 ## Bottom line
 
 Against **localix-cli**, terat is lighter to deploy and better at being a
 universal terminal/ACP front end, but it has far less built-in agency and no
-security boundary of its own. Against **Freehand**, terat is a complement more
-than a competitor: Freehand is a bet that the model should make the decisions,
-while terat is a way to get a question into whichever model/harness you already
-trust. The comparison that would settle performance is a matched benchmark of
-`terat + <harness>` against `llx` and `freehand` on the same tasks, endpoint and
-machine; neither project's published numbers are that comparison, and I have not
-run it here.
+security boundary of its own; llx is also about 2.85x faster than
+`terat + fast-acp` on the instant one-shot benchmark. Against **Freehand**,
+terat is a complement more than a competitor: Freehand is a bet that the model
+should make the decisions, while terat is a way to get a question into whichever
+model/harness you already trust; Freehand is much slower in fixed startup/turn
+cost on this machine. Against **hax**, terat is the slower wrapper but the
+broader bridge: hax is a fast, minimal harness and not an ACP host, so it is a
+candidate backend, not a replacement for terat's routing layer. The simple
+one-shot comparisons above are now measured; a full task-quality/turn benchmark
+on real tasks is still a separate study.
