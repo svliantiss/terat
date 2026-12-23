@@ -191,6 +191,69 @@ against an SDK-built agent, which measures transport overhead rather than agent
 speed. Hax is also not an ACP agent in the tested configuration; terat's ACP
 bridge is complementary to it.
 
+### Running them through terat
+
+All four harness commands also ran correctly through `terat` using `TERAT_CMD`
+(all produced the fake endpoint answer `ok`):
+
+- llx: `TERAT_CMD='llx exec --no-advice --provider localbench -m fake -'`
+- hax: `TERAT_CMD='hax -p'`
+- Freehand: `TERAT_CMD='freehand --provider openai-chat --api-base ... --model fake -p {}'`
+- fast-acp: `TERAT_CMD='fast-acp -p'`
+
+Fake endpoint, n=15 interleaved direct/through-terat pairs:
+
+| harness | direct median (min) | through terat (min) | added |
+| --- | ---: | ---: | ---: |
+| llx 0.14.1 | 10.53 ms (10.33) | 38.59 ms (37.15) | +28.23 ms |
+| hax 0.8.0 | 20.08 ms (19.41) | 46.69 ms (45.44) | +26.46 ms |
+| Freehand 0.1.6 | 296.21 ms (289.23) | 338.69 ms (324.72) | +40.27 ms |
+| fast-acp | 5.65 ms (5.27) | 31.33 ms (26.70) | +25.57 ms |
+
+With the real endpoint (n=5, through terat only, high model variance):
+llx 1289.69 ms, hax 1176.43 ms, Freehand 1347.06 ms, fast-acp 1022.07 ms.
+All three agents work behind terat; the wrapper adds roughly 25-40 ms of fixed
+cost per one-shot and model wait dominates real turns.
+
+### Why llx and hax are faster, and what terat can copy
+
+llx (Rust) and hax (C) are native single-binary harnesses: process startup,
+model loop, prompt/context assembly, tools and session handling all happen in
+one process. Their `--version` startup is ~6.5 ms and ~6.0 ms, essentially the
+same as terat's ~5.9 ms, so terat is not slow to start. The one-shot difference
+is that terat is a POSIX-shell wrapper: it still pays for a private temp
+directory, cleanup, shell and subshell work, prompt/arg files, watchdog/polling
+and then the agent process. Direct fast-acp is 5.65 ms; through terat it is
+31.33 ms. The same ~25-40 ms appears around llx, hax and Freehand. Freehand is
+slowest because Python startup alone is ~95 ms, before any model call.
+
+Lessons:
+
+- **Do not compare wrapper latency with a full harness's single-process turn as
+  if they were the same product.** terat should publish its own wrapper cost
+  (as `docs/speed.md` does) and let native harnesses win single-agent one-shot
+  speed.
+- **Keep startup and every fork on a budget.** terat's `--version` is already at
+  native-harness level; the remaining avoidable one-shot cost is temp-directory
+  and child-process overhead. The safe shell reductions are mostly taken; going
+  below ~15-20 ms would require a compiled launcher or dropping private temp
+  isolation, both changes to the project's stated POSIX/simple-shape constraint.
+  That is a deliberate tradeoff, not a missing shell trick.
+- **Compete on the wrapper layer:** parallel/swarm sessions, worktrees, remote
+  routing over SSH, idempotent retries, ACP task records and honest metadata are
+  features the native harnesses do not provide for other harnesses. terat should
+  make those first-class and keep its overhead visible.
+- **Close the headless/swarm feature gap.** llx exposes `exec`, `--json`,
+  `--schema`, exit codes and cross-agent orchestration; hax exposes `-p`/`--json`;
+  terat has headless one-shot and concurrent ACP tasks but no `exec` alias,
+  structured event stream or schema output. Adding a stable headless JSON/schema
+  contract and a documented orchestration recipe would help swarms more than
+  chasing a few milliseconds.
+- **Use native harnesses directly when one agent on one machine is the whole
+  job, and through terat when you need ACP, remote nodes, worktrees, retries or
+  multiple agents.** `TERAT_CMD` already runs all three; first-class credential
+  adapters for them would be the next convenience step, not a speed fix.
+
 ## Bottom line
 
 Against **localix-cli**, terat is lighter to deploy and better at being a
