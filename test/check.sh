@@ -1767,22 +1767,32 @@ for acp_mux in direct tmux rex; do
 	# A turn deadline returns an error and cleans the turn.
 	acp_d=$acp_base/timeout
 	mkdir -p "$acp_d"
+	: >"$acp_d/out"
 	acp_out=$(
 		{
 			printf '%s\n' \
 				'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}' \
 				'{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp"}}' \
 				'{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"sess_1","prompt":[{"type":"text","text":"timeout turn"}]}}'
-			sleep 2.5
+			# Wait for the deadline response instead of sleeping a fixed
+			# amount: under load a mux backend can take over a second to
+			# tear down, and the next prompt must not race its busy marker.
+			_acp_wait=0
+			while ! grep -q '"id":3,"error"' "$acp_d/out" 2>/dev/null; do
+				sleep 0.1
+				_acp_wait=$((_acp_wait + 1))
+				[ "$_acp_wait" -lt 150 ] || break
+			done
 			# The session must be usable after the deadline, and the killed
 			# agent must not have left an answer in its thread.
 			printf '%s\n' '{"jsonrpc":"2.0","id":4,"method":"session/prompt","params":{"sessionId":"sess_1","prompt":[{"type":"text","text":"recover"}]}}'
 			sleep 2.5
-		} | TERAT_MUX_TEST_DIR="$acp_d" TERAT_TURN_TIMEOUT=1 TERAT_MUX="$acp_mux" \
+		} | TERAT_MUX_TEST_DIR="$acp_d" TERAT_TURN_TIMEOUT=2 TERAT_MUX="$acp_mux" \
 			TERAT_CMD=/tmp/acpmuxagent.sh XDG_CONFIG_HOME="$D/home" \
-			TERAT_THREAD="$acp_d/thread.outer" sh "$D/terat" acp 2>"$acp_d/err")
+			TERAT_THREAD="$acp_d/thread.outer" sh "$D/terat" acp 2>"$acp_d/err" |
+			tee "$acp_d/out")
 	case $acp_out in
-	*'"id":3,"error":{"code":-32000,"message":"the turn timed out after 1s"'*) ;;
+	*'"id":3,"error":{"code":-32000,"message":"the turn timed out after 2s"'*) ;;
 	*) fail "acp mux=$acp_mux did not enforce turn_timeout: $acp_out" ;;
 	esac
 	case $acp_out in
@@ -3114,6 +3124,52 @@ notail=$(PATH="/tmp/notailagent:$PATH" TERAT_CMD= TERAT_CONFIG=/tmp/notailagent/
 [ ! -e /tmp/notailagent/tail.called ] ||
 	fail "a non-tty question with /dev/null stdin still spawned tail"
 note="$note+no-tail-stdin"
+
+# A non-tty fast-acp question with no attachments is captured from a pipe and
+# needs no temporary files at all. A fresh TMPDIR must stay empty on success
+# and failure; the fallback path with TERAT_CMD still claims and removes its
+# files in the same directory.
+rm -rf /tmp/tfap && mkdir -p /tmp/tfap/tmp /tmp/tfap/home
+cat >/tmp/tfap/fast-acp <<'SH'
+#!/bin/sh
+cat >/dev/null
+if [ -z "${FAST_ACP_QUIET_STDERR:-}" ]; then printf 'REASONING\n' >&2; fi
+printf 'FASTPATH_OK tmp=%s\n' "$(ls -A "$TMPDIR" 2>/dev/null | wc -l | tr -d ' ')"
+SH
+chmod +x /tmp/tfap/fast-acp
+out=$(cd /tmp && HOME=/tmp/tfap/home TERAT_THREAD=/tmp/tfap/thread \
+	TERAT_TRACE=off TERAT_URL= TERAT_KEY= TERAT_MODEL= TERAT_CMD= \
+	PATH=/tmp/tfap:$PATH TMPDIR=/tmp/tfap/tmp sh "$D/terat" fast-acp q </dev/null 2>/tmp/tfap/err)
+[ "$out" = 'FASTPATH_OK tmp=0' ] || fail "fast-acp pipe path printed [$out] with temp files present"
+[ ! -s /tmp/tfap/err ] || fail "fast-acp pipe path wrote to stderr: $(cat /tmp/tfap/err)"
+[ -z "$(ls -A /tmp/tfap/tmp 2>/dev/null)" ] ||
+	fail "fast-acp pipe path left temp files: $(ls -A /tmp/tfap/tmp)"
+out=$(cd /tmp && HOME=/tmp/tfap/home TERAT_THREAD=/tmp/tfap/thread \
+	TERAT_TRACE=off TERAT_URL= TERAT_KEY= TERAT_MODEL= TERAT_CMD=fast-acp \
+	PATH=/tmp/tfap:$PATH TMPDIR=/tmp/tfap/tmp sh "$D/terat" fast-acp q </dev/null 2>/tmp/tfap/err)
+case $out in
+'FASTPATH_OK tmp='[1-9]*) ;;
+*) fail "fast-acp temp fallback did not claim temp files: [$out]" ;;
+esac
+[ -z "$(ls -A /tmp/tfap/tmp 2>/dev/null)" ] ||
+	fail "fast-acp temp fallback left temp files: $(ls -A /tmp/tfap/tmp)"
+cat >/tmp/tfap/fast-acp <<'SH'
+#!/bin/sh
+cat >/dev/null
+printf 'FAIL_OUT\n'
+printf 'STDERR_MARK\n' >&2
+exit 2
+SH
+out=$(cd /tmp && HOME=/tmp/tfap/home TERAT_THREAD=/tmp/tfap/thread \
+	TERAT_TRACE=off TERAT_URL= TERAT_KEY= TERAT_MODEL= TERAT_CMD= \
+	PATH=/tmp/tfap:$PATH TMPDIR=/tmp/tfap/tmp sh "$D/terat" fast-acp q </dev/null 2>&1)
+case $out in
+*STDERR_MARK*'the harness exited 2'*FAIL_OUT*) ;;
+*) fail "fast-acp pipe failure was not reported: [$out]" ;;
+esac
+[ -z "$(ls -A /tmp/tfap/tmp 2>/dev/null)" ] ||
+	fail "fast-acp pipe failure left temp files: $(ls -A /tmp/tfap/tmp)"
+note="$note+fast-acp-no-temp"
 
 printf '#!/bin/sh\ncat >/dev/null\nprintf "OPTION_OK\\n"\n' >"$D/optstub.sh"
 chmod +x "$D/optstub.sh"

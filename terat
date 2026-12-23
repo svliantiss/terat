@@ -18,36 +18,98 @@ tmp_base=${TMPDIR:-/tmp}
 [ -d "$tmp_base" ] && [ -w "$tmp_base" ] || tmp_base=/tmp
 nl='
 '
-# One private run directory owns every temporary file this invocation makes,
-# including generated provider configs and the ACP scratch. It is created and
-# trapped before any of them, so a signal cannot strand state in a shared dir.
-run_dir=$(mktemp -d "${tmp_base%/}/terat.XXXXXX" 2>/dev/null)
-if [ -z "$run_dir" ]; then
-	run_dir=${tmp_base%/}/terat.$$
-	(umask 077; mkdir "$run_dir" 2>/dev/null) ||
-		{ printf 'terat: cannot create a private temporary directory\n' >&2; exit 1; }
-fi
+# One private run directory owns generated provider configs and the ACP
+# scratch. A plain one-shot does not need a directory at all: creating and
+# removing `mktemp -d` was 5-15 ms of every answer. Its files are claimed
+# exclusively in a subshell with umask 077 and noclobber, under /tmp/terat.$$.*;
+# if a name is already taken, fall back to the private directory. The non-tty
+# fast-acp path below needs no temporary files at all.
+run_dir=''
+run_flat=''
 run_cleanup() {
-	[ -n "${run_dir:-}" ] || return 0
-	rm -rf "$run_dir" 2>/dev/null
-	# Clearing the name makes the explicit tmp_files calls and the EXIT trap
-	# share one removal instead of spawning rm twice for every question.
-	run_dir=''
+	if [ -n "${run_dir:-}" ]; then
+		rm -rf "$run_dir" 2>/dev/null
+		run_dir=''
+	fi
+	if [ -n "${run_flat:-}" ]; then
+		# Explicit names, not a glob: TMPDIR can hold thousands of entries,
+		# and expanding `"$run_flat".*` became a 10ms directory scan.
+		rm -f "$run_flat" \
+			"$run_flat.attach" "$run_flat.elive" "$run_flat.err" \
+			"$run_flat.fchunk" "$run_flat.files" "$run_flat.frames" \
+			"$run_flat.in" "$run_flat.live" "$run_flat.mark" \
+			"$run_flat.stop" "$run_flat.stopped" "$run_flat.to" \
+			"$run_flat.uniq" "$run_flat.wmark" 2>/dev/null
+		run_flat=''
+	fi
 	return 0
 }
 trap 'run_cleanup' EXIT
 trap 'run_cleanup; exit 130' INT TERM
-tmp=$run_dir/out
+ensure_rundir() {
+	[ -n "${run_dir:-}" ] && return 0
+	run_dir=$(mktemp -d "${tmp_base%/}/terat.XXXXXX" 2>/dev/null)
+	if [ -z "$run_dir" ]; then
+		run_dir=${tmp_base%/}/terat.$$.d
+		(umask 077; mkdir "$run_dir" 2>/dev/null) ||
+			{ printf 'terat: cannot create a private temporary directory\n' >&2; exit 1; }
+	fi
+	return 0
+}
+flat_claim() {
+	_flat_try=0
+	while [ "$_flat_try" -lt 5 ]; do
+		_cand=${tmp_base%/}/terat.$$.$_flat_try
+		_flat_ok=1
+		for _s in '' .attach .elive .err .fchunk .files .frames .in .live .mark .stop .stopped .to .uniq .wmark; do
+			if [ -e "$_cand$_s" ] || [ -L "$_cand$_s" ]; then
+				_flat_ok=''
+				break
+			fi
+		done
+		if [ -n "$_flat_ok" ] && (
+			umask 077
+			set -C
+			if [ -n "${TERAT_ACP_RAW:-}" ]; then
+				ln -s "$TERAT_ACP_RAW" "$_cand" 2>/dev/null
+			else
+				: >"$_cand"
+			fi &&
+			if [ -n "${TERAT_ACP_RAW_ERR:-}" ]; then
+				ln -s "$TERAT_ACP_RAW_ERR" "$_cand.err" 2>/dev/null
+			else
+				: >"$_cand.err"
+			fi &&
+			: >"$_cand.attach" && : >"$_cand.elive" && : >"$_cand.fchunk" &&
+			: >"$_cand.files" && : >"$_cand.frames" && : >"$_cand.in" &&
+			: >"$_cand.live" && : >"$_cand.mark" && : >"$_cand.stop" &&
+			: >"$_cand.stopped" && : >"$_cand.to" && : >"$_cand.uniq" &&
+			: >"$_cand.wmark"
+		) 2>/dev/null; then
+			run_flat=$_cand
+			tmp=$_cand
+			break
+		fi
+		_flat_try=$((_flat_try + 1))
+	done
+	if [ -z "$run_flat" ]; then
+		ensure_rundir
+		tmp=$run_dir/out
+	fi
+	return 0
+}
+case ${1:-} in
+acp | update | --update)
+	ensure_rundir
+	tmp=$run_dir/out ;;
+*)
+	tmp='' ;;
+esac
 # When an ACP task runs this one-shot terat, its raw agent stdout/stderr are
 # written straight into the task record (via symlinks) so a cancelled or
 # failed turn keeps the partial output. The final extracted answer still goes
-# to its own stdout for the ACP response.
-if [ -n "${TERAT_ACP_RAW:-}" ]; then
-	ln -s "$TERAT_ACP_RAW" "$tmp" 2>/dev/null || :
-fi
-if [ -n "${TERAT_ACP_RAW_ERR:-}" ]; then
-	ln -s "$TERAT_ACP_RAW_ERR" "$tmp.err" 2>/dev/null || :
-fi
+# to its own stdout for the ACP response. flat_claim makes those symlinks when
+# the no-temp fast path does not apply.
 now_ms() {
 	_terat_t=$(date +%s%N 2>/dev/null)
 	case $_terat_t in
@@ -328,6 +390,1529 @@ exec | -p | --print)
 	if [ -n "$_exec_agent" ]; then
 		set -- "$_exec_agent" "$@"
 	fi ;;
+esac
+
+# A one-shot question is the hot path. The ACP server and the other
+# subcommands live below it, after an early exit, so the shell does not parse
+# their bodies on every answer (about 3 ms of pure startup).
+_terat_first=${1:-}
+case $_terat_first in
+acp | update | --update | uninstall | --uninstall | set | config | agents | capabilities | models | attach)
+	_terat_special=1 ;;
+*)
+	_terat_special='' ;;
+esac
+
+if [ -z "$_terat_special" ]; then
+# cfg_load already put the configured agent in cfg_agent; calling the
+# cfg_get function in a command substitution forked a subshell on every run.
+agent=${cfg_agent:-pi}
+agent=${TERAT_ACP_AGENT:-$agent}
+trace_want=''
+while :; do
+	case ${1:-} in
+	--trace)
+		trace_want=1
+		shift ;;
+	--version | -V)
+		printf 'terat %s\n' "$terat_version"
+		exit 0 ;;
+	--?*)
+		printf 'terat: no such option: %s\n' "$1" >&2
+		printf 'terat: the options are --trace, --version\n' >&2
+		printf 'terat: put -- before a question that really begins with dashes\n' >&2
+		exit 2 ;;
+	*)
+		break ;;
+	esac
+done
+if [ -z "$trace_want" ]; then
+	case ${TERAT_TRACE:-} in
+	1) trace_want=1 ;;
+	0 | off) trace_want=off ;;
+	*)
+		case $cfg_trace in
+		on) trace_want=1 ;;
+		off) trace_want=off ;;
+		esac ;;
+	esac
+fi
+if [ "${1:-}" = '--' ]; then
+	shift
+else
+	case ${1:-} in
+	'' | -*) ;;
+	*)
+		if is_agent "$1" && [ "$#" -gt 1 ]; then
+			agent=$1
+			shift
+		fi ;;
+	esac
+fi
+
+traceparent=''
+if [ "$trace_want" = 1 ] && [ -z "${TERAT_TRACE_ID:-}" ]; then
+	TERAT_TRACE_ID=$(od -An -tx1 -N16 /dev/urandom 2>/dev/null | tr -d ' \n')
+	case $TERAT_TRACE_ID in
+	????????????????????????????????) export TERAT_TRACE_ID ;;
+	*) TERAT_TRACE_ID='' ;;
+	esac
+fi
+if [ "$trace_want" != off ] && [ -n "${TERAT_TRACE_ID:-}" ]; then
+	started=$(now_ms)
+	trace_span=${TERAT_TRACE_SPAN:-$(od -An -tx1 -N8 /dev/urandom 2>/dev/null | tr -d ' \n')}
+	case $trace_span in
+	????????????????) ;;
+	*) trace_span=$(printf '%016x' $$) ;;
+	esac
+	TERAT_TRACE_SPAN=$trace_span
+	export TERAT_TRACE_SPAN
+	traceparent="00-${TERAT_TRACE_ID}-${trace_span}-01"
+fi
+
+# cfg_load already put the file into cfg_*; the extra command substitutions
+# forked a subshell for each key before any agent work happened.
+cfg_url=${TERAT_URL:-$cfg_url}
+cfg_key=${TERAT_KEY:-$cfg_key}
+cfg_model=${TERAT_MODEL:-$cfg_model}
+cfg_think=${TERAT_THINKING:-$cfg_think}
+[ -n "${TERAT_ACP_MODEL:-}" ] && cfg_model=$TERAT_ACP_MODEL
+think_arg=''
+codex_think=''
+if [ -n "$cfg_think" ]; then
+	case $agent in
+	pi)
+		# pi knows two more levels than the rest: xhigh and max.
+		case $cfg_think in
+		off | minimal | low | medium | high | xhigh | max) think_arg="--thinking${nl}$cfg_think" ;;
+		*) _bad_think=1 ;;
+		esac ;;
+	codex)
+		# codex has no "off": minimal is its lowest, which is what off means.
+		case $cfg_think in
+		off | minimal) codex_think='-c model_reasoning_effort=minimal' ;;
+		low | medium | high) codex_think="-c model_reasoning_effort=$cfg_think" ;;
+		*) _bad_think=1 ;;
+		esac ;;
+	*)
+		printf 'terat: %s has no thinking level; only pi and codex do\n' "$agent" >&2 ;;
+	esac
+	if [ -n "${_bad_think:-}" ]; then
+		printf 'terat: %s cannot do thinking level %s; it takes off, minimal, low, medium or high\n' \
+			"$agent" "$cfg_think" >&2
+		exit 2
+	fi
+fi
+
+if [ -n "$cfg_url$cfg_key$cfg_model" ]; then
+	case $agent in
+	claude)
+		[ -n "$cfg_url" ] && export ANTHROPIC_BASE_URL=${cfg_url%/v1}
+		[ -n "$cfg_url" ] && export ANTHROPIC_BASE_URL=${ANTHROPIC_BASE_URL%/}
+		[ -n "$cfg_key" ] && export ANTHROPIC_API_KEY=$cfg_key
+		[ -n "$traceparent" ] && {
+			ANTHROPIC_CUSTOM_HEADERS="traceparent: $traceparent"
+			export ANTHROPIC_CUSTOM_HEADERS
+		}
+		[ -n "$cfg_model" ] && model_arg="--model${nl}$cfg_model" ;;
+	grok)
+		[ -n "$cfg_url" ] && export GROK_BASE_URL=$cfg_url
+		[ -n "$cfg_key" ] && export GROK_API_KEY=$cfg_key
+		[ -n "$cfg_model" ] && model_arg="-m${nl}$cfg_model" ;;
+	pi)
+		if [ -n "$cfg_url" ]; then
+			ensure_rundir
+			pdir=$run_dir/pi
+			umask 077
+			mkdir -p "$pdir" 2>/dev/null
+			printf '{"providers":{"terat":{"baseUrl":"%s","api":"openai-completions","apiKey":"%s","models":[{"id":"%s","input":["text","image"]}]}}}\n' \
+				"$cfg_url" "${cfg_key:-none}" "${cfg_model:-none}" \
+				>"$pdir/models.json" 2>/dev/null
+			printf '{"defaultProvider":"terat","defaultModel":"%s"}\n' "${cfg_model:-none}" \
+				>"$pdir/settings.json" 2>/dev/null
+			[ -n "$cfg_model" ] && model_arg="--model${nl}$cfg_model"
+			PI_CODING_AGENT_DIR=$pdir
+			export PI_CODING_AGENT_DIR
+			terat_generated=$pdir
+		elif [ -n "$cfg_model" ]; then
+			# No endpoint configured: leave pi's own login alone and only
+			# select the model, which pi accepts on the command line.
+			model_arg="--model${nl}$cfg_model"
+		fi ;;
+	zerostack)
+		# A provider needs an endpoint; without one, leave the agent's own configuration alone.
+		if [ -n "$cfg_url" ]; then
+		# Its config lives in a platform directory that XDG variables do not
+		# move on macOS, so the one way to hand it a private endpoint is
+		# ZS_CONFIG_DIR (undocumented in --help, present in the binary). No HOME
+		# override: the agent runs shell commands, and moving $HOME would take
+		# its git config and ssh keys with it.
+		ensure_rundir
+		zsdir=$run_dir/zerostack
+		umask 077
+		mkdir -p "$zsdir" 2>/dev/null
+		{
+			printf 'provider = "terat"\n'
+			# Only when there is one: a literal "none" is a model name the
+			# endpoint has never heard of.
+			[ -n "$cfg_model" ] && printf 'model = "%s"\n' "$cfg_model"
+			# Exa is a web-search MCP server, on by default, and setting it up
+			# starts node before the first token: 1.4s of a 1.45s turn. terat
+			# asks one question and never asks for web search, so it goes.
+			printf 'enable-exa-mcp = false\n'
+			printf '[custom_providers.terat]\n'
+			printf 'provider_type = "openai"\n'
+			printf 'api_style = "completions"\n'
+			printf 'base_url = "%s"\n' "$cfg_url"
+			printf 'api_key_env = "TERAT_KEY"\n'
+		} >"$zsdir/config.toml" 2>/dev/null
+		[ -n "$cfg_key" ] && { TERAT_KEY=$cfg_key; export TERAT_KEY; }
+		ZS_CONFIG_DIR=$zsdir
+		export ZS_CONFIG_DIR
+		terat_generated=$zsdir
+		fi ;;
+	opencode)
+		# A provider needs an endpoint; without one, leave the agent's own configuration alone.
+		if [ -n "$cfg_url" ]; then
+			ensure_rundir
+		odir=$run_dir/opencode
+		umask 077
+		mkdir -p "$odir" 2>/dev/null
+		oc_hdr=''
+		[ -n "$traceparent" ] && oc_hdr=",\"headers\":{\"traceparent\":\"$traceparent\"}"
+		printf '{"$schema":"https://opencode.ai/config.json","provider":{"terat":{"npm":"@ai-sdk/openai-compatible","name":"terat","options":{"baseURL":"%s","apiKey":"%s"%s},"models":{"%s":{"name":"%s","modalities":{"input":["text","image"]}}}}},"model":"terat/%s"}\n' \
+			"$cfg_url" "${cfg_key:-none}" "$oc_hdr" \
+			"${cfg_model:-none}" "${cfg_model:-none}" "${cfg_model:-none}" \
+			>"$odir/opencode.json" 2>/dev/null
+		OPENCODE_CONFIG_DIR=$odir
+		export OPENCODE_CONFIG_DIR
+		terat_generated=$odir
+		fi ;;
+	codex)
+		extra=''
+		[ -n "$cfg_url" ] && extra="$extra -c model_providers.terat.base_url=$cfg_url"
+		[ -n "$cfg_key" ] && extra="$extra -c model_providers.terat.env_key=TERAT_KEY"
+		[ -n "$cfg_model" ] && extra="$extra -c model=$cfg_model"
+		extra="$extra -c model_providers.terat.name=terat -c model_providers.terat.wire_api=responses"
+		[ -n "$cfg_url" ] && extra="$extra -c model_provider=terat"
+		[ -n "$cfg_key" ] && { TERAT_KEY=$cfg_key; export TERAT_KEY; }
+		[ -n "$traceparent" ] && {
+			TERAT_TRACEPARENT=$traceparent
+			export TERAT_TRACEPARENT
+			extra="$extra -c model_providers.terat.env_http_headers.traceparent=TERAT_TRACEPARENT"
+		}
+		codex_extra=$extra ;;
+	dsh)
+		# A provider needs an endpoint; without one, leave the agent's own configuration alone.
+		if [ -n "$cfg_url" ]; then
+			ensure_rundir
+		ddir=$run_dir/dsh
+		umask 077
+		mkdir -p "$ddir/profiles/headless" 2>/dev/null
+		dsh_hdr=''
+		[ -n "$traceparent" ] &&
+			dsh_hdr="        headers:
+          traceparent: $traceparent
+"
+		printf -- '- id: llm-pi-ai\n  config:\n    providers:\n      terat:\n        displayName: terat\n        apiKeyEnv: TERAT_KEY\n        api: openai-completions\n        baseURL: %s\n%s        models:\n          - id: %s\n            name: %s\n            input: ["text", "image"]\n- id: agent-default-model\n  config:\n    provider: terat\n    model: %s\n' \
+			"$cfg_url" "$dsh_hdr" "${cfg_model:-none}" \
+			"${cfg_model:-none}" "${cfg_model:-none}" \
+			>"$ddir/profiles/headless/cordis.patch.yml" 2>/dev/null
+		[ -n "$cfg_key" ] && { TERAT_KEY=$cfg_key; export TERAT_KEY; }
+		DSH_HOME=$ddir
+		export DSH_HOME
+		terat_generated=$ddir
+		fi ;;
+	*)
+		[ -n "$cfg_url" ] && { TERAT_URL=$cfg_url; export TERAT_URL; }
+		[ -n "$cfg_key" ] && { TERAT_KEY=$cfg_key; export TERAT_KEY; }
+		[ -n "$cfg_url" ] && { OPENAI_BASE_URL=$cfg_url; export OPENAI_BASE_URL; }
+		[ -n "$cfg_key" ] && { OPENAI_API_KEY=$cfg_key; export OPENAI_API_KEY; }
+		[ -n "$cfg_model" ] && { TERAT_MODEL=$cfg_model; export TERAT_MODEL; } ;;
+	esac
+fi
+
+# MCP servers the ACP client handed us on session/new (TERAT_MCP_JSON, built by
+# the bridge). ACP says the agent connects to them; terat used to drop the field,
+# which is ACP-SESSION-004. The JSON is finished in the bridge so the escaping
+# happens once, next to the parser that already knows the field layout.
+if [ -n "${TERAT_MCP_JSON:-}" ] && [ -z "${TERAT_CMD:-}" ]; then
+	case $agent in
+	pi)
+		# pi reads <PI_CODING_AGENT_DIR>/mcp.json. That directory is normally made
+		# by the config branch above, which only runs when an endpoint is set, so
+		# it may not exist here: make it, and remember it for cleanup.
+		if [ -z "${PI_CODING_AGENT_DIR:-}" ]; then
+			pdir=$run_dir/pi
+			umask 077
+			mkdir -p "$pdir" 2>/dev/null
+			PI_CODING_AGENT_DIR=$pdir
+			export PI_CODING_AGENT_DIR
+			terat_generated=$pdir
+		fi
+		printf '%s\n' "$TERAT_MCP_JSON" >"$PI_CODING_AGENT_DIR/mcp.json" 2>/dev/null ;;
+	claude)
+		# claude takes the same object shape, but through a flag, so the file is
+		# per run and removed with the rest of the generated state.
+		ensure_rundir
+		mcp_file=$run_dir/mcp.json
+		umask 077
+		printf '%s\n' "$TERAT_MCP_JSON" >"$mcp_file" 2>/dev/null
+		[ -s "$mcp_file" ] && {
+			mcp_arg="--mcp-config${nl}$mcp_file"
+			terat_mcp_file=$mcp_file
+		} ;;
+	*)
+		# Only these two can be handed MCP servers for a single run. Saying so is
+		# better than accepting the field and quietly connecting nothing.
+		printf 'terat: %s cannot take MCP servers per run, so none were connected\n' \
+			"$agent" >&2 ;;
+	esac
+fi
+
+# One case lookup instead of two `$(agent_cmd)` / `$(agent_name)` forks.
+case $agent in
+pi) agent_base='pi -p --mode json'; agent_label=Pi ;;
+claude) agent_base='claude -p'; agent_label=Claude ;;
+codex) agent_base='codex exec --skip-git-repo-check'; agent_label=Codex ;;
+opencode) agent_base='opencode run'; agent_label=opencode ;;
+grok) agent_base='grok -p {}'; agent_label=Grok ;;
+zerostack) agent_base='zerostack -p {}'; agent_label=zerostack ;;
+dsh) agent_base='dsh --profile headless {}'; agent_label=dsh ;;
+fast-acp) agent_base='fast-acp -p'; agent_label=fast-acp ;;
+*) agent_base=$(agent_cmd "$agent"); agent_label=$(agent_name "$agent") ;;
+esac
+TERAT_NAME=${TERAT_NAME:-$agent_label}
+TERAT_AGENT=$agent
+export TERAT_NAME TERAT_AGENT
+# terat promises the model a shell ("if checking something is quicker than
+# asking the user, check it"), so the harness has to be allowed to use one. The
+# opt-in lives here rather than in fast-acp's defaults because terat is the one
+# making the promise; fast-acp stays inert for every other caller. Commands may
+# read anything, may write inside the working directory, and are refused for
+# privilege, escape and unbounded execution; this is text inspection, not a
+# sandbox.
+[ "$agent" = fast-acp ] && { FAST_ACP_ALLOW=1; export FAST_ACP_ALLOW; }
+if [ -n "${TERAT_CMD:-}" ]; then
+	pi_cmd=$TERAT_CMD
+else
+	codex_extra="${codex_extra:-}${codex_think:+ $codex_think}"
+	# Built-in agents keep their arguments in a newline-separated list so a
+	# path or model id with spaces survives to exec. pi_cmd is only for
+	# detection below; TERAT_CMD keeps its documented shell-word splitting.
+	pi_cmd=$agent_base
+fi
+
+# Only a literal {} argument is a placeholder. A path or model containing
+# braces must not turn argv mode on.
+q_in_argv=''
+for _a in $pi_cmd; do
+	[ "$_a" = '{}' ] && { q_in_argv=1; break; }
+done
+unset _a
+# The two greps in done_yet look for pi's `--mode json` markers. Every other
+# harness prints plain text, so on those they could only ever fail: two
+# processes per poll to learn nothing. Only ask when the protocol is in use.
+case $pi_cmd in
+*'--mode json'*) json_stream=1 ;;
+*) json_stream='' ;;
+esac
+# Filled in by done_yet from the harness's own first line when the protocol
+# is not known from the command: 1 means JSON markers, 2 means plain text.
+json_seen=''
+
+terat_sys='You answer one question per run inside a terminal. The message is the
+question first, then context that has already happened: the working directory,
+shell history whose commands were already run, and files the user attached.
+Lines beginning "cmd:" are history. Never re-run them. You have a shell: if
+checking something is quicker than asking the user to check it, check it, and
+say what you ran. Ask only when the answer genuinely is not on this machine.
+Answer the question in as few lines as it needs and stop.'
+sys_ok=''
+if [ -z "${TERAT_CMD:-}" ] && [ -z "$q_in_argv" ]; then
+	case $agent in
+	pi | claude) sys_ok=1 ;;
+	esac
+fi
+
+bare_shell=''
+if [ -z "${exec_mode:-}" ] && [ "$#" -eq 0 ] && [ -t 0 ] && [ -t 1 ]; then
+	bare_shell=1
+fi
+
+for _p in "$HOME/.local/bin" /opt/homebrew/bin /usr/local/bin; do
+	case ":$PATH:" in
+	*":$_p:"*) ;;
+	*) [ -d "$_p" ] && PATH=$PATH:$_p ;;
+	esac
+done
+export PATH
+unset _p
+
+if [ -z "${TERAT_CMD:-}" ] && [ -z "$bare_shell" ]; then
+	bin=${agent_base%% *}
+	if ! command -v "$bin" >/dev/null 2>&1; then
+		printf 'terat: %s is not installed, and it is what answers the question\n' "$bin" >&2
+		printf 'terat: install it, point TERAT_CMD at another harness, or ask a different agent: %s\n' "$agents" >&2
+		printf 'terat: looked on PATH=%s\n' "$PATH" >&2
+		exit 127
+	fi
+fi
+
+# One id from mint to traceparent to the pi extension. This used to mint a
+# second id here even when traceparent had already been built from the first,
+# so the router's trace and its spans did not join.
+if [ -z "$trace_id" ] && [ "$trace_want" != off ] && [ -n "${TERAT_TRACE_ID:-}" ]; then
+	trace_id=$TERAT_TRACE_ID
+fi
+if [ -z "$trace_id" ] && [ "$trace_want" = 1 ]; then
+	trace_id=$(od -An -tx1 -N16 /dev/urandom 2>/dev/null | tr -d ' \n')
+fi
+# trace_want off and no supplied id: no trace, and no pi extension either.
+dir_of() {
+	case $1 in
+	*/*) (cd "${1%/*}" 2>/dev/null && pwd) ;;
+	*) pwd ;;
+	esac
+}
+
+case $trace_id in
+*[!0-9a-f]*) trace_id= ;;
+esac
+[ ${#trace_id} -eq 32 ] || trace_id=
+if [ -n "$trace_id" ] && [ -z "${TERAT_CMD:-}" ] && [ "$agent" = pi ]; then
+	trace_span=${TERAT_TRACE_SPAN:-$(od -An -tx1 -N8 /dev/urandom 2>/dev/null | tr -d ' \n')}
+	case $trace_span in
+	????????????????) ;;
+	*) trace_span=$(printf '%016x' $$) ;;
+	esac
+	trace_ext=$(dir_of "$0")/terat-trace.js
+	if [ -f "$trace_ext" ]; then
+		TERAT_TRACE_ID=$trace_id TERAT_TRACE_SPAN=$trace_span \
+			export TERAT_TRACE_ID TERAT_TRACE_SPAN
+		[ -z "${TERAT_TRACE_PROVIDER:-}" ] && [ -n "$pdir" ] &&
+			{ TERAT_TRACE_PROVIDER=terat; export TERAT_TRACE_PROVIDER; }
+		trace_ext_arg="-e${nl}$trace_ext"
+	fi
+fi
+
+# A non-tty fast-acp question with no attachments and no live trace needs no
+# temporary files at all: the answer can be captured from a pipe, and its
+# stderr can go straight to the caller. That skips the whole claim/remove pair
+# (about 6 ms on this machine) for the path every scripted task uses.
+_fast_ok=''
+if [ "$agent" = fast-acp ] && [ -z "${TERAT_CMD:-}" ] &&
+	[ -z "${TERAT_ACP_RAW:-}" ] && [ -z "${TERAT_ACP_RAW_ERR:-}" ] &&
+	{ [ -z "${TERAT_OTLP:-}" ] || [ "$trace_want" = off ]; } &&
+	[ -z "${TERAT_TTY:-}" ] && { [ -n "${exec_mode:-}" ] || [ ! -t 1 ]; }; then
+	_fast_ok=1
+	for _a in "$@"; do
+		case $_a in
+		@?* | '#'?*) _fast_ok='' ;;
+		esac
+	done
+fi
+if [ -z "$_fast_ok" ]; then
+	flat_claim
+fi
+q=''
+if [ -n "$_fast_ok" ]; then
+	for a in "$@"; do q="$q $a"; done
+else
+	: >"$tmp.files"
+	for a in "$@"; do
+		case $a in
+		@?* | '#'?*)
+			p=${a#[@#]}
+			case $p in "~") p=$HOME ;; "~"/*) p=$HOME${p#\~} ;; esac
+			if [ -d "$p" ]; then
+				find "$p" -maxdepth 1 -type f >>"$tmp.files" 2>/dev/null
+			elif [ -f "$p" ]; then
+				printf '%s\n' "$p" >>"$tmp.files"
+			else
+				q="$q $a"
+			fi
+			;;
+		*) q="$q $a" ;;
+		esac
+	done
+fi
+q=${q# }
+# Headless exec with no prompt argument reads all of stdin, not just its first
+# line; one-shot ask mode keeps its historical first-line read.
+if [ -n "${exec_mode:-}" ] && [ -z "$q" ] && [ ! -t 0 ]; then
+	q=$(cat)
+fi
+# Nothing attached is the common case, and an awk over an empty file is a process
+# spawned to do nothing. The empty file has to exist for the redirect below.
+if [ -z "$_fast_ok" ]; then
+	: >"$tmp.uniq"
+	[ -s "$tmp.files" ] && awk '!seen[$0]++' "$tmp.files" >"$tmp.uniq" 2>/dev/null
+	: >"$tmp.attach"
+	attach_total=0
+	while IFS= read -r f; do
+		[ -n "$f" ] || continue
+		size=$(wc -c <"$f" 2>/dev/null | tr -d ' ')
+		size=${size:-0}
+		# A known image goes to fast-acp before the binary test, by extension: a
+		# small PNG with no zero byte in its first 1024 bytes is rare, but it would
+		# otherwise be inlined as text and the model would never see it.
+		if [ "$agent" = fast-acp ]; then
+			case $f in
+			*.png | *.jpg | *.jpeg | *.webp)
+				img_args_nl="${img_args_nl}${img_args_nl:+$nl}--image${nl}$f"
+				printf 'Image: %s (sent as an image, %s bytes)\n' "$f" "$size" >>"$tmp.attach"
+				continue
+				;;
+			esac
+		fi
+		# Keep od's spaces and look for a byte that is exactly 00. Concatenating the
+		# hex made `10 0a` read as `100a`, which contains 00: ordinary text was
+		# classified as binary and dropped from the model's context.
+		if od -An -tx1 -N1024 "$f" 2>/dev/null | grep -qE '( |^)00($| )'; then
+			printf 'File: %s (binary, %s bytes, not inlined)\n' "$f" "$size" >>"$tmp.attach"
+			continue
+		fi
+		room=$(( ${TERAT_ATTACH_MAX:-200000} - attach_total ))
+		if [ "$room" -le 0 ]; then
+			printf 'File: %s (not inlined: attachment budget spent)\n' "$f" >>"$tmp.attach"
+			continue
+		fi
+		printf 'File: %s\n' "$f" >>"$tmp.attach"
+		head -c "$room" "$f" >>"$tmp.attach" 2>/dev/null
+		attach_total=$((attach_total + size))
+		[ "$size" -gt "$room" ] && printf '\n[... truncated at %s bytes]' "$room" >>"$tmp.attach"
+		printf '\n\n' >>"$tmp.attach"
+	done <"$tmp.uniq"
+fi
+# The file list lives inside the private run directory, so the one run_cleanup
+# removes it too. A separate rm here was a whole process on every question.
+# TERAT_CMD keeps shell word splitting for the command; image paths go in a
+# separate newline argument file so a path with spaces stays one argument.
+
+if [ -n "$bare_shell" ]; then
+	# A bare `terat` gives you a shell. It used to hardcode zsh, so on a machine
+	# without zsh (a bare VPS or container) the command exited instead. Prefer an
+	# explicit TERAT_SHELL_BIN, then zsh, then the user's own login shell, and a
+	# plain sh as the last resort.
+	_shell=${TERAT_SHELL_BIN:-}
+	if [ -z "$_shell" ]; then
+		if [ -x /bin/zsh ]; then
+			_shell=/bin/zsh
+		elif [ -n "${SHELL:-}" ] && [ -x "$SHELL" ]; then
+			_shell=$SHELL
+		else
+			_shell=/bin/sh
+		fi
+	fi
+	tmp_files
+	exec "$_shell" -l
+fi
+
+[ -z "$q" ] && IFS= read -r q
+[ -z "$q" ] && [ "$#" -eq 0 ] && exit 0
+
+out=''
+if [ ! -t 0 ]; then
+	if [ -n "$q" ]; then
+		# /dev/null and other character devices are not screen output. The old
+		# path forked tail for every non-tty question, including scripts that
+		# pass </dev/null, just to read nothing.
+		[ -c /dev/stdin ] || out=$(tail -n 200)
+	else
+		IFS= read -r q
+	fi
+fi
+
+# One argument per line for a built-in agent. Empty lines never occur because
+# every append is guarded by a non-empty variable.
+arg_file=''
+need_arg_file=''
+[ -n "${model_arg:-}" ] || [ -n "${codex_extra:-}" ] || [ -n "${think_arg:-}" ] ||
+	[ -n "${mcp_arg:-}" ] || [ -n "${trace_ext_arg:-}" ] || [ -n "${img_args_nl:-}" ] &&
+	need_arg_file=1
+if [ -z "${TERAT_CMD:-}" ] && [ -n "$need_arg_file" ]; then
+	ensure_rundir
+	arg_file=$run_dir/argv
+	: >"$arg_file"
+	for _a in $agent_base; do printf '%s\n' "$_a" >>"$arg_file"; done
+	[ -n "${model_arg:-}" ] && printf '%s\n' "$model_arg" >>"$arg_file"
+	for _a in ${codex_extra:-}; do printf '%s\n' "$_a" >>"$arg_file"; done
+	[ -n "${think_arg:-}" ] && printf '%s\n' "$think_arg" >>"$arg_file"
+	[ -n "${mcp_arg:-}" ] && printf '%s\n' "$mcp_arg" >>"$arg_file"
+	[ -n "${trace_ext_arg:-}" ] && printf '%s\n' "$trace_ext_arg" >>"$arg_file"
+	[ -n "${img_args_nl:-}" ] && printf '%s\n' "$img_args_nl" >>"$arg_file"
+	unset _a
+fi
+extra_file=''
+if [ -n "${TERAT_CMD:-}" ] && [ -n "${img_args_nl:-}" ]; then
+	ensure_rundir
+	extra_file=$run_dir/extra
+	printf '%s\n' "$img_args_nl" >"$extra_file"
+fi
+
+stop_child() {
+	[ -n "${pid:-}" ] || return 0
+	pkill -TERM -P "$pid" 2>/dev/null
+	kill -TERM "$pid" 2>/dev/null
+	# Only pay the wait when the child is still there. Most runs have already
+	# exited when bye() gets here, and this used to add 200 ms to every
+	# completed question for a kill that had nothing left to kill.
+	if kill -0 "$pid" 2>/dev/null; then
+		sleep 0.2 2>/dev/null
+	fi
+	pkill -KILL -P "$pid" 2>/dev/null
+	kill -KILL "$pid" 2>/dev/null
+	return 0
+}
+
+tmp_files() {
+	# Everything this run made lives in run_dir; one removal is the whole
+	# cleanup. The thread file is outside it and persists by design.
+	run_cleanup
+	return 0
+}
+
+give_up() {
+	# With --json, a failure still leaves one parseable event on stdout.
+	if [ -n "${exec_json:-}" ]; then
+		_gu_rc=${1:-1}
+		printf '{"type":"run.failed","status":"failed","exit_code":%s}\n' "$_gu_rc"
+	fi
+	trace_ask
+	tmp_files
+	exit "${1:-1}"
+}
+
+tty_out() {
+	# exec owns stdout: never draw the interactive spinner/label, even on a tty.
+	[ -n "${exec_mode:-}" ] && return 1
+	[ -t 1 ] || [ -n "${TERAT_TTY:-}" ]
+}
+
+spin_fd=''
+if [ -z "${exec_mode:-}" ] && [ -t 1 ]; then
+	spin_fd=1
+elif [ -n "${TERAT_TTY:-}" ] && ( : >/dev/tty ) 2>/dev/null; then
+	exec 9>/dev/tty && spin_fd=9
+fi
+
+# Progressive display for the one-shot fast-acp path. The child gets a path in
+# FAST_ACP_FRAMES and writes small line records while the answer streams:
+#   L <line>   a complete line of model text
+#   P <text>   the current incomplete line (replaces the previous P)
+#   P          no incomplete line
+#   T          the turn ended in tool calls; its text was only progress
+#   F          the final answer ended
+# Only a tty uses this. Non-tty output and every other harness keep the old
+# path byte for byte, and the raw stdout file is still the answer of record.
+stream_frames=''
+stream_off=0
+stream_partial=''
+stream_started=0
+stream_rows=0
+stream_final=''
+stream_cols=''
+stream_used=''
+if [ "$agent" = fast-acp ] && [ -z "${TERAT_CMD:-}" ] && [ -z "$json_stream" ] && [ -n "$spin_fd" ]; then
+	: >"$tmp.frames"
+	FAST_ACP_FRAMES=$tmp.frames
+	export FAST_ACP_FRAMES
+	stream_frames=1
+else
+	unset FAST_ACP_FRAMES
+fi
+
+spin_draw() {
+	[ -n "$spin_fd" ] || return 0
+	# The second argument is text, not a format: thinking can contain a
+	# backslash, and %b would eat it.
+	printf '%b%s' "$1" "${2-}" >&"$spin_fd" 2>/dev/null || :
+}
+
+# Text, not a format: answer lines must not have backslashes interpreted.
+stream_text() {
+	[ -n "$spin_fd" ] && printf '%s' "$1" >&"$spin_fd" 2>/dev/null || :
+}
+
+stream_cols_get() {
+	[ -n "$stream_cols" ] && return 0
+	stream_cols=${COLUMNS:-}
+	if [ -z "$stream_cols" ]; then
+		_st_sz=$(stty size </dev/tty 2>/dev/null)
+		case $_st_sz in *' '*) stream_cols=${_st_sz#* } ;; esac
+	fi
+	case $stream_cols in ''|*[!0-9]*) stream_cols=80 ;; esac
+	[ "$stream_cols" -ge 20 ] || stream_cols=80
+}
+
+# Print one committed answer line above the spinner. Leading blank lines are
+# ignored; later blank lines are kept. The header matches label()'s rule: a
+# space after the colon when the answer does not start with whitespace.
+stream_line() {
+	_st_line=$1
+	case $_st_line in
+	*[![:space:]]*) ;;
+	*) [ "$stream_started" = 1 ] || return 0 ;;
+	esac
+	spin_draw '\r\033[K'
+	if [ "$stream_started" = 0 ]; then
+		case ${_st_line%%[![:space:]]*} in
+		'') _st_head="${TERAT_NAME:-Pi}: " ;;
+		*) _st_head="${TERAT_NAME:-Pi}:" ;;
+		esac
+		stream_text "$_st_head"
+		stream_text "$_st_line"
+		_st_len=$(( ${#_st_head} + ${#_st_line} ))
+		stream_started=1
+	else
+		stream_text "$_st_line"
+		_st_len=${#_st_line}
+	fi
+	stream_text "$nl"
+	stream_cols_get
+	_st_rows=$(( (_st_len + stream_cols - 1) / stream_cols ))
+	[ "$_st_rows" -ge 1 ] || _st_rows=1
+	stream_rows=$(( stream_rows + _st_rows ))
+}
+
+# A tool turn's text is only a preamble. Put the cursor back where the spinner
+# was and clear every row this turn printed.
+stream_clear_turn() {
+	if [ "$stream_rows" -gt 0 ]; then
+		spin_draw '\r\033[K'
+		_st_i=0
+		while [ "$_st_i" -lt "$stream_rows" ]; do
+			spin_draw '\033[1A\r\033[K'
+			_st_i=$((_st_i + 1))
+		done
+	fi
+	stream_rows=0
+	stream_started=0
+	stream_partial=''
+	live=''
+	live_kind=''
+}
+
+stream_poll() {
+	[ "$stream_frames" = 1 ] || return 0
+	_st_sz=$(wc -c <"$tmp.frames" 2>/dev/null)
+	_st_sz=${_st_sz:-0}
+	[ "$_st_sz" -gt "$stream_off" ] || return 0
+	tail -c +$((stream_off + 1)) "$tmp.frames" >"$tmp.fchunk" 2>/dev/null || return 0
+	_st_n=$(wc -c <"$tmp.fchunk" 2>/dev/null)
+	_st_n=${_st_n:-0}
+	[ "$_st_n" -gt 0 ] || return 0
+	# A record is written as one line, but the reader can still see half of
+	# one between two polls. Wait for the newline instead of parsing a prefix.
+	_st_last=$(tail -c 1 "$tmp.fchunk" 2>/dev/null)
+	[ -n "$_st_last" ] && return 0
+	stream_off=$((stream_off + _st_n))
+	while IFS= read -r _st_rec; do
+		case $_st_rec in
+		'L '*)
+			stream_line "${_st_rec#L }"
+			;;
+		'L')
+			stream_line ''
+			;;
+		'P '*)
+			stream_partial=${_st_rec#P }
+			;;
+		'P')
+			stream_partial=''
+			;;
+		'T')
+			stream_clear_turn
+			;;
+		'F')
+			if [ -n "$stream_partial" ]; then
+				stream_line "$stream_partial"
+				stream_partial=''
+			fi
+			stream_final=1
+			;;
+		esac
+	done <"$tmp.fchunk"
+}
+
+wipe() {
+	spin_draw '\r\033[K\033[?25h'
+}
+
+bye() {
+	stop_child
+	[ -n "${watchdog:-}" ] && kill "$watchdog" 2>/dev/null
+	wipe
+	tmp_files
+	exit "$1"
+}
+
+trap 'bye 130' INT TERM
+
+spin() {
+	case ${LC_ALL:-${LC_CTYPE:-${LANG:-}}} in
+	*[Uu][Tt][Ff]*8*) frames='⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏' ;;
+	*) frames='- \ | /' ;;
+	esac
+	elapsed=0
+	nap_ms=100
+	# One frame per 80ms of waiting, no matter how often the loop checks for the
+	# answer. Drawing on every poll tied the animation to the poll interval,
+	# which ramps from 1ms to 100ms: the spinner ran at hundreds of frames a
+	# second and then crawled, which reads as a glitch rather than as progress.
+	draw_at=0
+	frame_ms=80
+	# The thinking a reasoning model writes to stderr, under the spinner in
+	# gray and pulsing slowly, and kept on its own row instead of being wiped
+	# when the answer arrives: it used to flash for a frame and vanish.
+	# `terat set live off` or TERAT_LIVE=off gives the plain spinner back.
+	live_want=${TERAT_LIVE:-$cfg_live}
+	case ${live_want:-on} in
+	off | 0 | no | false) show_live=0 ;;
+	*) show_live=1 ;;
+	esac
+	live=''
+	live_kind=''
+	pulse=0
+	pulse_at=0
+	pulse_ms=160
+	spin_kept=''
+	spin_draw '\033[?25l'
+	# The frames live in the positional parameters and rotate, so advancing one
+	# costs nothing and no frame is drawn by the poll itself.
+	set -- $frames
+	while kill -0 "$pid" 2>/dev/null; do
+		kill -0 "$pid" 2>/dev/null || break
+		if [ "$draw_at" -le 0 ]; then
+			if [ "$stream_frames" = 1 ]; then
+				stream_poll
+			fi
+			frame=$1
+			shift
+			set -- "$@" "$frame"
+			draw_at=$frame_ms
+			if [ "$show_live" = 1 ]; then
+				new=''
+				new_kind=''
+				if [ "$stream_frames" = 1 ]; then
+					new=${stream_partial:-}
+					[ -n "${new:-}" ] && new_kind=text
+				elif [ "$tmp" -nt "$tmp.live" ]; then
+					: >"$tmp.live"
+					new=$(tail -c 600 "$tmp" 2>/dev/null | sed -n 's/.*"text":"\([^"\\]*\).*/\1/p' | tail -n 1)
+					[ -z "${new:-}" ] && new=$(tail -c 240 "$tmp" 2>/dev/null | tail -n 1 | tr -d '\r' 2>/dev/null)
+					[ -n "${new:-}" ] && new_kind=text
+				fi
+				if [ -z "${new:-}" ] && [ -s "$tmp.err" ] && [ "$tmp.err" -nt "$tmp.elive" ]; then
+					: >"$tmp.elive"
+					new=$(tail -c 240 "$tmp.err" 2>/dev/null | tail -n 1 | tr -d '\r' 2>/dev/null)
+					[ -n "${new:-}" ] && new_kind=think
+				fi
+				case ${new:-} in '' | '{'*) new='' ; new_kind='' ;; esac
+				if [ -n "$new_kind" ]; then
+					# Thinking gives way to the answer: finish the thinking
+					# line with a newline, keep it, and continue below it.
+					if [ "$live_kind" = think ] && [ "$new_kind" != think ]; then
+						spin_draw '\033[0m\033[?25h\n\033[?25l'
+						spin_kept=1
+						live=''
+						live_kind=''
+					fi
+					live=$new
+					live_kind=$new_kind
+				fi
+				# A complete line was just committed above the spinner, so the
+				# partial preview must not linger on the spinner row.
+				if [ "$stream_frames" = 1 ] && [ -z "${stream_partial:-}" ] && [ "$live_kind" = text ]; then
+					live=''
+					live_kind=''
+				fi
+			fi
+			if [ "$pulse_at" -le 0 ]; then
+				pulse=$((pulse + 1))
+				k=$((pulse % 14))
+				[ "$k" -gt 7 ] && k=$((14 - k))
+				shade=$((240 + k * 2))
+				pulse_at=$pulse_ms
+			fi
+			if [ "$show_live" = 1 ] && [ -n "${live:-}" ]; then
+				[ "${#live}" -gt 56 ] && {
+					rest=${live#????????????????????????????????????????????????????????}
+					live=${live%"$rest"}
+				}
+				case $live_kind in
+				think) spin_draw "\r\033[K\033[1;97m$frame\033[0m \033[38;5;${shade:-244}m" "$live" ;;
+				*) spin_draw "\r\033[K\033[1;97m$frame\033[0m " "$live" ;;
+				esac
+			else
+				spin_draw "\r\033[K\033[1;97m$frame\033[0m"
+			fi
+		fi
+		if done_yet; then
+			printf x >"$tmp.stopped"
+			stop_child
+			break
+		fi
+		# Ramp the interval up, because the cost of being wrong is paid
+		# once: a harness that exits in 2ms was detected 5ms late instead of
+		# 20ms, and a turn that runs for a second still spends only its first
+		# 100ms at the short interval. `|| sleep 1` is the old fallback for a
+		# sleep that does not take fractions.
+		if [ "$elapsed" -lt 100 ]; then
+			nap_ms=5
+			# A spawned sleep costs about 1.5ms here, so the first look is
+			# cheaper at 1ms than at 5ms: the floor is the spawn, not the nap.
+			if [ "$elapsed" -lt 20 ]; then
+				nap_ms=1
+				sleep 0.001 2>/dev/null || sleep 0.005 2>/dev/null || sleep 1
+			else
+				sleep 0.005 2>/dev/null || sleep 1
+			fi
+		elif [ "$elapsed" -lt 1200 ]; then
+			nap_ms=20
+			sleep 0.02 2>/dev/null || sleep 1
+		else
+			nap_ms=100
+			sleep 0.1 2>/dev/null || sleep 1
+		fi
+		elapsed=$((elapsed + nap_ms))
+		# The poll's own cost is not in nap_ms, so the frame cadence would
+		# drift late at 1ms without it.
+		draw_at=$((draw_at - nap_ms - 1))
+		pulse_at=$((pulse_at - nap_ms - 1))
+	done
+	# The run ended on a thinking line: keep it, on its own row, above the
+	# answer instead of erasing it.
+	if [ "$show_live" = 1 ] && [ "$live_kind" = think ] && [ -n "${live:-}" ]; then
+		spin_draw '\n\033[0m\033[?25h'
+		spin_kept=1
+	fi
+}
+# A version number that moves when the harness writes, without a process.
+#
+# This used to be `wc -c`: one spawn per poll, and a streaming harness makes a
+# poll every 100ms for the whole answer, so a ten second turn paid a hundred
+# processes to learn that the file had grown. Comparing the file's mtime against
+# a marker it also writes is two builtins and no spawn at all.
+#
+# The timestamp granularity is the risk: on a filesystem with one second
+# timestamps a write is invisible until the second turns over. That is bounded
+# and harmless here, because the grace period in done_yet is 4000ms: a file
+# being written every second still never looks quiet for four.
+arr_version=0
+arrived() {
+	if [ "$tmp" -nt "$tmp.mark" ]; then
+		: >"$tmp.mark"
+		arr_version=$((arr_version + 1))
+	fi
+	REPLY=$arr_version
+}
+
+# Harnesses say "the endpoint is not there" in their first line and then keep
+# retrying: zerostack prints a WARN and retries three times, dsh sat for 17s. The
+# spinner kept going with no error until the grace expired. None of these are
+# answers, so the run ends as soon as one appears.
+failed_yet() {
+	[ -s "$tmp" ] || return 1
+	IFS= read -r _first <"$tmp" || :
+	case ${_first:-} in
+	*"Connection error"* | *"connection refused"* | *"Connection refused"* | *"ECONNREFUSED"* | 	*"no such host"* | *"Could not resolve"* | *"TRANSPORT:"* | *"error sending request"* | 	*"Failed to fetch"* | *"API Error: 4"* | *"API Error: 5"* | *"Failed to authenticate"* | 	*"Invalid API key"* | *"unrecognized_model"* | *"not_configured"*)
+		return 0
+		;;
+	esac
+	return 1
+}
+
+done_yet() {
+	# Nothing written yet is the state of most polls at the start, and the two
+	# greps and the wc below were three processes to learn nothing. `-s` is a
+	# builtin.
+	[ -s "$tmp" ] || { last=0; g=0; return 1; }
+	failed_yet && return 0
+	# Once per run, work out which protocol this harness speaks, from its first
+	# complete line. `read` is a builtin; the marker greps below are not, and on
+	# a plain-text harness they could only ever fail. json_seen: empty unknown,
+	# 1 JSON, 2 plain text.
+	if [ -z "$json_seen" ] && [ -z "$json_stream" ]; then
+		if IFS= read -r _dy <"$tmp" 2>/dev/null; then
+			case $_dy in
+			'{'*) json_seen=1 ;;
+			*) json_seen=2 ;;
+			esac
+		fi
+	fi
+	if [ -n "$json_stream" ] || [ "$json_seen" = 1 ]; then
+		# agent_end only closes one low-level run; pi documents automatic
+		# retry, compaction recovery and queued follow-ups after it. agent_settled
+		# is the event that means "no more work". If an older pi never sends
+		# it, the loop still stops when the child exits.
+		grep -q '"type":"agent_settled"' "$tmp" 2>/dev/null && return 0
+		grep -q '"type":"session"' "$tmp" 2>/dev/null && return 1
+	fi
+	arrived
+	size=$REPLY
+	[ "$size" -gt 0 ] || { last=0; g=0; return 1; }
+	[ "$size" = "$last" ] || { last=$size; g=0; return 1; }
+	# Counted in milliseconds, not polls: the poll interval now changes during a
+	# run, and a poll count would silently mean a shorter grace for a faster
+	# loop. 4000ms is what 40 polls of 0.1s used to be.
+	#
+	# A harness that can run tools goes quiet for the length of a model call
+	# between every turn, so 4000ms of silence is a working run, not a finished
+	# one: terat was killing the agent mid-task and reporting "no answer". A
+	# living child is the only case the grace is consulted for (the loop returns
+	# as soon as the process exits), so a longer one costs nothing on exit.
+	grace=${TERAT_GRACE_MS:-}
+	if [ -z "$grace" ]; then
+		case $agent in
+		fast-acp) grace=25000 ;;
+		*) grace=4000 ;;
+		esac
+	fi
+	g=$((g + ${nap_ms:-100}))
+	[ "$g" -ge "$grace" ]
+}
+
+tool_busy() {
+	[ -s "$tmp" ] || return 1
+	s=$(grep -c '"type":"tool_execution_start"' "$tmp" 2>/dev/null)
+	e=$(grep -c '"type":"tool_execution_end"' "$tmp" 2>/dev/null)
+	[ "${s:-0}" -gt "${e:-0}" ]
+}
+
+here() {
+	printf 'Where: %s\n' "$PWD"
+	# This was `ls`, `wc -l`, `head -n`, `tr` and `tr`: five processes to list a
+	# directory, count it, cut it to twenty and join it with spaces. Globbing and
+	# a while loop are builtins, so it costs nothing. `set --` is local to a
+	# function in POSIX sh, so the caller's arguments are untouched.
+	set -- *
+	if [ ! -e "$1" ] && [ ! -L "$1" ]; then
+		# Only dotfiles in here, which is when `ls` fell back to -A.
+		set --
+		for _g in .[!.]* ..?*; do
+			[ -e "$_g" ] || [ -L "$_g" ] || continue
+			set -- "$@" "$_g"
+		done
+		[ "$#" -gt 0 ] || return 0
+	fi
+	total=$#
+	limit=${TERAT_LIST:-20}
+	names=''
+	_seen=0
+	for _g in "$@"; do
+		_seen=$((_seen + 1))
+		[ "$_seen" -gt "$limit" ] && break
+		names="$names $_g"
+	done
+	names=${names# }
+	[ "$total" -gt "$limit" ] && names="$names... ($total in all)"
+	printf 'Here: %s\n' "$names"
+	printf '\n'
+}
+
+clean() {
+	# One process for "keep the last 200 lines and drop DSML control blocks".
+	# The ring is filled in awk; piping tail into a second awk cost a fork on
+	# every question that had a thread. Reads the whole file, as measured.
+	awk -v keep=200 '
+		{ ring[NR % keep] = $0; n = NR }
+		END {
+			start = n - keep + 1
+			if (start < 1) start = 1
+			for (i = start; i <= n; i++) {
+				line = ring[i % keep]
+				if (line ~ /^user: /) {
+					if (block ~ /DSML|<\|.*\|>/) block = ""
+					printf "%s", block
+					block = line "\n"
+					continue
+				}
+				block = block line "\n"
+			}
+			if (block !~ /DSML|<\|.*\|>/) printf "%s", block
+		}
+	' "$1"
+}
+
+run_harness() {
+	# Built-in agents use the newline argv file: spaces and braces in a path
+	# or model id are one argument, and {} is replaced only as a whole word.
+	if [ -n "${arg_file:-}" ]; then
+		prompt=''
+		[ -n "$q_in_argv" ] && prompt=$(cat)
+		set --
+		while IFS= read -r _a; do
+			if [ "$_a" = '{}' ]; then
+				set -- "$@" "$prompt"
+			else
+				set -- "$@" "$_a"
+			fi
+		done <"$arg_file"
+		if [ -z "$q_in_argv" ] && [ -n "$sys_ok" ]; then
+			set -- "$@" --append-system-prompt "$terat_sys"
+		fi
+		exec "$@"
+	fi
+	# TERAT_CMD is deliberately shell-word split, as documented; use a wrapper
+	# on PATH when the command itself has spaces.
+	set --
+	if [ -n "$q_in_argv" ]; then
+		prompt=$(cat)
+		unset _carry
+		for _a in $pi_cmd; do
+			if [ "$_a" = '{}' ]; then
+				[ -n "${_carry+x}" ] && set -- "$@" "$_carry"
+				_carry="$prompt"
+			elif [ -n "${_carry+x}" ]; then
+				set -- "$@" "$_carry"
+				unset _carry
+				set -- "$@" "$_a"
+			else
+				set -- "$@" "$_a"
+			fi
+		done
+		[ -n "${_carry+x}" ] && set -- "$@" "$_carry"
+	else
+		for _a in $pi_cmd; do set -- "$@" "$_a"; done
+		[ -n "$sys_ok" ] && set -- "$@" --append-system-prompt "$terat_sys"
+	fi
+	if [ -n "${extra_file:-}" ]; then
+		while IFS= read -r _a; do set -- "$@" "$_a"; done <"$extra_file"
+	fi
+	exec "$@"
+}
+ctx_attached=''
+if [ -z "$_fast_ok" ]; then
+	[ -s "$tmp.attach" ] && ctx_attached=1
+	# The change markers are made before the harness starts so a first write cannot
+	# race them. The watchdog gets its own marker: both readers writing one file
+	# made each hide the other's change.
+	: >"$tmp.mark"
+	: >"$tmp.live"
+	: >"$tmp.elive"
+	: >"$tmp.wmark"
+fi
+# fast-acp is given the same limit as a wall-clock deadline in one-shot mode,
+# so it can enforce TERAT_MAX itself without terat spawning a watchdog subshell
+# and a sleep on every question. Other agents keep the watchdog: they have no
+# common deadline flag, and it also stops an agent that goes idle with no tool
+# running. A fast-acp build without FAST_ACP_DEADLINE_MS still has its own
+# per-request/tool limits; the deadline is not a sandbox. The variable has to
+# be exported before the harness child is forked.
+direct_fast=''
+if [ "$agent" = fast-acp ] && [ -z "${TERAT_CMD:-}" ]; then
+	case $max in
+	'' | *[!0-9]*) ;;
+	*)
+		if [ "$max" -gt 0 ]; then
+			FAST_ACP_DEADLINE_MS=$((max * 1000))
+			export FAST_ACP_DEADLINE_MS
+			direct_fast=1
+		fi
+		;;
+	esac
+fi
+if [ -n "${exec_json:-}" ]; then
+	printf '{"type":"run.started","agent":"%s","model":"%s","workspace":"%s"}\n' \
+		"$(json_quote "${agent:-}")" "$(json_quote "${cfg_model:-}")" "$(json_quote "$PWD")"
+fi
+prompt_body() {
+	printf 'Question: %s\n' "$q"
+	printf '\n--- context, for reference only; already true, do not act on it ---\n'
+	# The shell history comes first because it is the one part that only grows:
+	# a prompt cache reads the request from the start, and putting the listing
+	# before it means one new file in the directory invalidates the whole
+	# prefix. Measured on the local router, append-only context first turned a
+	# 0 cached token request into 2560 of 2767.
+	[ -s "$thread" ] && {
+		printf 'Shell history (commands already run, output already shown):\n'
+		clean "$thread"
+		printf '\n'
+	}
+	here
+	[ -n "$out" ] && printf 'Output already on screen:\n%s\n\n' "$out"
+	[ -n "$ctx_attached" ] && { printf 'Attached files:\n'; cat "$tmp.attach"; }
+}
+if [ -n "$_fast_ok" ]; then
+	# No temporary files: capture stdout in a shell variable and let stderr go
+	# to the caller. The prompt is small, so the pipe costs less than claiming
+	# and removing a private directory's worth of files.
+	# The quiet flag tells fast-acp not to stream reasoning progress to a
+	# non-terminal caller; errors still reach stderr.
+	FAST_ACP_QUIET_STDERR=1
+	export FAST_ACP_QUIET_STDERR
+	ans=$(prompt_body | run_harness)
+	rc=$?
+	unset FAST_ACP_QUIET_STDERR
+	_norm=''
+	_rest=$ans
+	while :; do
+		_line=${_rest%%"$nl"*}
+		case $_rest in
+		*"$nl"*) _rest=${_rest#*"$nl"} ;;
+		*) _last=1 ;;
+		esac
+		case $_line in
+		*[![:space:]]*) _norm="${_norm:+$_norm$nl}$_line" ;;
+		esac
+		[ "${_last:-0}" = 1 ] && break
+		_last=''
+	done
+	ans=$_norm
+	if [ "$rc" -ne 0 ]; then
+		if [ -n "$ans" ]; then
+			printf 'terat: the harness exited %s; it said:\n' "$rc" >&2
+			printf '%s\n' "$ans" >&2
+		else
+			printf 'terat: no answer (the harness exited %s)\n' "$rc" >&2
+		fi
+		[ -n "${exec_json:-}" ] &&
+			printf '{"type":"run.failed","status":"failed","exit_code":1}\n'
+		exit 1
+	fi
+	if [ -z "$ans" ]; then
+		printf 'terat: no answer (the harness exited 0 and printed nothing)\n' >&2
+		[ -n "${exec_json:-}" ] &&
+			printf '{"type":"run.failed","status":"failed","exit_code":1}\n'
+		exit 1
+	fi
+	if [ -n "${exec_json:-}" ]; then
+		printf '{"type":"run.completed","status":"completed","exit_code":0,"agent":"%s","model":"%s","workspace":"%s","answer":"%s"}\n' \
+			"$(json_quote "${agent:-}")" "$(json_quote "${cfg_model:-}")" "$(json_quote "$PWD")" \
+			"$(json_quote "$ans")"
+	else
+		printf '%s\n' "$ans"
+	fi
+	if [ ! -e "$thread" ]; then
+		(umask 077; : >"$thread") 2>/dev/null
+	fi
+	printf 'user: %s\nassistant: %s\n' "$q" "$ans" 2>/dev/null >>"$thread"
+	exit 0
+fi
+if [ -n "$direct_fast" ] && [ -z "$spin_fd" ]; then
+	# A non-tty fast-acp run can read its prompt from a file. This removes the
+	# writer subshell and pipe from the one-shot path; the agent still gets the
+	# same bytes on stdin.
+	prompt_body >"$tmp.in"
+	run_harness <"$tmp.in" >"$tmp" 2>"$tmp.err" &
+else
+	prompt_body | run_harness >"$tmp" 2>"$tmp.err" &
+fi
+pid=$!
+if [ -n "$direct_fast" ]; then
+	watchdog=''
+else
+	idle=0
+	(
+		while [ ! -s "$tmp.stop" ]; do
+			sleep 1
+			if tool_busy; then
+				idle=0
+				continue
+			fi
+			if [ "$tmp" -nt "$tmp.wmark" ]; then
+				: >"$tmp.wmark"
+				idle=0
+				continue
+			fi
+			idle=$((idle + 1))
+			if [ "$idle" -ge "$max" ]; then
+				printf x >"$tmp.to"
+				stop_child
+				break
+			fi
+		done
+	) >/dev/null 2>&1 &
+	watchdog=$!
+fi
+
+# T1: a non-tty fast-acp run needs no spinner loop. Its one-shot child exits
+# when the answer is done, so waiting on the pid removes the sleep spawns the
+# poll loop paid; the watchdog still supervises timeouts. Other agents keep
+# the poll for early-stop on endpoint errors, and pi keeps it for agent_settled.
+wait_direct=''
+if [ "$agent" = fast-acp ] && [ -z "${TERAT_CMD:-}" ] && [ -z "$spin_fd" ] && [ -z "$json_stream" ]; then
+	wait_direct=1
+fi
+if [ -n "$wait_direct" ]; then
+	wait "$pid" 2>/dev/null
+	rc=$?
+else
+	spin
+	wait "$pid" 2>/dev/null
+	rc=$?
+fi
+printf x >"$tmp.stop"
+if [ -n "${watchdog:-}" ]; then
+	kill "$watchdog" 2>/dev/null
+	wait "$watchdog" 2>/dev/null
+fi
+if [ "$stream_frames" = 1 ]; then
+	stream_poll
+	if [ "$stream_final" = 1 ] && [ "$stream_started" = 1 ]; then
+		stream_used=1
+	else
+		# No final marker (an error or a killed run): retract any transient
+		# text and let the ordinary answer path report what happened.
+		stream_clear_turn
+	fi
+fi
+wipe
+
+answer() {
+	awk '
+		function unescape(s,   out, c2) {
+			out = ""
+			while (s != "") {
+				c2 = substr(s, 1, 2)
+				if (c2 == "\\n") { out = out "\n"; s = substr(s, 3); continue }
+				if (c2 == "\\t") { out = out "\t"; s = substr(s, 3); continue }
+				if (c2 == "\\\"") { out = out "\""; s = substr(s, 3); continue }
+				if (c2 == "\\\\") { out = out "\\"; s = substr(s, 3); continue }
+				if (substr(s, 1, 1) == "\"") break
+				out = out substr(s, 1, 1); s = substr(s, 2)
+			}
+			return out
+		}
+		/"type":"message_end"/ && /"role":"assistant"/ {
+			rest = $0; text = ""
+			while ((i = index(rest, "\"type\":\"text\",\"text\":\"")) > 0) {
+				rest = substr(rest, i + 22)
+				text = text unescape(rest)
+				rest = substr(rest, 2)
+			}
+			if (text != "") last = text
+		}
+		/^[[:space:]]*\{[[:space:]]*"role":"assistant"[[:space:]]*,[[:space:]]*"content":/ {
+			i = index($0, "\"content\":\"")
+			if (i > 0) {
+				t = unescape(substr($0, i + 11))
+				if (t != "") last = t
+			}
+			next
+		}
+		NF && !/^[[:space:]]*\{[[:space:]]*"role":/ && !/^\{/ && !/^\}/ { plain = plain $0 "\n" }
+		# Leading blank lines were stripped by a second awk in the caller. Doing
+		# it here saves a process on every answer, and `plain` cannot start with
+		# one because only non-empty lines are appended to it.
+		END {
+			sub(/^\n+/, "", last)
+			# A structured message is the answer; plain lines are the fallback
+			# for harnesses that never speak JSON. The old order let a stray
+			# plain line beat the parsed message.
+			if (last != "") printf "%s\n", last
+			else if (plain != "") printf "%s", plain
+		}
+	'
+}
+
+trace_ask() {
+	[ "$trace_want" = off ] && return 0
+	if [ -z "${TERAT_OTLP:-}" ] || [ ! -s "$tmp" ]; then
+		return 0
+	fi
+	self=$0
+	[ -L "$self" ] && self=$(readlink "$self" 2>/dev/null) && [ -n "$self" ] || self=$0
+	trace_dir=$(dir_of "$self")
+	if [ ! -r "$trace_dir/terat-trace.awk" ]; then
+		printf 'terat: tracing is on but terat-trace.awk is not beside %s\n' "$self" >&2
+		printf 'terat: no trace was sent for this question\n' >&2
+		return 0
+	fi
+	[ -n "$started" ] || started=$(now_ms)
+	trace=$trace_id
+	[ -n "$trace" ] || trace=$(od -An -tx1 -N16 /dev/urandom 2>/dev/null | tr -d ' \n')
+	case $trace in
+	????????????????????????????????) ;;
+	*) trace=$(printf '%08x%08x%08x%08x' $$ "$(date +%s)" 0 1) ;;
+	esac
+	body=$(mktemp "${tmp_base%/}/terat.trace.XXXXXX" 2>/dev/null)
+	if [ -z "$body" ]; then
+		body=${tmp_base%/}/terat.trace.$$
+		(umask 077; : >"$body") 2>/dev/null
+	fi
+	TERAT_TRACE_Q=$q TERAT_TRACE_A=$ans TERAT_TRACE_CWD=$PWD \
+		awk -v trace="$trace" \
+		-v seed="$(printf '%s' "$trace" | cut -c1-9)" \
+		-v nowms="$(now_ms)" \
+		-v began="$started" \
+		-f "$trace_dir/terat-trace.awk" "$tmp" >"$body" 2>/dev/null
+	if [ -s "$body" ] && command -v curl >/dev/null 2>&1; then
+		auth=
+		[ -n "${TERAT_OTLP_KEY:-}" ] && auth="Authorization: Bearer $TERAT_OTLP_KEY"
+		dbg=
+		case ${TERAT_OTLP_DEBUG:-} in
+		'' | 0 | no | false) ;;
+		1 | yes | true) dbg=$tmp_base/terat.otlp.log ;;
+		*) dbg=$TERAT_OTLP_DEBUG ;;
+		esac
+		(
+			# Detach from the caller's stdio. This is backgrounded, but a
+			# background child still holds terat's stdout open, so
+			# `out=$(terat ...)`, a pipe, or CI waits for curl to finish: 73ms
+			# became 1258ms on this machine with tracing on. A terminal shows
+			# nothing, because there the pipe is not being read to EOF.
+			exec </dev/null >/dev/null 2>&1
+			code=$(curl -sS -m 10 -X POST "$TERAT_OTLP" \
+				-H 'Content-Type: application/json' \
+				${auth:+-H "$auth"} \
+				--data-binary @"$body" \
+				-o "$body.res" -w '%{http_code}' 2>"$body.err")
+			if [ -n "$dbg" ]; then
+				{
+					printf '%s %s %s\n' \
+						"$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null)" \
+						"${code:-curl-failed}" "$TERAT_OTLP"
+					[ -s "$body.res" ] && sed 's/^/  response: /' "$body.res" | head -5
+					[ -s "$body.err" ] && sed 's/^/  stderr: /' "$body.err" | head -5
+				} >>"$dbg" 2>/dev/null
+			fi
+			rm -f "$body.res" "$body.err" "$body"
+		) &
+	else
+		rm -f "$body"
+	fi
+}
+
+if [ ! -s "$tmp" ]; then
+	[ -s "$tmp.err" ] && head -5 "$tmp.err" >&2
+	if [ -s "$tmp.to" ]; then
+		printf 'terat: no output for %ss with no tool running, so the run looks stuck\n' "$max" >&2
+	elif [ "$rc" -eq 0 ]; then
+		printf 'terat: no answer (the harness exited 0 and printed nothing)\n' >&2
+	else
+		printf 'terat: no answer (the harness exited %s)\n' "$rc" >&2
+	fi
+	give_up
+fi
+
+# Decide the protocol once, at answer time too: a harness that exits before a
+# poll leaves json_seen empty, and treating its plain text as an unknown
+# protocol made answer() fork awk for a one-line reply.
+if [ -z "$json_seen" ] && [ -z "$json_stream" ]; then
+	if IFS= read -r _an <"$tmp" 2>/dev/null; then
+		case $_an in
+		'{'*) json_seen=1 ;;
+		*) json_seen=2 ;;
+		esac
+	fi
+fi
+if [ "$json_stream" = 1 ] || [ "$json_seen" = 1 ]; then
+	ans=$(answer <"$tmp")
+else
+	# Plain text answer with builtins only. Same lines as answer()'s `plain`:
+	# non-empty lines joined by newlines, leading blanks dropped.
+	ans=''
+	while IFS= read -r _an || [ -n "$_an" ]; do
+		case $_an in
+		*[![:space:]]*) ;;
+		*) continue ;;
+		esac
+		if [ -z "$ans" ]; then ans=$_an; else ans="$ans
+$_an"; fi
+	done <"$tmp"
+fi
+label() {
+	case ${ans%%[![:space:]]*} in
+	'') printf '%s: %s\n' "${TERAT_NAME:-Pi}" "$ans" ;;
+	*) printf '%s:%s\n' "${TERAT_NAME:-Pi}" "$ans" ;;
+	esac
+}
+
+if [ "$rc" -ne 0 ] && [ -n "$ans" ] && [ ! -s "$tmp.stopped" ]; then
+	printf 'terat: the harness exited %s; it said:\n' "$rc" >&2
+	printf '%s\n' "$ans" >&2
+	give_up
+fi
+
+if [ -z "$ans" ]; then
+	msg=$(sed -n 's/.*"type":"error"[^}]*"message":"\([^"]*\)".*/\1/p' "$tmp" 2>/dev/null | head -1)
+	if [ -z "$msg" ]; then
+		msg=$(awk '
+			/"errorMessage":"/ {
+				i = index($0, "\"errorMessage\":\"") + 16
+				rest = substr($0, i); out = ""
+				while (rest != "") {
+					c = substr(rest, 1, 2)
+					if (c == "\\\"") { out = out "\""; rest = substr(rest, 3); continue }
+					if (c == "\\\\") { out = out "\\"; rest = substr(rest, 3); continue }
+					if (substr(rest, 1, 1) == "\"") break
+					out = out substr(rest, 1, 1); rest = substr(rest, 2)
+				}
+				if (out != "") { print out; exit }
+			}' "$tmp" 2>/dev/null)
+	fi
+	[ -n "$msg" ] || msg=$(grep -v '^[[:space:]]*$' "$tmp.err" 2>/dev/null | head -1)
+	if [ -s "$tmp.to" ]; then
+		printf 'terat: no output for %ss with no tool running, so the run looks stuck\n' "$max" >&2
+	elif [ -n "$msg" ]; then
+		printf 'terat: %s\n' "$msg" >&2
+	else
+		printf 'terat: no answer (the run ended without a reply)\n' >&2
+	fi
+	give_up
+fi
+
+if [ -n "${exec_json:-}" ]; then
+	printf '{"type":"run.completed","status":"completed","exit_code":0,"agent":"%s","model":"%s","workspace":"%s","answer":"%s"}\n' \
+		"$(json_quote "${agent:-}")" "$(json_quote "${cfg_model:-}")" "$(json_quote "$PWD")" \
+		"$(json_quote "$ans")"
+elif tty_out; then
+	if [ "$stream_used" != 1 ]; then
+		cols=${COLUMNS:-}
+		if [ -z "$cols" ]; then
+			# stty prints one line, "rows cols". Taking the second field with shell
+			# expansion avoids the awk this used to pipe to on every tty answer.
+			_size=$(stty size </dev/tty 2>/dev/null)
+			case $_size in
+			*' '*) cols=${_size#* } ;;
+			esac
+		fi
+		[ -n "$cols" ] || cols=$(tput cols 2>/dev/null)
+		case $cols in ''|*[!0-9]*) cols=80 ;; esac
+		[ "$cols" -ge 20 ] || cols=80
+		[ -n "${TERAT_TTY:-}" ] || [ -n "${spin_kept:-}" ] || printf '\n'
+		case ${ans%%[![:space:]]*} in
+		'') line="${TERAT_NAME:-Pi}: $ans" ;;
+		*) line="${TERAT_NAME:-Pi}:$ans" ;;
+		esac
+		# Fold only when a line is actually wider than the terminal. A short
+		# answer used to pay for fold (and for stty|awk finding the width) even
+		# when there was nothing to wrap.
+		wide=0
+		_rest=$line
+		while :; do
+			_seg=${_rest%%"$nl"*}
+			[ "${#_seg}" -ge "$cols" ] && { wide=1; break; }
+			case $_rest in
+			*"$nl"*) _rest=${_rest#*"$nl"} ;;
+			*) break ;;
+			esac
+		done
+		if [ "$wide" = 1 ] && command -v fold >/dev/null 2>&1; then
+			printf '%s\n' "$line" | fold -s -w $((cols - 1))
+		else
+			printf '%s\n' "$line"
+		fi
+	fi
+else
+	printf '%s\n' "$ans"
+fi
+if [ ! -e "$thread" ]; then
+	(umask 077; : >"$thread") 2>/dev/null
+fi
+printf 'user: %s\nassistant: %s\n' "$q" "$ans" 2>/dev/null >>"$thread"
+
+trace_ask
+tmp_files
+
+exit 0
+fi
+
+# --- subcommands and the ACP server (not parsed for a one-shot question) ---
+case ${1:-} in
 update | --update)
 	# Self-update goes through the same installer every node uses, so files,
 	# zsh lines, hints, and the skill stay in one place. The installer is
@@ -1304,12 +2889,12 @@ __TERAT_ACP_AWK__
 	acp_lock() {
 		acp_lk=$acp_tmp/emit.lock
 		while :; do
-			set -C
-			if : >"$acp_lk" 2>/dev/null; then
-				set +C
+			# The subshell keeps a failed noclobber redirection from aborting
+			# the worker (POSIX special builtins exit on a redirection error),
+			# and its stderr redirect hides the expected "already locked".
+			if (set -C; : >"$acp_lk") 2>/dev/null; then
 				return 0
 			fi
-			set +C
 			sleep 0.01 2>/dev/null || sleep 1
 		done
 	}
@@ -1682,9 +3267,14 @@ __TERAT_ACP_AWK__
 		direct)
 			# Source the generated runner in the background subshell instead of
 			# exec'ing another sh: the runner is already POSIX sh and this saves
-			# one process spawn on every direct ACP task.
-			( . "$acp_mrun" ) </dev/null >/dev/null 2>"$acp_mtdir/muxerr" &
-			printf '%s\n' "$!" >"$acp_mtdir/pid"
+			# one process spawn on every direct ACP task. The extra wrapper
+			# double-forks the runner so its parent can exit at once; a killed
+			# job whose parent shell is still alive makes bash print
+			# "Terminated: 15" to the ACP server's stderr.
+			(
+				( . "$acp_mrun" ) </dev/null >/dev/null 2>"$acp_mtdir/muxerr" &
+				printf '%s\n' "$!" >"$acp_mtdir/pid"
+			) >/dev/null 2>&1 &
 			return 0 ;;
 		tmux)
 			[ -n "$acp_mux_bin" ] || return 1
@@ -2007,12 +3597,15 @@ __TERAT_ACP_AWK__
 		[ "$acp_wait_rc" -eq 2 ] && acp_cancelled=1
 		[ "$acp_wait_rc" -eq 3 ] && acp_timedout=1
 		if [ -n "$acp_timedout" ]; then
-			mux_destroy "$acp_tsid" "$acp_tturn" "$acp_tdir"
 			acp_task_status_set "$acp_tdir" failed
 			acp_task_meta_error "$acp_tdir" timeout
 			[ -f "$acp_rcf" ] || acp_task_write_rc "$acp_tdir" 124
 			printf 'the turn timed out after %ss\n' "$acp_turn_timeout" >"$acp_tdir/error" 2>/dev/null
+			# Answer and clear the busy marker before tearing the backend down:
+			# tmux and rex can take a second or more to kill a session under load,
+			# and the client must be able to continue as soon as the deadline hits.
 			acp_emit_task "$acp_tsid" "$acp_treq" "$acp_tdir" 1
+			mux_destroy "$acp_tsid" "$acp_tturn" "$acp_tdir"
 			return 0
 		fi
 		if [ -n "$acp_cancelled" ]; then
@@ -2539,1416 +4132,3 @@ __TERAT_ACP_AWK__
 	done
 	exit 0
 fi
-
-agent=$(cfg_get agent)
-agent=${agent:-pi}
-agent=${TERAT_ACP_AGENT:-$agent}
-trace_want=''
-while :; do
-	case ${1:-} in
-	--trace)
-		trace_want=1
-		shift ;;
-	--version | -V)
-		printf 'terat %s\n' "$terat_version"
-		exit 0 ;;
-	--?*)
-		printf 'terat: no such option: %s\n' "$1" >&2
-		printf 'terat: the options are --trace, --version\n' >&2
-		printf 'terat: put -- before a question that really begins with dashes\n' >&2
-		exit 2 ;;
-	*)
-		break ;;
-	esac
-done
-if [ -z "$trace_want" ]; then
-	case ${TERAT_TRACE:-} in
-	1) trace_want=1 ;;
-	0 | off) trace_want=off ;;
-	*)
-		case $cfg_trace in
-		on) trace_want=1 ;;
-		off) trace_want=off ;;
-		esac ;;
-	esac
-fi
-if [ "${1:-}" = '--' ]; then
-	shift
-else
-	case ${1:-} in
-	'' | -*) ;;
-	*)
-		if is_agent "$1" && [ "$#" -gt 1 ]; then
-			agent=$1
-			shift
-		fi ;;
-	esac
-fi
-
-traceparent=''
-if [ "$trace_want" = 1 ] && [ -z "${TERAT_TRACE_ID:-}" ]; then
-	TERAT_TRACE_ID=$(od -An -tx1 -N16 /dev/urandom 2>/dev/null | tr -d ' \n')
-	case $TERAT_TRACE_ID in
-	????????????????????????????????) export TERAT_TRACE_ID ;;
-	*) TERAT_TRACE_ID='' ;;
-	esac
-fi
-if [ "$trace_want" != off ] && [ -n "${TERAT_TRACE_ID:-}" ]; then
-	started=$(now_ms)
-	trace_span=${TERAT_TRACE_SPAN:-$(od -An -tx1 -N8 /dev/urandom 2>/dev/null | tr -d ' \n')}
-	case $trace_span in
-	????????????????) ;;
-	*) trace_span=$(printf '%016x' $$) ;;
-	esac
-	TERAT_TRACE_SPAN=$trace_span
-	export TERAT_TRACE_SPAN
-	traceparent="00-${TERAT_TRACE_ID}-${trace_span}-01"
-fi
-
-# cfg_load already put the file into cfg_*; the extra command substitutions
-# forked a subshell for each key before any agent work happened.
-cfg_url=${TERAT_URL:-$cfg_url}
-cfg_key=${TERAT_KEY:-$cfg_key}
-cfg_model=${TERAT_MODEL:-$cfg_model}
-cfg_think=${TERAT_THINKING:-$cfg_think}
-[ -n "${TERAT_ACP_MODEL:-}" ] && cfg_model=$TERAT_ACP_MODEL
-think_arg=''
-codex_think=''
-if [ -n "$cfg_think" ]; then
-	case $agent in
-	pi)
-		# pi knows two more levels than the rest: xhigh and max.
-		case $cfg_think in
-		off | minimal | low | medium | high | xhigh | max) think_arg="--thinking${nl}$cfg_think" ;;
-		*) _bad_think=1 ;;
-		esac ;;
-	codex)
-		# codex has no "off": minimal is its lowest, which is what off means.
-		case $cfg_think in
-		off | minimal) codex_think='-c model_reasoning_effort=minimal' ;;
-		low | medium | high) codex_think="-c model_reasoning_effort=$cfg_think" ;;
-		*) _bad_think=1 ;;
-		esac ;;
-	*)
-		printf 'terat: %s has no thinking level; only pi and codex do\n' "$agent" >&2 ;;
-	esac
-	if [ -n "${_bad_think:-}" ]; then
-		printf 'terat: %s cannot do thinking level %s; it takes off, minimal, low, medium or high\n' \
-			"$agent" "$cfg_think" >&2
-		exit 2
-	fi
-fi
-
-if [ -n "$cfg_url$cfg_key$cfg_model" ]; then
-	case $agent in
-	claude)
-		[ -n "$cfg_url" ] && export ANTHROPIC_BASE_URL=${cfg_url%/v1}
-		[ -n "$cfg_url" ] && export ANTHROPIC_BASE_URL=${ANTHROPIC_BASE_URL%/}
-		[ -n "$cfg_key" ] && export ANTHROPIC_API_KEY=$cfg_key
-		[ -n "$traceparent" ] && {
-			ANTHROPIC_CUSTOM_HEADERS="traceparent: $traceparent"
-			export ANTHROPIC_CUSTOM_HEADERS
-		}
-		[ -n "$cfg_model" ] && model_arg="--model${nl}$cfg_model" ;;
-	grok)
-		[ -n "$cfg_url" ] && export GROK_BASE_URL=$cfg_url
-		[ -n "$cfg_key" ] && export GROK_API_KEY=$cfg_key
-		[ -n "$cfg_model" ] && model_arg="-m${nl}$cfg_model" ;;
-	pi)
-		if [ -n "$cfg_url" ]; then
-			pdir=$run_dir/pi
-			umask 077
-			mkdir -p "$pdir" 2>/dev/null
-			printf '{"providers":{"terat":{"baseUrl":"%s","api":"openai-completions","apiKey":"%s","models":[{"id":"%s","input":["text","image"]}]}}}\n' \
-				"$cfg_url" "${cfg_key:-none}" "${cfg_model:-none}" \
-				>"$pdir/models.json" 2>/dev/null
-			printf '{"defaultProvider":"terat","defaultModel":"%s"}\n' "${cfg_model:-none}" \
-				>"$pdir/settings.json" 2>/dev/null
-			[ -n "$cfg_model" ] && model_arg="--model${nl}$cfg_model"
-			PI_CODING_AGENT_DIR=$pdir
-			export PI_CODING_AGENT_DIR
-			terat_generated=$pdir
-		elif [ -n "$cfg_model" ]; then
-			# No endpoint configured: leave pi's own login alone and only
-			# select the model, which pi accepts on the command line.
-			model_arg="--model${nl}$cfg_model"
-		fi ;;
-	zerostack)
-		# A provider needs an endpoint; without one, leave the agent's own configuration alone.
-		if [ -n "$cfg_url" ]; then
-		# Its config lives in a platform directory that XDG variables do not
-		# move on macOS, so the one way to hand it a private endpoint is
-		# ZS_CONFIG_DIR (undocumented in --help, present in the binary). No HOME
-		# override: the agent runs shell commands, and moving $HOME would take
-		# its git config and ssh keys with it.
-		zsdir=$run_dir/zerostack
-		umask 077
-		mkdir -p "$zsdir" 2>/dev/null
-		{
-			printf 'provider = "terat"\n'
-			# Only when there is one: a literal "none" is a model name the
-			# endpoint has never heard of.
-			[ -n "$cfg_model" ] && printf 'model = "%s"\n' "$cfg_model"
-			# Exa is a web-search MCP server, on by default, and setting it up
-			# starts node before the first token: 1.4s of a 1.45s turn. terat
-			# asks one question and never asks for web search, so it goes.
-			printf 'enable-exa-mcp = false\n'
-			printf '[custom_providers.terat]\n'
-			printf 'provider_type = "openai"\n'
-			printf 'api_style = "completions"\n'
-			printf 'base_url = "%s"\n' "$cfg_url"
-			printf 'api_key_env = "TERAT_KEY"\n'
-		} >"$zsdir/config.toml" 2>/dev/null
-		[ -n "$cfg_key" ] && { TERAT_KEY=$cfg_key; export TERAT_KEY; }
-		ZS_CONFIG_DIR=$zsdir
-		export ZS_CONFIG_DIR
-		terat_generated=$zsdir
-		fi ;;
-	opencode)
-		# A provider needs an endpoint; without one, leave the agent's own configuration alone.
-		if [ -n "$cfg_url" ]; then
-		odir=$run_dir/opencode
-		umask 077
-		mkdir -p "$odir" 2>/dev/null
-		oc_hdr=''
-		[ -n "$traceparent" ] && oc_hdr=",\"headers\":{\"traceparent\":\"$traceparent\"}"
-		printf '{"$schema":"https://opencode.ai/config.json","provider":{"terat":{"npm":"@ai-sdk/openai-compatible","name":"terat","options":{"baseURL":"%s","apiKey":"%s"%s},"models":{"%s":{"name":"%s","modalities":{"input":["text","image"]}}}}},"model":"terat/%s"}\n' \
-			"$cfg_url" "${cfg_key:-none}" "$oc_hdr" \
-			"${cfg_model:-none}" "${cfg_model:-none}" "${cfg_model:-none}" \
-			>"$odir/opencode.json" 2>/dev/null
-		OPENCODE_CONFIG_DIR=$odir
-		export OPENCODE_CONFIG_DIR
-		terat_generated=$odir
-		fi ;;
-	codex)
-		extra=''
-		[ -n "$cfg_url" ] && extra="$extra -c model_providers.terat.base_url=$cfg_url"
-		[ -n "$cfg_key" ] && extra="$extra -c model_providers.terat.env_key=TERAT_KEY"
-		[ -n "$cfg_model" ] && extra="$extra -c model=$cfg_model"
-		extra="$extra -c model_providers.terat.name=terat -c model_providers.terat.wire_api=responses"
-		[ -n "$cfg_url" ] && extra="$extra -c model_provider=terat"
-		[ -n "$cfg_key" ] && { TERAT_KEY=$cfg_key; export TERAT_KEY; }
-		[ -n "$traceparent" ] && {
-			TERAT_TRACEPARENT=$traceparent
-			export TERAT_TRACEPARENT
-			extra="$extra -c model_providers.terat.env_http_headers.traceparent=TERAT_TRACEPARENT"
-		}
-		codex_extra=$extra ;;
-	dsh)
-		# A provider needs an endpoint; without one, leave the agent's own configuration alone.
-		if [ -n "$cfg_url" ]; then
-		ddir=$run_dir/dsh
-		umask 077
-		mkdir -p "$ddir/profiles/headless" 2>/dev/null
-		dsh_hdr=''
-		[ -n "$traceparent" ] &&
-			dsh_hdr="        headers:
-          traceparent: $traceparent
-"
-		printf -- '- id: llm-pi-ai\n  config:\n    providers:\n      terat:\n        displayName: terat\n        apiKeyEnv: TERAT_KEY\n        api: openai-completions\n        baseURL: %s\n%s        models:\n          - id: %s\n            name: %s\n            input: ["text", "image"]\n- id: agent-default-model\n  config:\n    provider: terat\n    model: %s\n' \
-			"$cfg_url" "$dsh_hdr" "${cfg_model:-none}" \
-			"${cfg_model:-none}" "${cfg_model:-none}" \
-			>"$ddir/profiles/headless/cordis.patch.yml" 2>/dev/null
-		[ -n "$cfg_key" ] && { TERAT_KEY=$cfg_key; export TERAT_KEY; }
-		DSH_HOME=$ddir
-		export DSH_HOME
-		terat_generated=$ddir
-		fi ;;
-	*)
-		[ -n "$cfg_url" ] && { TERAT_URL=$cfg_url; export TERAT_URL; }
-		[ -n "$cfg_key" ] && { TERAT_KEY=$cfg_key; export TERAT_KEY; }
-		[ -n "$cfg_url" ] && { OPENAI_BASE_URL=$cfg_url; export OPENAI_BASE_URL; }
-		[ -n "$cfg_key" ] && { OPENAI_API_KEY=$cfg_key; export OPENAI_API_KEY; }
-		[ -n "$cfg_model" ] && { TERAT_MODEL=$cfg_model; export TERAT_MODEL; } ;;
-	esac
-fi
-
-# MCP servers the ACP client handed us on session/new (TERAT_MCP_JSON, built by
-# the bridge). ACP says the agent connects to them; terat used to drop the field,
-# which is ACP-SESSION-004. The JSON is finished in the bridge so the escaping
-# happens once, next to the parser that already knows the field layout.
-if [ -n "${TERAT_MCP_JSON:-}" ] && [ -z "${TERAT_CMD:-}" ]; then
-	case $agent in
-	pi)
-		# pi reads <PI_CODING_AGENT_DIR>/mcp.json. That directory is normally made
-		# by the config branch above, which only runs when an endpoint is set, so
-		# it may not exist here: make it, and remember it for cleanup.
-		if [ -z "${PI_CODING_AGENT_DIR:-}" ]; then
-			pdir=$run_dir/pi
-			umask 077
-			mkdir -p "$pdir" 2>/dev/null
-			PI_CODING_AGENT_DIR=$pdir
-			export PI_CODING_AGENT_DIR
-			terat_generated=$pdir
-		fi
-		printf '%s\n' "$TERAT_MCP_JSON" >"$PI_CODING_AGENT_DIR/mcp.json" 2>/dev/null ;;
-	claude)
-		# claude takes the same object shape, but through a flag, so the file is
-		# per run and removed with the rest of the generated state.
-		mcp_file=$run_dir/mcp.json
-		umask 077
-		printf '%s\n' "$TERAT_MCP_JSON" >"$mcp_file" 2>/dev/null
-		[ -s "$mcp_file" ] && {
-			mcp_arg="--mcp-config${nl}$mcp_file"
-			terat_mcp_file=$mcp_file
-		} ;;
-	*)
-		# Only these two can be handed MCP servers for a single run. Saying so is
-		# better than accepting the field and quietly connecting nothing.
-		printf 'terat: %s cannot take MCP servers per run, so none were connected\n' \
-			"$agent" >&2 ;;
-	esac
-fi
-
-# One case lookup instead of two `$(agent_cmd)` / `$(agent_name)` forks.
-case $agent in
-pi) agent_base='pi -p --mode json'; agent_label=Pi ;;
-claude) agent_base='claude -p'; agent_label=Claude ;;
-codex) agent_base='codex exec --skip-git-repo-check'; agent_label=Codex ;;
-opencode) agent_base='opencode run'; agent_label=opencode ;;
-grok) agent_base='grok -p {}'; agent_label=Grok ;;
-zerostack) agent_base='zerostack -p {}'; agent_label=zerostack ;;
-dsh) agent_base='dsh --profile headless {}'; agent_label=dsh ;;
-fast-acp) agent_base='fast-acp -p'; agent_label=fast-acp ;;
-*) agent_base=$(agent_cmd "$agent"); agent_label=$(agent_name "$agent") ;;
-esac
-TERAT_NAME=${TERAT_NAME:-$agent_label}
-TERAT_AGENT=$agent
-export TERAT_NAME TERAT_AGENT
-# terat promises the model a shell ("if checking something is quicker than
-# asking the user, check it"), so the harness has to be allowed to use one. The
-# opt-in lives here rather than in fast-acp's defaults because terat is the one
-# making the promise; fast-acp stays inert for every other caller. Commands may
-# read anything, may write inside the working directory, and are refused for
-# privilege, escape and unbounded execution; this is text inspection, not a
-# sandbox.
-[ "$agent" = fast-acp ] && { FAST_ACP_ALLOW=1; export FAST_ACP_ALLOW; }
-if [ -n "${TERAT_CMD:-}" ]; then
-	pi_cmd=$TERAT_CMD
-else
-	codex_extra="${codex_extra:-}${codex_think:+ $codex_think}"
-	# Built-in agents keep their arguments in a newline-separated list so a
-	# path or model id with spaces survives to exec. pi_cmd is only for
-	# detection below; TERAT_CMD keeps its documented shell-word splitting.
-	pi_cmd=$agent_base
-fi
-
-# Only a literal {} argument is a placeholder. A path or model containing
-# braces must not turn argv mode on.
-q_in_argv=''
-for _a in $pi_cmd; do
-	[ "$_a" = '{}' ] && { q_in_argv=1; break; }
-done
-unset _a
-# The two greps in done_yet look for pi's `--mode json` markers. Every other
-# harness prints plain text, so on those they could only ever fail: two
-# processes per poll to learn nothing. Only ask when the protocol is in use.
-case $pi_cmd in
-*'--mode json'*) json_stream=1 ;;
-*) json_stream='' ;;
-esac
-# Filled in by done_yet from the harness's own first line when the protocol
-# is not known from the command: 1 means JSON markers, 2 means plain text.
-json_seen=''
-
-terat_sys='You answer one question per run inside a terminal. The message is the
-question first, then context that has already happened: the working directory,
-shell history whose commands were already run, and files the user attached.
-Lines beginning "cmd:" are history. Never re-run them. You have a shell: if
-checking something is quicker than asking the user to check it, check it, and
-say what you ran. Ask only when the answer genuinely is not on this machine.
-Answer the question in as few lines as it needs and stop.'
-sys_ok=''
-if [ -z "${TERAT_CMD:-}" ] && [ -z "$q_in_argv" ]; then
-	case $agent in
-	pi | claude) sys_ok=1 ;;
-	esac
-fi
-
-bare_shell=''
-if [ -z "${exec_mode:-}" ] && [ "$#" -eq 0 ] && [ -t 0 ] && [ -t 1 ]; then
-	bare_shell=1
-fi
-
-for _p in "$HOME/.local/bin" /opt/homebrew/bin /usr/local/bin; do
-	case ":$PATH:" in
-	*":$_p:"*) ;;
-	*) [ -d "$_p" ] && PATH=$PATH:$_p ;;
-	esac
-done
-export PATH
-unset _p
-
-if [ -z "${TERAT_CMD:-}" ] && [ -z "$bare_shell" ]; then
-	bin=${agent_base%% *}
-	if ! command -v "$bin" >/dev/null 2>&1; then
-		printf 'terat: %s is not installed, and it is what answers the question\n' "$bin" >&2
-		printf 'terat: install it, point TERAT_CMD at another harness, or ask a different agent: %s\n' "$agents" >&2
-		printf 'terat: looked on PATH=%s\n' "$PATH" >&2
-		exit 127
-	fi
-fi
-
-# One id from mint to traceparent to the pi extension. This used to mint a
-# second id here even when traceparent had already been built from the first,
-# so the router's trace and its spans did not join.
-if [ -z "$trace_id" ] && [ "$trace_want" != off ] && [ -n "${TERAT_TRACE_ID:-}" ]; then
-	trace_id=$TERAT_TRACE_ID
-fi
-if [ -z "$trace_id" ] && [ "$trace_want" = 1 ]; then
-	trace_id=$(od -An -tx1 -N16 /dev/urandom 2>/dev/null | tr -d ' \n')
-fi
-# trace_want off and no supplied id: no trace, and no pi extension either.
-dir_of() {
-	case $1 in
-	*/*) (cd "${1%/*}" 2>/dev/null && pwd) ;;
-	*) pwd ;;
-	esac
-}
-
-case $trace_id in
-*[!0-9a-f]*) trace_id= ;;
-esac
-[ ${#trace_id} -eq 32 ] || trace_id=
-if [ -n "$trace_id" ] && [ -z "${TERAT_CMD:-}" ] && [ "$agent" = pi ]; then
-	trace_span=${TERAT_TRACE_SPAN:-$(od -An -tx1 -N8 /dev/urandom 2>/dev/null | tr -d ' \n')}
-	case $trace_span in
-	????????????????) ;;
-	*) trace_span=$(printf '%016x' $$) ;;
-	esac
-	trace_ext=$(dir_of "$0")/terat-trace.js
-	if [ -f "$trace_ext" ]; then
-		TERAT_TRACE_ID=$trace_id TERAT_TRACE_SPAN=$trace_span \
-			export TERAT_TRACE_ID TERAT_TRACE_SPAN
-		[ -z "${TERAT_TRACE_PROVIDER:-}" ] && [ -n "$pdir" ] &&
-			{ TERAT_TRACE_PROVIDER=terat; export TERAT_TRACE_PROVIDER; }
-		trace_ext_arg="-e${nl}$trace_ext"
-	fi
-fi
-
-: >"$tmp.files"
-q=''
-for a in "$@"; do
-	case $a in
-	@?* | '#'?*)
-		p=${a#[@#]}
-		case $p in "~") p=$HOME ;; "~"/*) p=$HOME${p#\~} ;; esac
-		if [ -d "$p" ]; then
-			find "$p" -maxdepth 1 -type f >>"$tmp.files" 2>/dev/null
-		elif [ -f "$p" ]; then
-			printf '%s\n' "$p" >>"$tmp.files"
-		else
-			q="$q $a"
-		fi
-		;;
-	*) q="$q $a" ;;
-	esac
-done
-q=${q# }
-# Headless exec with no prompt argument reads all of stdin, not just its first
-# line; one-shot ask mode keeps its historical first-line read.
-if [ -n "${exec_mode:-}" ] && [ -z "$q" ] && [ ! -t 0 ]; then
-	q=$(cat)
-fi
-# Nothing attached is the common case, and an awk over an empty file is a process
-# spawned to do nothing. The empty file has to exist for the redirect below.
-: >"$tmp.uniq"
-[ -s "$tmp.files" ] && awk '!seen[$0]++' "$tmp.files" >"$tmp.uniq" 2>/dev/null
-: >"$tmp.attach"
-attach_total=0
-while IFS= read -r f; do
-	[ -n "$f" ] || continue
-	size=$(wc -c <"$f" 2>/dev/null | tr -d ' ')
-	size=${size:-0}
-	# A known image goes to fast-acp before the binary test, by extension: a
-	# small PNG with no zero byte in its first 1024 bytes is rare, but it would
-	# otherwise be inlined as text and the model would never see it.
-	if [ "$agent" = fast-acp ]; then
-		case $f in
-		*.png | *.jpg | *.jpeg | *.webp)
-			img_args_nl="${img_args_nl}${img_args_nl:+$nl}--image${nl}$f"
-			printf 'Image: %s (sent as an image, %s bytes)\n' "$f" "$size" >>"$tmp.attach"
-			continue
-			;;
-		esac
-	fi
-	# Keep od's spaces and look for a byte that is exactly 00. Concatenating the
-	# hex made `10 0a` read as `100a`, which contains 00: ordinary text was
-	# classified as binary and dropped from the model's context.
-	if od -An -tx1 -N1024 "$f" 2>/dev/null | grep -qE '( |^)00($| )'; then
-		printf 'File: %s (binary, %s bytes, not inlined)\n' "$f" "$size" >>"$tmp.attach"
-		continue
-	fi
-	room=$(( ${TERAT_ATTACH_MAX:-200000} - attach_total ))
-	if [ "$room" -le 0 ]; then
-		printf 'File: %s (not inlined: attachment budget spent)\n' "$f" >>"$tmp.attach"
-		continue
-	fi
-	printf 'File: %s\n' "$f" >>"$tmp.attach"
-	head -c "$room" "$f" >>"$tmp.attach" 2>/dev/null
-	attach_total=$((attach_total + size))
-	[ "$size" -gt "$room" ] && printf '\n[... truncated at %s bytes]' "$room" >>"$tmp.attach"
-	printf '\n\n' >>"$tmp.attach"
-done <"$tmp.uniq"
-# The file list lives inside the private run directory, so the one run_cleanup
-# removes it too. A separate rm here was a whole process on every question.
-# TERAT_CMD keeps shell word splitting for the command; image paths go in a
-# separate newline argument file so a path with spaces stays one argument.
-
-if [ -n "$bare_shell" ]; then
-	# A bare `terat` gives you a shell. It used to hardcode zsh, so on a machine
-	# without zsh (a bare VPS or container) the command exited instead. Prefer an
-	# explicit TERAT_SHELL_BIN, then zsh, then the user's own login shell, and a
-	# plain sh as the last resort.
-	_shell=${TERAT_SHELL_BIN:-}
-	if [ -z "$_shell" ]; then
-		if [ -x /bin/zsh ]; then
-			_shell=/bin/zsh
-		elif [ -n "${SHELL:-}" ] && [ -x "$SHELL" ]; then
-			_shell=$SHELL
-		else
-			_shell=/bin/sh
-		fi
-	fi
-	tmp_files
-	exec "$_shell" -l
-fi
-
-[ -z "$q" ] && IFS= read -r q
-[ -z "$q" ] && [ "$#" -eq 0 ] && exit 0
-
-out=''
-if [ ! -t 0 ]; then
-	if [ -n "$q" ]; then
-		# /dev/null and other character devices are not screen output. The old
-		# path forked tail for every non-tty question, including scripts that
-		# pass </dev/null, just to read nothing.
-		[ -c /dev/stdin ] || out=$(tail -n 200)
-	else
-		IFS= read -r q
-	fi
-fi
-
-# One argument per line for a built-in agent. Empty lines never occur because
-# every append is guarded by a non-empty variable.
-arg_file=''
-need_arg_file=''
-[ -n "${model_arg:-}" ] || [ -n "${codex_extra:-}" ] || [ -n "${think_arg:-}" ] ||
-	[ -n "${mcp_arg:-}" ] || [ -n "${trace_ext_arg:-}" ] || [ -n "${img_args_nl:-}" ] &&
-	need_arg_file=1
-if [ -z "${TERAT_CMD:-}" ] && [ -n "$need_arg_file" ]; then
-	arg_file=$run_dir/argv
-	: >"$arg_file"
-	for _a in $agent_base; do printf '%s\n' "$_a" >>"$arg_file"; done
-	[ -n "${model_arg:-}" ] && printf '%s\n' "$model_arg" >>"$arg_file"
-	for _a in ${codex_extra:-}; do printf '%s\n' "$_a" >>"$arg_file"; done
-	[ -n "${think_arg:-}" ] && printf '%s\n' "$think_arg" >>"$arg_file"
-	[ -n "${mcp_arg:-}" ] && printf '%s\n' "$mcp_arg" >>"$arg_file"
-	[ -n "${trace_ext_arg:-}" ] && printf '%s\n' "$trace_ext_arg" >>"$arg_file"
-	[ -n "${img_args_nl:-}" ] && printf '%s\n' "$img_args_nl" >>"$arg_file"
-	unset _a
-fi
-extra_file=''
-if [ -n "${TERAT_CMD:-}" ] && [ -n "${img_args_nl:-}" ]; then
-	extra_file=$run_dir/extra
-	printf '%s\n' "$img_args_nl" >"$extra_file"
-fi
-
-stop_child() {
-	[ -n "${pid:-}" ] || return 0
-	pkill -TERM -P "$pid" 2>/dev/null
-	kill -TERM "$pid" 2>/dev/null
-	# Only pay the wait when the child is still there. Most runs have already
-	# exited when bye() gets here, and this used to add 200 ms to every
-	# completed question for a kill that had nothing left to kill.
-	if kill -0 "$pid" 2>/dev/null; then
-		sleep 0.2 2>/dev/null
-	fi
-	pkill -KILL -P "$pid" 2>/dev/null
-	kill -KILL "$pid" 2>/dev/null
-	return 0
-}
-
-tmp_files() {
-	# Everything this run made lives in run_dir; one removal is the whole
-	# cleanup. The thread file is outside it and persists by design.
-	run_cleanup
-	return 0
-}
-
-give_up() {
-	# With --json, a failure still leaves one parseable event on stdout.
-	if [ -n "${exec_json:-}" ]; then
-		_gu_rc=${1:-1}
-		printf '{"type":"run.failed","status":"failed","exit_code":%s}\n' "$_gu_rc"
-	fi
-	trace_ask
-	tmp_files
-	exit "${1:-1}"
-}
-
-tty_out() {
-	# exec owns stdout: never draw the interactive spinner/label, even on a tty.
-	[ -n "${exec_mode:-}" ] && return 1
-	[ -t 1 ] || [ -n "${TERAT_TTY:-}" ]
-}
-
-spin_fd=''
-if [ -z "${exec_mode:-}" ] && [ -t 1 ]; then
-	spin_fd=1
-elif [ -n "${TERAT_TTY:-}" ] && ( : >/dev/tty ) 2>/dev/null; then
-	exec 9>/dev/tty && spin_fd=9
-fi
-
-# Progressive display for the one-shot fast-acp path. The child gets a path in
-# FAST_ACP_FRAMES and writes small line records while the answer streams:
-#   L <line>   a complete line of model text
-#   P <text>   the current incomplete line (replaces the previous P)
-#   P          no incomplete line
-#   T          the turn ended in tool calls; its text was only progress
-#   F          the final answer ended
-# Only a tty uses this. Non-tty output and every other harness keep the old
-# path byte for byte, and the raw stdout file is still the answer of record.
-stream_frames=''
-stream_off=0
-stream_partial=''
-stream_started=0
-stream_rows=0
-stream_final=''
-stream_cols=''
-stream_used=''
-if [ "$agent" = fast-acp ] && [ -z "${TERAT_CMD:-}" ] && [ -z "$json_stream" ] && [ -n "$spin_fd" ]; then
-	: >"$tmp.frames"
-	FAST_ACP_FRAMES=$tmp.frames
-	export FAST_ACP_FRAMES
-	stream_frames=1
-else
-	unset FAST_ACP_FRAMES
-fi
-
-spin_draw() {
-	[ -n "$spin_fd" ] || return 0
-	# The second argument is text, not a format: thinking can contain a
-	# backslash, and %b would eat it.
-	printf '%b%s' "$1" "${2-}" >&"$spin_fd" 2>/dev/null || :
-}
-
-# Text, not a format: answer lines must not have backslashes interpreted.
-stream_text() {
-	[ -n "$spin_fd" ] && printf '%s' "$1" >&"$spin_fd" 2>/dev/null || :
-}
-
-stream_cols_get() {
-	[ -n "$stream_cols" ] && return 0
-	stream_cols=${COLUMNS:-}
-	if [ -z "$stream_cols" ]; then
-		_st_sz=$(stty size </dev/tty 2>/dev/null)
-		case $_st_sz in *' '*) stream_cols=${_st_sz#* } ;; esac
-	fi
-	case $stream_cols in ''|*[!0-9]*) stream_cols=80 ;; esac
-	[ "$stream_cols" -ge 20 ] || stream_cols=80
-}
-
-# Print one committed answer line above the spinner. Leading blank lines are
-# ignored; later blank lines are kept. The header matches label()'s rule: a
-# space after the colon when the answer does not start with whitespace.
-stream_line() {
-	_st_line=$1
-	case $_st_line in
-	*[![:space:]]*) ;;
-	*) [ "$stream_started" = 1 ] || return 0 ;;
-	esac
-	spin_draw '\r\033[K'
-	if [ "$stream_started" = 0 ]; then
-		case ${_st_line%%[![:space:]]*} in
-		'') _st_head="${TERAT_NAME:-Pi}: " ;;
-		*) _st_head="${TERAT_NAME:-Pi}:" ;;
-		esac
-		stream_text "$_st_head"
-		stream_text "$_st_line"
-		_st_len=$(( ${#_st_head} + ${#_st_line} ))
-		stream_started=1
-	else
-		stream_text "$_st_line"
-		_st_len=${#_st_line}
-	fi
-	stream_text "$nl"
-	stream_cols_get
-	_st_rows=$(( (_st_len + stream_cols - 1) / stream_cols ))
-	[ "$_st_rows" -ge 1 ] || _st_rows=1
-	stream_rows=$(( stream_rows + _st_rows ))
-}
-
-# A tool turn's text is only a preamble. Put the cursor back where the spinner
-# was and clear every row this turn printed.
-stream_clear_turn() {
-	if [ "$stream_rows" -gt 0 ]; then
-		spin_draw '\r\033[K'
-		_st_i=0
-		while [ "$_st_i" -lt "$stream_rows" ]; do
-			spin_draw '\033[1A\r\033[K'
-			_st_i=$((_st_i + 1))
-		done
-	fi
-	stream_rows=0
-	stream_started=0
-	stream_partial=''
-	live=''
-	live_kind=''
-}
-
-stream_poll() {
-	[ "$stream_frames" = 1 ] || return 0
-	_st_sz=$(wc -c <"$tmp.frames" 2>/dev/null)
-	_st_sz=${_st_sz:-0}
-	[ "$_st_sz" -gt "$stream_off" ] || return 0
-	tail -c +$((stream_off + 1)) "$tmp.frames" >"$tmp.fchunk" 2>/dev/null || return 0
-	_st_n=$(wc -c <"$tmp.fchunk" 2>/dev/null)
-	_st_n=${_st_n:-0}
-	[ "$_st_n" -gt 0 ] || return 0
-	# A record is written as one line, but the reader can still see half of
-	# one between two polls. Wait for the newline instead of parsing a prefix.
-	_st_last=$(tail -c 1 "$tmp.fchunk" 2>/dev/null)
-	[ -n "$_st_last" ] && return 0
-	stream_off=$((stream_off + _st_n))
-	while IFS= read -r _st_rec; do
-		case $_st_rec in
-		'L '*)
-			stream_line "${_st_rec#L }"
-			;;
-		'L')
-			stream_line ''
-			;;
-		'P '*)
-			stream_partial=${_st_rec#P }
-			;;
-		'P')
-			stream_partial=''
-			;;
-		'T')
-			stream_clear_turn
-			;;
-		'F')
-			if [ -n "$stream_partial" ]; then
-				stream_line "$stream_partial"
-				stream_partial=''
-			fi
-			stream_final=1
-			;;
-		esac
-	done <"$tmp.fchunk"
-}
-
-wipe() {
-	spin_draw '\r\033[K\033[?25h'
-}
-
-bye() {
-	stop_child
-	[ -n "${watchdog:-}" ] && kill "$watchdog" 2>/dev/null
-	wipe
-	tmp_files
-	exit "$1"
-}
-
-trap 'bye 130' INT TERM
-
-spin() {
-	case ${LC_ALL:-${LC_CTYPE:-${LANG:-}}} in
-	*[Uu][Tt][Ff]*8*) frames='⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏' ;;
-	*) frames='- \ | /' ;;
-	esac
-	elapsed=0
-	nap_ms=100
-	# One frame per 80ms of waiting, no matter how often the loop checks for the
-	# answer. Drawing on every poll tied the animation to the poll interval,
-	# which ramps from 1ms to 100ms: the spinner ran at hundreds of frames a
-	# second and then crawled, which reads as a glitch rather than as progress.
-	draw_at=0
-	frame_ms=80
-	# The thinking a reasoning model writes to stderr, under the spinner in
-	# gray and pulsing slowly, and kept on its own row instead of being wiped
-	# when the answer arrives: it used to flash for a frame and vanish.
-	# `terat set live off` or TERAT_LIVE=off gives the plain spinner back.
-	live_want=${TERAT_LIVE:-$cfg_live}
-	case ${live_want:-on} in
-	off | 0 | no | false) show_live=0 ;;
-	*) show_live=1 ;;
-	esac
-	live=''
-	live_kind=''
-	pulse=0
-	pulse_at=0
-	pulse_ms=160
-	spin_kept=''
-	spin_draw '\033[?25l'
-	# The frames live in the positional parameters and rotate, so advancing one
-	# costs nothing and no frame is drawn by the poll itself.
-	set -- $frames
-	while kill -0 "$pid" 2>/dev/null; do
-		kill -0 "$pid" 2>/dev/null || break
-		if [ "$draw_at" -le 0 ]; then
-			if [ "$stream_frames" = 1 ]; then
-				stream_poll
-			fi
-			frame=$1
-			shift
-			set -- "$@" "$frame"
-			draw_at=$frame_ms
-			if [ "$show_live" = 1 ]; then
-				new=''
-				new_kind=''
-				if [ "$stream_frames" = 1 ]; then
-					new=${stream_partial:-}
-					[ -n "${new:-}" ] && new_kind=text
-				elif [ "$tmp" -nt "$tmp.live" ]; then
-					: >"$tmp.live"
-					new=$(tail -c 600 "$tmp" 2>/dev/null | sed -n 's/.*"text":"\([^"\\]*\).*/\1/p' | tail -n 1)
-					[ -z "${new:-}" ] && new=$(tail -c 240 "$tmp" 2>/dev/null | tail -n 1 | tr -d '\r' 2>/dev/null)
-					[ -n "${new:-}" ] && new_kind=text
-				fi
-				if [ -z "${new:-}" ] && [ -s "$tmp.err" ] && [ "$tmp.err" -nt "$tmp.elive" ]; then
-					: >"$tmp.elive"
-					new=$(tail -c 240 "$tmp.err" 2>/dev/null | tail -n 1 | tr -d '\r' 2>/dev/null)
-					[ -n "${new:-}" ] && new_kind=think
-				fi
-				case ${new:-} in '' | '{'*) new='' ; new_kind='' ;; esac
-				if [ -n "$new_kind" ]; then
-					# Thinking gives way to the answer: finish the thinking
-					# line with a newline, keep it, and continue below it.
-					if [ "$live_kind" = think ] && [ "$new_kind" != think ]; then
-						spin_draw '\033[0m\033[?25h\n\033[?25l'
-						spin_kept=1
-						live=''
-						live_kind=''
-					fi
-					live=$new
-					live_kind=$new_kind
-				fi
-				# A complete line was just committed above the spinner, so the
-				# partial preview must not linger on the spinner row.
-				if [ "$stream_frames" = 1 ] && [ -z "${stream_partial:-}" ] && [ "$live_kind" = text ]; then
-					live=''
-					live_kind=''
-				fi
-			fi
-			if [ "$pulse_at" -le 0 ]; then
-				pulse=$((pulse + 1))
-				k=$((pulse % 14))
-				[ "$k" -gt 7 ] && k=$((14 - k))
-				shade=$((240 + k * 2))
-				pulse_at=$pulse_ms
-			fi
-			if [ "$show_live" = 1 ] && [ -n "${live:-}" ]; then
-				[ "${#live}" -gt 56 ] && {
-					rest=${live#????????????????????????????????????????????????????????}
-					live=${live%"$rest"}
-				}
-				case $live_kind in
-				think) spin_draw "\r\033[K\033[1;97m$frame\033[0m \033[38;5;${shade:-244}m" "$live" ;;
-				*) spin_draw "\r\033[K\033[1;97m$frame\033[0m " "$live" ;;
-				esac
-			else
-				spin_draw "\r\033[K\033[1;97m$frame\033[0m"
-			fi
-		fi
-		if done_yet; then
-			: >"$tmp.stopped"
-			stop_child
-			break
-		fi
-		# Ramp the interval up, because the cost of being wrong is paid
-		# once: a harness that exits in 2ms was detected 5ms late instead of
-		# 20ms, and a turn that runs for a second still spends only its first
-		# 100ms at the short interval. `|| sleep 1` is the old fallback for a
-		# sleep that does not take fractions.
-		if [ "$elapsed" -lt 100 ]; then
-			nap_ms=5
-			# A spawned sleep costs about 1.5ms here, so the first look is
-			# cheaper at 1ms than at 5ms: the floor is the spawn, not the nap.
-			if [ "$elapsed" -lt 20 ]; then
-				nap_ms=1
-				sleep 0.001 2>/dev/null || sleep 0.005 2>/dev/null || sleep 1
-			else
-				sleep 0.005 2>/dev/null || sleep 1
-			fi
-		elif [ "$elapsed" -lt 1200 ]; then
-			nap_ms=20
-			sleep 0.02 2>/dev/null || sleep 1
-		else
-			nap_ms=100
-			sleep 0.1 2>/dev/null || sleep 1
-		fi
-		elapsed=$((elapsed + nap_ms))
-		# The poll's own cost is not in nap_ms, so the frame cadence would
-		# drift late at 1ms without it.
-		draw_at=$((draw_at - nap_ms - 1))
-		pulse_at=$((pulse_at - nap_ms - 1))
-	done
-	# The run ended on a thinking line: keep it, on its own row, above the
-	# answer instead of erasing it.
-	if [ "$show_live" = 1 ] && [ "$live_kind" = think ] && [ -n "${live:-}" ]; then
-		spin_draw '\n\033[0m\033[?25h'
-		spin_kept=1
-	fi
-}
-# A version number that moves when the harness writes, without a process.
-#
-# This used to be `wc -c`: one spawn per poll, and a streaming harness makes a
-# poll every 100ms for the whole answer, so a ten second turn paid a hundred
-# processes to learn that the file had grown. Comparing the file's mtime against
-# a marker it also writes is two builtins and no spawn at all.
-#
-# The timestamp granularity is the risk: on a filesystem with one second
-# timestamps a write is invisible until the second turns over. That is bounded
-# and harmless here, because the grace period in done_yet is 4000ms: a file
-# being written every second still never looks quiet for four.
-arr_version=0
-arrived() {
-	if [ "$tmp" -nt "$tmp.mark" ]; then
-		: >"$tmp.mark"
-		arr_version=$((arr_version + 1))
-	fi
-	REPLY=$arr_version
-}
-
-# Harnesses say "the endpoint is not there" in their first line and then keep
-# retrying: zerostack prints a WARN and retries three times, dsh sat for 17s. The
-# spinner kept going with no error until the grace expired. None of these are
-# answers, so the run ends as soon as one appears.
-failed_yet() {
-	[ -s "$tmp" ] || return 1
-	IFS= read -r _first <"$tmp" || :
-	case ${_first:-} in
-	*"Connection error"* | *"connection refused"* | *"Connection refused"* | *"ECONNREFUSED"* | 	*"no such host"* | *"Could not resolve"* | *"TRANSPORT:"* | *"error sending request"* | 	*"Failed to fetch"* | *"API Error: 4"* | *"API Error: 5"* | *"Failed to authenticate"* | 	*"Invalid API key"* | *"unrecognized_model"* | *"not_configured"*)
-		return 0
-		;;
-	esac
-	return 1
-}
-
-done_yet() {
-	# Nothing written yet is the state of most polls at the start, and the two
-	# greps and the wc below were three processes to learn nothing. `-s` is a
-	# builtin.
-	[ -s "$tmp" ] || { last=0; g=0; return 1; }
-	failed_yet && return 0
-	# Once per run, work out which protocol this harness speaks, from its first
-	# complete line. `read` is a builtin; the marker greps below are not, and on
-	# a plain-text harness they could only ever fail. json_seen: empty unknown,
-	# 1 JSON, 2 plain text.
-	if [ -z "$json_seen" ] && [ -z "$json_stream" ]; then
-		if IFS= read -r _dy <"$tmp" 2>/dev/null; then
-			case $_dy in
-			'{'*) json_seen=1 ;;
-			*) json_seen=2 ;;
-			esac
-		fi
-	fi
-	if [ -n "$json_stream" ] || [ "$json_seen" = 1 ]; then
-		# agent_end only closes one low-level run; pi documents automatic
-		# retry, compaction recovery and queued follow-ups after it. agent_settled
-		# is the event that means "no more work". If an older pi never sends
-		# it, the loop still stops when the child exits.
-		grep -q '"type":"agent_settled"' "$tmp" 2>/dev/null && return 0
-		grep -q '"type":"session"' "$tmp" 2>/dev/null && return 1
-	fi
-	arrived
-	size=$REPLY
-	[ "$size" -gt 0 ] || { last=0; g=0; return 1; }
-	[ "$size" = "$last" ] || { last=$size; g=0; return 1; }
-	# Counted in milliseconds, not polls: the poll interval now changes during a
-	# run, and a poll count would silently mean a shorter grace for a faster
-	# loop. 4000ms is what 40 polls of 0.1s used to be.
-	#
-	# A harness that can run tools goes quiet for the length of a model call
-	# between every turn, so 4000ms of silence is a working run, not a finished
-	# one: terat was killing the agent mid-task and reporting "no answer". A
-	# living child is the only case the grace is consulted for (the loop returns
-	# as soon as the process exits), so a longer one costs nothing on exit.
-	grace=${TERAT_GRACE_MS:-}
-	if [ -z "$grace" ]; then
-		case $agent in
-		fast-acp) grace=25000 ;;
-		*) grace=4000 ;;
-		esac
-	fi
-	g=$((g + ${nap_ms:-100}))
-	[ "$g" -ge "$grace" ]
-}
-
-tool_busy() {
-	[ -s "$tmp" ] || return 1
-	s=$(grep -c '"type":"tool_execution_start"' "$tmp" 2>/dev/null)
-	e=$(grep -c '"type":"tool_execution_end"' "$tmp" 2>/dev/null)
-	[ "${s:-0}" -gt "${e:-0}" ]
-}
-
-here() {
-	printf 'Where: %s\n' "$PWD"
-	# This was `ls`, `wc -l`, `head -n`, `tr` and `tr`: five processes to list a
-	# directory, count it, cut it to twenty and join it with spaces. Globbing and
-	# a while loop are builtins, so it costs nothing. `set --` is local to a
-	# function in POSIX sh, so the caller's arguments are untouched.
-	set -- *
-	if [ ! -e "$1" ] && [ ! -L "$1" ]; then
-		# Only dotfiles in here, which is when `ls` fell back to -A.
-		set --
-		for _g in .[!.]* ..?*; do
-			[ -e "$_g" ] || [ -L "$_g" ] || continue
-			set -- "$@" "$_g"
-		done
-		[ "$#" -gt 0 ] || return 0
-	fi
-	total=$#
-	limit=${TERAT_LIST:-20}
-	names=''
-	_seen=0
-	for _g in "$@"; do
-		_seen=$((_seen + 1))
-		[ "$_seen" -gt "$limit" ] && break
-		names="$names $_g"
-	done
-	names=${names# }
-	[ "$total" -gt "$limit" ] && names="$names... ($total in all)"
-	printf 'Here: %s\n' "$names"
-	printf '\n'
-}
-
-clean() {
-	# One process for "keep the last 200 lines and drop DSML control blocks".
-	# The ring is filled in awk; piping tail into a second awk cost a fork on
-	# every question that had a thread. Reads the whole file, as measured.
-	awk -v keep=200 '
-		{ ring[NR % keep] = $0; n = NR }
-		END {
-			start = n - keep + 1
-			if (start < 1) start = 1
-			for (i = start; i <= n; i++) {
-				line = ring[i % keep]
-				if (line ~ /^user: /) {
-					if (block ~ /DSML|<\|.*\|>/) block = ""
-					printf "%s", block
-					block = line "\n"
-					continue
-				}
-				block = block line "\n"
-			}
-			if (block !~ /DSML|<\|.*\|>/) printf "%s", block
-		}
-	' "$1"
-}
-
-run_harness() {
-	# Built-in agents use the newline argv file: spaces and braces in a path
-	# or model id are one argument, and {} is replaced only as a whole word.
-	if [ -n "${arg_file:-}" ]; then
-		prompt=''
-		[ -n "$q_in_argv" ] && prompt=$(cat)
-		set --
-		while IFS= read -r _a; do
-			if [ "$_a" = '{}' ]; then
-				set -- "$@" "$prompt"
-			else
-				set -- "$@" "$_a"
-			fi
-		done <"$arg_file"
-		if [ -z "$q_in_argv" ] && [ -n "$sys_ok" ]; then
-			set -- "$@" --append-system-prompt "$terat_sys"
-		fi
-		exec "$@"
-	fi
-	# TERAT_CMD is deliberately shell-word split, as documented; use a wrapper
-	# on PATH when the command itself has spaces.
-	set --
-	if [ -n "$q_in_argv" ]; then
-		prompt=$(cat)
-		unset _carry
-		for _a in $pi_cmd; do
-			if [ "$_a" = '{}' ]; then
-				[ -n "${_carry+x}" ] && set -- "$@" "$_carry"
-				_carry="$prompt"
-			elif [ -n "${_carry+x}" ]; then
-				set -- "$@" "$_carry"
-				unset _carry
-				set -- "$@" "$_a"
-			else
-				set -- "$@" "$_a"
-			fi
-		done
-		[ -n "${_carry+x}" ] && set -- "$@" "$_carry"
-	else
-		for _a in $pi_cmd; do set -- "$@" "$_a"; done
-		[ -n "$sys_ok" ] && set -- "$@" --append-system-prompt "$terat_sys"
-	fi
-	if [ -n "${extra_file:-}" ]; then
-		while IFS= read -r _a; do set -- "$@" "$_a"; done <"$extra_file"
-	fi
-	exec "$@"
-}
-ctx_attached=''
-[ -s "$tmp.attach" ] && ctx_attached=1
-# The change markers are made before the harness starts so a first write cannot
-# race them. The watchdog gets its own marker: both readers writing one file
-# made each hide the other's change.
-: >"$tmp.mark"
-: >"$tmp.live"
-: >"$tmp.elive"
-: >"$tmp.wmark"
-# fast-acp is given the same limit as a wall-clock deadline in one-shot mode,
-# so it can enforce TERAT_MAX itself without terat spawning a watchdog subshell
-# and a sleep on every question. Other agents keep the watchdog: they have no
-# common deadline flag, and it also stops an agent that goes idle with no tool
-# running. A fast-acp build without FAST_ACP_DEADLINE_MS still has its own
-# per-request/tool limits; the deadline is not a sandbox. The variable has to
-# be exported before the harness child is forked.
-direct_fast=''
-if [ "$agent" = fast-acp ] && [ -z "${TERAT_CMD:-}" ]; then
-	case $max in
-	'' | *[!0-9]*) ;;
-	*)
-		if [ "$max" -gt 0 ]; then
-			FAST_ACP_DEADLINE_MS=$((max * 1000))
-			export FAST_ACP_DEADLINE_MS
-			direct_fast=1
-		fi
-		;;
-	esac
-fi
-if [ -n "${exec_json:-}" ]; then
-	printf '{"type":"run.started","agent":"%s","model":"%s","workspace":"%s"}\n' \
-		"$(json_quote "${agent:-}")" "$(json_quote "${cfg_model:-}")" "$(json_quote "$PWD")"
-fi
-prompt_body() {
-	printf 'Question: %s\n' "$q"
-	printf '\n--- context, for reference only; already true, do not act on it ---\n'
-	# The shell history comes first because it is the one part that only grows:
-	# a prompt cache reads the request from the start, and putting the listing
-	# before it means one new file in the directory invalidates the whole
-	# prefix. Measured on the local router, append-only context first turned a
-	# 0 cached token request into 2560 of 2767.
-	[ -s "$thread" ] && {
-		printf 'Shell history (commands already run, output already shown):\n'
-		clean "$thread"
-		printf '\n'
-	}
-	here
-	[ -n "$out" ] && printf 'Output already on screen:\n%s\n\n' "$out"
-	[ -n "$ctx_attached" ] && { printf 'Attached files:\n'; cat "$tmp.attach"; }
-}
-if [ -n "$direct_fast" ] && [ -z "$spin_fd" ]; then
-	# A non-tty fast-acp run can read its prompt from a file. This removes the
-	# writer subshell and pipe from the one-shot path; the agent still gets the
-	# same bytes on stdin.
-	prompt_body >"$tmp.in"
-	run_harness <"$tmp.in" >"$tmp" 2>"$tmp.err" &
-else
-	prompt_body | run_harness >"$tmp" 2>"$tmp.err" &
-fi
-pid=$!
-if [ -n "$direct_fast" ]; then
-	watchdog=''
-else
-	idle=0
-	(
-		while [ ! -e "$tmp.stop" ]; do
-			sleep 1
-			if tool_busy; then
-				idle=0
-				continue
-			fi
-			if [ "$tmp" -nt "$tmp.wmark" ]; then
-				: >"$tmp.wmark"
-				idle=0
-				continue
-			fi
-			idle=$((idle + 1))
-			if [ "$idle" -ge "$max" ]; then
-				: >"$tmp.to"
-				stop_child
-				break
-			fi
-		done
-	) >/dev/null 2>&1 &
-	watchdog=$!
-fi
-
-# T1: a non-tty fast-acp run needs no spinner loop. Its one-shot child exits
-# when the answer is done, so waiting on the pid removes the sleep spawns the
-# poll loop paid; the watchdog still supervises timeouts. Other agents keep
-# the poll for early-stop on endpoint errors, and pi keeps it for agent_settled.
-wait_direct=''
-if [ "$agent" = fast-acp ] && [ -z "${TERAT_CMD:-}" ] && [ -z "$spin_fd" ] && [ -z "$json_stream" ]; then
-	wait_direct=1
-fi
-if [ -n "$wait_direct" ]; then
-	wait "$pid" 2>/dev/null
-	rc=$?
-else
-	spin
-	wait "$pid" 2>/dev/null
-	rc=$?
-fi
-: >"$tmp.stop"
-if [ -n "${watchdog:-}" ]; then
-	kill "$watchdog" 2>/dev/null
-	wait "$watchdog" 2>/dev/null
-fi
-if [ "$stream_frames" = 1 ]; then
-	stream_poll
-	if [ "$stream_final" = 1 ] && [ "$stream_started" = 1 ]; then
-		stream_used=1
-	else
-		# No final marker (an error or a killed run): retract any transient
-		# text and let the ordinary answer path report what happened.
-		stream_clear_turn
-	fi
-fi
-wipe
-
-answer() {
-	awk '
-		function unescape(s,   out, c2) {
-			out = ""
-			while (s != "") {
-				c2 = substr(s, 1, 2)
-				if (c2 == "\\n") { out = out "\n"; s = substr(s, 3); continue }
-				if (c2 == "\\t") { out = out "\t"; s = substr(s, 3); continue }
-				if (c2 == "\\\"") { out = out "\""; s = substr(s, 3); continue }
-				if (c2 == "\\\\") { out = out "\\"; s = substr(s, 3); continue }
-				if (substr(s, 1, 1) == "\"") break
-				out = out substr(s, 1, 1); s = substr(s, 2)
-			}
-			return out
-		}
-		/"type":"message_end"/ && /"role":"assistant"/ {
-			rest = $0; text = ""
-			while ((i = index(rest, "\"type\":\"text\",\"text\":\"")) > 0) {
-				rest = substr(rest, i + 22)
-				text = text unescape(rest)
-				rest = substr(rest, 2)
-			}
-			if (text != "") last = text
-		}
-		/^[[:space:]]*\{[[:space:]]*"role":"assistant"[[:space:]]*,[[:space:]]*"content":/ {
-			i = index($0, "\"content\":\"")
-			if (i > 0) {
-				t = unescape(substr($0, i + 11))
-				if (t != "") last = t
-			}
-			next
-		}
-		NF && !/^[[:space:]]*\{[[:space:]]*"role":/ && !/^\{/ && !/^\}/ { plain = plain $0 "\n" }
-		# Leading blank lines were stripped by a second awk in the caller. Doing
-		# it here saves a process on every answer, and `plain` cannot start with
-		# one because only non-empty lines are appended to it.
-		END {
-			sub(/^\n+/, "", last)
-			# A structured message is the answer; plain lines are the fallback
-			# for harnesses that never speak JSON. The old order let a stray
-			# plain line beat the parsed message.
-			if (last != "") printf "%s\n", last
-			else if (plain != "") printf "%s", plain
-		}
-	'
-}
-
-trace_ask() {
-	[ "$trace_want" = off ] && return 0
-	if [ -z "${TERAT_OTLP:-}" ] || [ ! -s "$tmp" ]; then
-		return 0
-	fi
-	self=$0
-	[ -L "$self" ] && self=$(readlink "$self" 2>/dev/null) && [ -n "$self" ] || self=$0
-	trace_dir=$(dir_of "$self")
-	if [ ! -r "$trace_dir/terat-trace.awk" ]; then
-		printf 'terat: tracing is on but terat-trace.awk is not beside %s\n' "$self" >&2
-		printf 'terat: no trace was sent for this question\n' >&2
-		return 0
-	fi
-	[ -n "$started" ] || started=$(now_ms)
-	trace=$trace_id
-	[ -n "$trace" ] || trace=$(od -An -tx1 -N16 /dev/urandom 2>/dev/null | tr -d ' \n')
-	case $trace in
-	????????????????????????????????) ;;
-	*) trace=$(printf '%08x%08x%08x%08x' $$ "$(date +%s)" 0 1) ;;
-	esac
-	body=$(mktemp "${tmp_base%/}/terat.trace.XXXXXX" 2>/dev/null)
-	if [ -z "$body" ]; then
-		body=${tmp_base%/}/terat.trace.$$
-		(umask 077; : >"$body") 2>/dev/null
-	fi
-	TERAT_TRACE_Q=$q TERAT_TRACE_A=$ans TERAT_TRACE_CWD=$PWD \
-		awk -v trace="$trace" \
-		-v seed="$(printf '%s' "$trace" | cut -c1-9)" \
-		-v nowms="$(now_ms)" \
-		-v began="$started" \
-		-f "$trace_dir/terat-trace.awk" "$tmp" >"$body" 2>/dev/null
-	if [ -s "$body" ] && command -v curl >/dev/null 2>&1; then
-		auth=
-		[ -n "${TERAT_OTLP_KEY:-}" ] && auth="Authorization: Bearer $TERAT_OTLP_KEY"
-		dbg=
-		case ${TERAT_OTLP_DEBUG:-} in
-		'' | 0 | no | false) ;;
-		1 | yes | true) dbg=$tmp_base/terat.otlp.log ;;
-		*) dbg=$TERAT_OTLP_DEBUG ;;
-		esac
-		(
-			# Detach from the caller's stdio. This is backgrounded, but a
-			# background child still holds terat's stdout open, so
-			# `out=$(terat ...)`, a pipe, or CI waits for curl to finish: 73ms
-			# became 1258ms on this machine with tracing on. A terminal shows
-			# nothing, because there the pipe is not being read to EOF.
-			exec </dev/null >/dev/null 2>&1
-			code=$(curl -sS -m 10 -X POST "$TERAT_OTLP" \
-				-H 'Content-Type: application/json' \
-				${auth:+-H "$auth"} \
-				--data-binary @"$body" \
-				-o "$body.res" -w '%{http_code}' 2>"$body.err")
-			if [ -n "$dbg" ]; then
-				{
-					printf '%s %s %s\n' \
-						"$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null)" \
-						"${code:-curl-failed}" "$TERAT_OTLP"
-					[ -s "$body.res" ] && sed 's/^/  response: /' "$body.res" | head -5
-					[ -s "$body.err" ] && sed 's/^/  stderr: /' "$body.err" | head -5
-				} >>"$dbg" 2>/dev/null
-			fi
-			rm -f "$body.res" "$body.err" "$body"
-		) &
-	else
-		rm -f "$body"
-	fi
-}
-
-if [ ! -s "$tmp" ]; then
-	[ -s "$tmp.err" ] && head -5 "$tmp.err" >&2
-	if [ -e "$tmp.to" ]; then
-		printf 'terat: no output for %ss with no tool running, so the run looks stuck\n' "$max" >&2
-	elif [ "$rc" -eq 0 ]; then
-		printf 'terat: no answer (the harness exited 0 and printed nothing)\n' >&2
-	else
-		printf 'terat: no answer (the harness exited %s)\n' "$rc" >&2
-	fi
-	give_up
-fi
-
-# Decide the protocol once, at answer time too: a harness that exits before a
-# poll leaves json_seen empty, and treating its plain text as an unknown
-# protocol made answer() fork awk for a one-line reply.
-if [ -z "$json_seen" ] && [ -z "$json_stream" ]; then
-	if IFS= read -r _an <"$tmp" 2>/dev/null; then
-		case $_an in
-		'{'*) json_seen=1 ;;
-		*) json_seen=2 ;;
-		esac
-	fi
-fi
-if [ "$json_stream" = 1 ] || [ "$json_seen" = 1 ]; then
-	ans=$(answer <"$tmp")
-else
-	# Plain text answer with builtins only. Same lines as answer()'s `plain`:
-	# non-empty lines joined by newlines, leading blanks dropped.
-	ans=''
-	while IFS= read -r _an || [ -n "$_an" ]; do
-		case $_an in
-		*[![:space:]]*) ;;
-		*) continue ;;
-		esac
-		if [ -z "$ans" ]; then ans=$_an; else ans="$ans
-$_an"; fi
-	done <"$tmp"
-fi
-label() {
-	case ${ans%%[![:space:]]*} in
-	'') printf '%s: %s\n' "${TERAT_NAME:-Pi}" "$ans" ;;
-	*) printf '%s:%s\n' "${TERAT_NAME:-Pi}" "$ans" ;;
-	esac
-}
-
-if [ "$rc" -ne 0 ] && [ -n "$ans" ] && [ ! -e "$tmp.stopped" ]; then
-	printf 'terat: the harness exited %s; it said:\n' "$rc" >&2
-	printf '%s\n' "$ans" >&2
-	give_up
-fi
-
-if [ -z "$ans" ]; then
-	msg=$(sed -n 's/.*"type":"error"[^}]*"message":"\([^"]*\)".*/\1/p' "$tmp" 2>/dev/null | head -1)
-	if [ -z "$msg" ]; then
-		msg=$(awk '
-			/"errorMessage":"/ {
-				i = index($0, "\"errorMessage\":\"") + 16
-				rest = substr($0, i); out = ""
-				while (rest != "") {
-					c = substr(rest, 1, 2)
-					if (c == "\\\"") { out = out "\""; rest = substr(rest, 3); continue }
-					if (c == "\\\\") { out = out "\\"; rest = substr(rest, 3); continue }
-					if (substr(rest, 1, 1) == "\"") break
-					out = out substr(rest, 1, 1); rest = substr(rest, 2)
-				}
-				if (out != "") { print out; exit }
-			}' "$tmp" 2>/dev/null)
-	fi
-	[ -n "$msg" ] || msg=$(grep -v '^[[:space:]]*$' "$tmp.err" 2>/dev/null | head -1)
-	if [ -e "$tmp.to" ]; then
-		printf 'terat: no output for %ss with no tool running, so the run looks stuck\n' "$max" >&2
-	elif [ -n "$msg" ]; then
-		printf 'terat: %s\n' "$msg" >&2
-	else
-		printf 'terat: no answer (the run ended without a reply)\n' >&2
-	fi
-	give_up
-fi
-
-if [ -n "${exec_json:-}" ]; then
-	printf '{"type":"run.completed","status":"completed","exit_code":0,"agent":"%s","model":"%s","workspace":"%s","answer":"%s"}\n' \
-		"$(json_quote "${agent:-}")" "$(json_quote "${cfg_model:-}")" "$(json_quote "$PWD")" \
-		"$(json_quote "$ans")"
-elif tty_out; then
-	if [ "$stream_used" != 1 ]; then
-		cols=${COLUMNS:-}
-		if [ -z "$cols" ]; then
-			# stty prints one line, "rows cols". Taking the second field with shell
-			# expansion avoids the awk this used to pipe to on every tty answer.
-			_size=$(stty size </dev/tty 2>/dev/null)
-			case $_size in
-			*' '*) cols=${_size#* } ;;
-			esac
-		fi
-		[ -n "$cols" ] || cols=$(tput cols 2>/dev/null)
-		case $cols in ''|*[!0-9]*) cols=80 ;; esac
-		[ "$cols" -ge 20 ] || cols=80
-		[ -n "${TERAT_TTY:-}" ] || [ -n "${spin_kept:-}" ] || printf '\n'
-		case ${ans%%[![:space:]]*} in
-		'') line="${TERAT_NAME:-Pi}: $ans" ;;
-		*) line="${TERAT_NAME:-Pi}:$ans" ;;
-		esac
-		# Fold only when a line is actually wider than the terminal. A short
-		# answer used to pay for fold (and for stty|awk finding the width) even
-		# when there was nothing to wrap.
-		wide=0
-		_rest=$line
-		while :; do
-			_seg=${_rest%%"$nl"*}
-			[ "${#_seg}" -ge "$cols" ] && { wide=1; break; }
-			case $_rest in
-			*"$nl"*) _rest=${_rest#*"$nl"} ;;
-			*) break ;;
-			esac
-		done
-		if [ "$wide" = 1 ] && command -v fold >/dev/null 2>&1; then
-			printf '%s\n' "$line" | fold -s -w $((cols - 1))
-		else
-			printf '%s\n' "$line"
-		fi
-	fi
-else
-	printf '%s\n' "$ans"
-fi
-if [ ! -e "$thread" ]; then
-	(umask 077; : >"$thread") 2>/dev/null
-fi
-printf 'user: %s\nassistant: %s\n' "$q" "$ans" 2>/dev/null >>"$thread"
-
-trace_ask
-tmp_files
