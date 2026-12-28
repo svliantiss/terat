@@ -83,6 +83,7 @@ no suggestion. None of them should produce a hint:
 | `false` | nothing, no rule matches a bare failure |
 | `ls /nonexistent-path-xyz` | nothing, a real error with no correction |
 | `xyzzy` | nothing, too far from any real command |
+| `imsg send --to 1 --text hi` | nothing, a missing tool is not repaired into `mg`/`mesg` |
 | `git log` then `q`, or Ctrl-C | nothing, 130 and 141 count as success |
 | `mkdir -p foo/bar` | nothing, already correct |
 

@@ -4549,11 +4549,18 @@ source "$1/extras/terat-hints.zsh"
 _terat_hint_install
 print -r -- "h1=$(_terat_hint_closest gti git gt gtail git ls cat sl)"
 print -r -- "azhw=${_terat_hint_azhw:-0} prev=$_terat_hint_prev_tab tab=$(bindkey "^I" | sed -n "1s/.* //p")"
+zle() { :; }
+_terat_fix="ls -la"
+_terat_hint_line_init
+print -r -- "h2=[$(_terat_hint_closest imsg mg mesg msg mig ls)]"
+print -r -- "h3=[$(_terat_hint_closest lsit ls git)]"
+print -r -- "pd=[$POSTDISPLAY]"
+unfunction zle
 _terat_hint_uninstall
 print -r -- "after=$(bindkey "^I" | sed -n "1s/.* //p")"
 ' _ "$D" 2>&1)
 case $hout in
-*'h1=git'*'azhw=1'*'prev=_terat_tab'*'tab=_terat_hint_tab'*'after=_terat_tab'*) ;;
+*'h1=git'*'azhw=1'*'prev=_terat_tab'*'tab=_terat_hint_tab'*'h2=[]'*'h3=[ls]'*'pd=[[tab] ls -la]'*'after=_terat_tab'*) ;;
 *) fail "hints clobbered the host Tab/pre-redraw: [$hout]" ;;
 esac
 note="$note+hint-host"

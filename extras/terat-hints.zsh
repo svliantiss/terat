@@ -232,12 +232,18 @@ _terat_hint_closest() {
 				# A one letter candidate is never a useful repair: `sl` was being
 				# "corrected" to `l`. The old guard, kept.
 				if (n < 2 || n < minlen || n > maxlen) continue
+				# A typo keeps a real start or is a transposition/anagram.
+				# Without that, a missing tool gets "fixed" into an unrelated
+				# short binary: imsg send -> mg send (or mesg send).
+				wan = anagram(want, w)
+				p = length(want)
+				if (p > 2) p = 2
+				if (!wan && substr(want, 1, p) != substr(w, 1, p)) continue
 				dist = ed(want, w)
 				if (dist < bestd) { bestd = dist; best = w; continue }
 				if (dist == bestd && best != "") {
 					# Tie break, in order: anagram first (sl to ls), then shorter,
 					# then lexicographic, so the answer never depends on hash order.
-					wan = anagram(want, w)
 					ban = anagram(want, best)
 					if (wan > ban) best = w
 					else if (wan == ban && (n < length(best) || (n == length(best) && w < best))) best = w
@@ -383,7 +389,7 @@ _terat_hint_line_init() {
 		_terat_hint_orig_line_init
 	fi
 	if [[ -n $_terat_fix ]]; then
-		_terat_hint_paint "  [tab] $_terat_fix"
+		_terat_hint_paint "[tab] $_terat_fix"
 	else
 		_terat_hint_unpaint
 		POSTDISPLAY=
