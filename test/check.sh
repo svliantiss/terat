@@ -946,6 +946,33 @@ case $acp_out in
 esac
 note="$note+acp-engine"
 
+# Task telemetry: adapter attribution and the idempotency key reach the task
+# artifacts and the ACP result, with timing and usage fields.
+rm -rf /tmp/tattrstate
+acp_tel=$(
+	{
+		printf '%s\n' \
+			'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}' \
+			'{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp","_meta":{"terat":{"harness":"dsh","parentSessionId":"dsh-parent","parentTaskId":"parent-task","parentConversationId":"conv-1","parentTurnId":"turn-1","parentOrgId":"org-1","parentAgentId":"agent-1","parentToolId":"tool-1"}}}}' \
+			'{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"sess_1","prompt":[{"type":"text","text":"say it"}],"_meta":{"terat":{"idempotencyKey":"ik-attr","parentToolId":"tool-2"}}}}'
+		sleep 2
+	} |
+	TERAT_CMD=/tmp/acpstub.sh TERAT_STATE_DIR=/tmp/tattrstate XDG_CONFIG_HOME="$D/home" sh "$D/terat" acp 2>/dev/null)
+case $acp_tel in
+*'"usage":'*'"parent_task_id":"parent-task"'*'"parent_session_id":"dsh-parent"'*'"parent_conversation_id":"conv-1"'*'"parent_turn_id":"turn-1"'*'"parent_org_id":"org-1"'*'"parent_agent_id":"agent-1"'*'"parent_tool_id":"tool-2"'*'"harness":"dsh"'*'"trace_id":"'*'"span_id":"'*'"idempotency_key":"ik-attr"'*'"wall_ms":'*'"queue_ms":'*'"setup_ms":'*'"model_calls":0'*'"tool_calls":0'*'"diff":{'*) ;;
+*) fail "ACP task usage did not carry attribution and timing: [$acp_tel]" ;;
+esac
+tusage=$(find /tmp/tattrstate/sessions -name usage.json -print -quit 2>/dev/null)
+tcontext=$(find /tmp/tattrstate/sessions -name context -print -quit 2>/dev/null)
+case $tusage in '' | *[!0-9A-Za-z/_.-]*) fail "usage.json was not written: [$tusage]" ;; esac
+[ -s "$tusage" ] || fail "usage.json is missing from the task directory"
+grep -q '"harness":"dsh"' "$tusage" || fail "usage.json lost the harness"
+grep -q '"parent_tool_id":"tool-2"' "$tusage" || fail "usage.json lost the prompt override"
+[ -s "$tcontext" ] || fail "task context file is missing"
+grep -q '^harness=dsh$' "$tcontext" || fail "task context lost the harness"
+grep -q '^parent_session=dsh-parent$' "$tcontext" || fail "task context lost the parent session"
+note="$note+acp-attr"
+
 cat >/tmp/acpesc.sh <<'SH'
 #!/bin/sh
 cat >/dev/null

@@ -1,0 +1,58 @@
+# Flywheel benchmark
+
+`test/flywheel-bench.py` measures delegated worker tasks with exact attribution
+from terat's task `usage.json`. Every task is one terat ACP task through the
+generic `delegate` adapter on a fresh worktree; the worker uses the configured
+node and agent (default `fast-acp`). Reports are retained under
+`research.local/bench/flywheel/` (`latest.json`, `latest.md`, and a timestamped
+pair) so before/after comparisons use the same tasks and quality gates.
+
+## Run
+
+```sh
+# On a machine with ~/.local/bin/delegate installed; the fixture is created on
+# the node (default /tmp/terat-flywheel-fixture), and worktrees stay for review.
+test/flywheel-bench.py --node svlbox --agent fast-acp
+
+# A subset or repeat, comparing before/after a worker change:
+test/flywheel-bench.py --node svlbox --tasks read-only,review,long-context --repeats 2
+test/flywheel-bench.py --node local --agent pi --tasks all --out /tmp/pi-bench
+```
+
+Options: `--node NAME` (empty uses `FLYWHEEL_NODE` or the terat node selection),
+`--agent`, `--model`, `--tasks` (comma list or `all`), `--repeats`, `--repo`
+(existing repo instead of the fixture), `--fixture-repo`, `--workspace-mode`,
+`--timeout` seconds, `--out DIR`, `--no-setup`.
+
+Environment overrides: `FLYWHEEL_DELEGATE`, `FLYWHEEL_NODE`, `FLYWHEEL_AGENT`,
+`FLYWHEEL_MODEL`, `FLYWHEEL_REPO`, `FLYWHEEL_FIXTURE`, `FLYWHEEL_OUT`,
+`FLYWHEEL_TIMEOUT`.
+
+## Tasks and quality checks
+
+| Task | Worker prompt (shortened) | Quality gate |
+| --- | --- | --- |
+| `read-only` | read the codename from README | answer contains `OSPREY-42` |
+| `multi-file` | fix the failing test, update README, run test | `./test.sh` exits 0 and diff has ≥ 2 files |
+| `debug` | find and fix the failing test with the shell | test exits 0 and tool_calls ≥ 1 |
+| `review` | review the shell library without editing | answer names the bug and diff files = 0 |
+| `long-context` | find the sentinel line in a 2000-line file | answer contains line `1234` |
+| `concurrent` | two independent tasks in parallel worktrees | both succeed and expected answers match |
+
+The report keeps per-task `task_id`, worktree `workspace`, `branch`, runner
+wall time, task `wall_ms`/`queue_ms`/`setup_ms`, model calls, tool calls,
+prompt/cached/completion tokens, retries and diff summary. A failing quality
+gate makes `RESULT=FAIL` and exits nonzero; a rejected experiment is retained
+as its own report file.
+
+## Flywheel protocol
+
+1. Pick one hypothesis and one named metric (e.g. fewer tool round trips, higher
+   cache-read share, lower setup time).
+2. Run the suite before and after on the same node, repo, agent and task set.
+3. Keep the change only when the measured metric improves and no quality gate
+   or success count regresses. Record rejected hypotheses with their report.
+4. Feed the confirmed improvement into the next baseline.
+
+The latest baseline table is in `docs/flywheel-baseline.md`; raw reports are
+retained on the machine that ran them.

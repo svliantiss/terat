@@ -17,10 +17,16 @@ scattered through the run, is the version that rots.
 | `opencode` | `opencode run` | yes | `OPENCODE_CONFIG_DIR` → `opencode.json` | `options.headers` |
 | `grok` | `grok -p {}` | yes | `GROK_BASE_URL`, `GROK_API_KEY` | — cannot join |
 | `zerostack` | `zerostack -p {}` | yes | `ZS_CONFIG_DIR` → `config.toml` | none |
-| `fast-acp` | `fast-acp -p` | none | `TERAT_URL`, `TERAT_KEY`, `TERAT_MODEL` env | none |
+| `fast-acp` | `fast-acp -p` | none | `TERAT_URL`, `TERAT_KEY`, `TERAT_MODEL` env | `TERAT_TASK_ID`/`TERAT_TRACE_*` env headers |
 
 `fast-acp -p` reads the question on stdin, so it has no `{}` placeholder;
 terat passes the prompt through stdin and keeps argv free of it.
+
+Task attribution travels beside the trace: ACP tasks export `TERAT_TASK_ID`,
+session/parent ids, harness and node/model to the worker, and fast-acp sends
+them as `x-zevo-*` headers plus `traceparent`. pi receives the same labels in
+its generated `models.json` provider `headers`. These labels are observability;
+the gateway still authorizes and bills by the bearer key.
 
 ### Non-interactive capabilities differ
 

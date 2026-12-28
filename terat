@@ -477,6 +477,10 @@ cfg_key=${TERAT_KEY:-$cfg_key}
 cfg_model=${TERAT_MODEL:-$cfg_model}
 cfg_think=${TERAT_THINKING:-$cfg_think}
 [ -n "${TERAT_ACP_MODEL:-}" ] && cfg_model=$TERAT_ACP_MODEL
+[ -n "$cfg_model" ] && {
+	TERAT_ATTRIB_MODEL=$cfg_model
+	export TERAT_ATTRIB_MODEL
+}
 think_arg=''
 codex_think=''
 if [ -n "$cfg_think" ]; then
@@ -525,8 +529,33 @@ if [ -n "$cfg_url$cfg_key$cfg_model" ]; then
 			pdir=$run_dir/pi
 			umask 077
 			mkdir -p "$pdir" 2>/dev/null
-			printf '{"providers":{"terat":{"baseUrl":"%s","api":"openai-completions","apiKey":"%s","models":[{"id":"%s","input":["text","image"]}]}}}\n' \
-				"$cfg_url" "${cfg_key:-none}" "${cfg_model:-none}" \
+			# Provider headers carry task/harness labels, and the same trace
+			# context the other harnesses receive. One awk call avoids escapes
+			# by hand and leaves the JSON empty when there is no attribution.
+			pi_attr_hdr=$(awk 'BEGIN {
+				pairs = "x-zevo-task-id:TERAT_TASK_ID,x-zevo-parent-task-id:TERAT_PARENT_TASK_ID,x-zevo-session-id:TERAT_SESSION_ID,x-zevo-parent-session-id:TERAT_PARENT_SESSION_ID,x-zevo-parent-conversation-id:TERAT_PARENT_CONVERSATION_ID,x-zevo-parent-turn-id:TERAT_PARENT_TURN_ID,x-zevo-parent-org-id:TERAT_PARENT_ORG_ID,x-zevo-parent-agent-id:TERAT_PARENT_AGENT_ID,x-zevo-parent-tool-id:TERAT_PARENT_TOOL_ID,x-zevo-harness:TERAT_HARNESS,x-zevo-agent:TERAT_AGENT,x-zevo-node:TERAT_NODE,x-zevo-model:TERAT_ATTRIB_MODEL"
+				n = split(pairs, a, ",")
+				out = ""
+				for (i = 1; i <= n; i++) {
+					split(a[i], b, ":"); v = ENVIRON[b[2]]
+					gsub(/[[:cntrl:]]+/, " ", v)
+					if (v == "") continue
+					gsub(/\\/, "\\\\", v); gsub(/"/, "\\\"", v)
+					out = out (out == "" ? "" : ",") "\"" b[1] "\":\"" v "\""
+				}
+				tp = ENVIRON["TERAT_TRACEPARENT"]
+				if (tp == "") {
+					t = ENVIRON["TERAT_TRACE_ID"]; sp = ENVIRON["TERAT_TRACE_SPAN"]
+					if (length(t) == 32 && length(sp) == 16) tp = "00-" t "-" sp "-01"
+				}
+				if (tp != "") {
+					gsub(/[[:cntrl:]]+/, " ", tp); gsub(/\\/, "\\\\", tp); gsub(/"/, "\\\"", tp)
+					out = out (out == "" ? "" : ",") "\"traceparent\":\"" tp "\""
+				}
+				if (out != "") printf ",\"headers\":{%s}", out
+			}')
+			printf '{"providers":{"terat":{"baseUrl":"%s","api":"openai-completions","apiKey":"%s","models":[{"id":"%s","input":["text","image"]}]%s}}}\n' \
+				"$cfg_url" "${cfg_key:-none}" "${cfg_model:-none}" "$pi_attr_hdr" \
 				>"$pdir/models.json" 2>/dev/null
 			printf '{"defaultProvider":"terat","defaultModel":"%s"}\n' "${cfg_model:-none}" \
 				>"$pdir/settings.json" 2>/dev/null
@@ -699,6 +728,16 @@ if [ "$agent" = fast-acp ]; then
 	*) FAST_ACP_YOLO=1 ;;
 	esac
 	export FAST_ACP_ALLOW FAST_ACP_YOLO
+	# ACP task telemetry paths are handed to the worker through terat so the
+	# harness never has to know where a task directory is.
+	if [ -z "${FAST_ACP_USAGE_FILE:-}" ] && [ -n "${TERAT_WORKER_USAGE_FILE:-}" ]; then
+		FAST_ACP_USAGE_FILE=$TERAT_WORKER_USAGE_FILE
+		export FAST_ACP_USAGE_FILE
+	fi
+	if [ -z "${FAST_ACP_EVENTS_FILE:-}" ] && [ -n "${TERAT_EVENTS_FILE:-}" ]; then
+		FAST_ACP_EVENTS_FILE=$TERAT_EVENTS_FILE
+		export FAST_ACP_EVENTS_FILE
+	fi
 fi
 if [ -n "${TERAT_CMD:-}" ]; then
 	pi_cmd=$TERAT_CMD
@@ -2631,6 +2670,20 @@ mode == "meta" {
 	next
 }
 
+# Attribution fields inside _meta.terat. They are identifiers and harness
+# labels, never prompt text; controls are flattened and each is one line.
+mode == "attrib" {
+	v = meta_value($0, "harness"); gsub(/[[:cntrl:]]+/, " ", v); printf "harness=%s\n", v
+	v = meta_value($0, "parentSessionId"); gsub(/[[:cntrl:]]+/, " ", v); printf "parent_session=%s\n", v
+	v = meta_value($0, "parentTaskId"); gsub(/[[:cntrl:]]+/, " ", v); printf "parent_task=%s\n", v
+	v = meta_value($0, "parentConversationId"); gsub(/[[:cntrl:]]+/, " ", v); printf "parent_conversation=%s\n", v
+	v = meta_value($0, "parentTurnId"); gsub(/[[:cntrl:]]+/, " ", v); printf "parent_turn=%s\n", v
+	v = meta_value($0, "parentOrgId"); gsub(/[[:cntrl:]]+/, " ", v); printf "parent_org=%s\n", v
+	v = meta_value($0, "parentAgentId"); gsub(/[[:cntrl:]]+/, " ", v); printf "parent_agent=%s\n", v
+	v = meta_value($0, "parentToolId"); gsub(/[[:cntrl:]]+/, " ", v); printf "parent_tool=%s\n", v
+	next
+}
+
 # The `mcpServers` array, one server per line, as name TAB type TAB command TAB
 # args...  ACP sends it on session/new and expects the agent to connect to each
 # one; ignoring it meant a client configured an MCP server, got a session back,
@@ -2906,6 +2959,52 @@ __TERAT_ACP_AWK__
 	}
 	acp_meta() {
 		printf '%s' "$2" | awk -v mode=meta -v k="$1" -f "$acp_awk"
+	}
+	acp_attrib_read() {
+		acp_ar_harness='' acp_ar_parent_session='' acp_ar_parent_task=''
+		acp_ar_parent_conversation='' acp_ar_parent_turn='' acp_ar_parent_org=''
+		acp_ar_parent_agent='' acp_ar_parent_tool=''
+		_acp_ar=$(printf '%s' "$1" | awk -v mode=attrib -f "$acp_awk")
+		while IFS='=' read -r _acp_ark _acp_arv; do
+			case $_acp_ark in
+			harness) acp_ar_harness=$_acp_arv ;;
+			parent_session) acp_ar_parent_session=$_acp_arv ;;
+			parent_task) acp_ar_parent_task=$_acp_arv ;;
+			parent_conversation) acp_ar_parent_conversation=$_acp_arv ;;
+			parent_turn) acp_ar_parent_turn=$_acp_arv ;;
+			parent_org) acp_ar_parent_org=$_acp_arv ;;
+			parent_agent) acp_ar_parent_agent=$_acp_arv ;;
+			parent_tool) acp_ar_parent_tool=$_acp_arv ;;
+			esac
+		done <<EOF
+$_acp_ar
+EOF
+	}
+	acp_context_read() {
+		acp_ck_task_id='' acp_ck_session_id='' acp_ck_harness=''
+		acp_ck_parent_session='' acp_ck_parent_task='' acp_ck_parent_conversation=''
+		acp_ck_parent_turn='' acp_ck_parent_org='' acp_ck_parent_agent=''
+		acp_ck_parent_tool='' acp_ck_trace_id='' acp_ck_span_id=''
+		acp_ck_idemkey='' acp_ck_started_ms=''
+		[ -f "$1/context" ] || return 0
+		while IFS='=' read -r _acp_ck_k _acp_ck_v || [ -n "${_acp_ck_k:-}" ]; do
+			case $_acp_ck_k in
+			task_id) acp_ck_task_id=$_acp_ck_v ;;
+			session_id) acp_ck_session_id=$_acp_ck_v ;;
+			harness) acp_ck_harness=$_acp_ck_v ;;
+			parent_session) acp_ck_parent_session=$_acp_ck_v ;;
+			parent_task) acp_ck_parent_task=$_acp_ck_v ;;
+			parent_conversation) acp_ck_parent_conversation=$_acp_ck_v ;;
+			parent_turn) acp_ck_parent_turn=$_acp_ck_v ;;
+			parent_org) acp_ck_parent_org=$_acp_ck_v ;;
+			parent_agent) acp_ck_parent_agent=$_acp_ck_v ;;
+			parent_tool) acp_ck_parent_tool=$_acp_ck_v ;;
+			trace_id) acp_ck_trace_id=$_acp_ck_v ;;
+			span_id) acp_ck_span_id=$_acp_ck_v ;;
+			idempotency_key) acp_ck_idemkey=$_acp_ck_v ;;
+			started_ms) acp_ck_started_ms=$_acp_ck_v ;;
+			esac
+		done <"$1/context"
 	}
 	acp_paths() {
 		printf '%s' "$1" | awk -v mode=paths -f "$acp_awk"
@@ -3195,6 +3294,106 @@ __TERAT_ACP_AWK__
 			mv "$1/rc.tmp.$$" "$1/rc" 2>/dev/null ||
 			rm -f "$1/rc.tmp.$$" 2>/dev/null
 	}
+	# Every terminal task gets a stable usage.json next to its answer. Worker
+	# call string is key=value from fast-acp; identifiers come from context and
+	# meta; diff is counted from the workspace, never from command text.
+	acp_task_finalize() {
+		_acp_tf_d=$1
+		[ -d "$_acp_tf_d" ] || return 0
+		acp_context_read "$_acp_tf_d"
+		_acp_tf_status=''
+		IFS= read -r _acp_tf_status <"$_acp_tf_d/status" 2>/dev/null || :
+		_acp_tf_node='' _acp_tf_agent='' _acp_tf_model='' _acp_tf_workspace='' _acp_tf_branch='' _acp_tf_error=''
+		if [ -f "$_acp_tf_d/meta" ]; then
+			while IFS= read -r _acp_tf_l || [ -n "$_acp_tf_l" ]; do
+				case $_acp_tf_l in
+				node=*) _acp_tf_node=${_acp_tf_l#*=} ;;
+				agent=*) _acp_tf_agent=${_acp_tf_l#*=} ;;
+				model=*) _acp_tf_model=${_acp_tf_l#*=} ;;
+				workspace=*) _acp_tf_workspace=${_acp_tf_l#*=} ;;
+				branch=*) _acp_tf_branch=${_acp_tf_l#*=} ;;
+				error_code=*) _acp_tf_error=${_acp_tf_l#*=} ;;
+				esac
+			done <"$_acp_tf_d/meta"
+		fi
+		_acp_tf_model_calls=0 _acp_tf_tool_calls=0 _acp_tf_prompt=0 _acp_tf_cached=0
+		_acp_tf_completion=0 _acp_tf_request_ms=0 _acp_tf_tool_ms=0 _acp_tf_retries=0
+		if [ -f "$_acp_tf_d/worker-usage.txt" ]; then
+			while IFS='=' read -r _acp_tf_k _acp_tf_v || [ -n "${_acp_tf_k:-}" ]; do
+				case $_acp_tf_v in '' | *[!0-9]*) _acp_tf_n=0 ;; *) _acp_tf_n=$_acp_tf_v ;; esac
+				case $_acp_tf_k in
+				model_calls) _acp_tf_model_calls=$_acp_tf_n ;;
+				tool_calls) _acp_tf_tool_calls=$_acp_tf_n ;;
+				prompt_tokens) _acp_tf_prompt=$_acp_tf_n ;;
+				cached_tokens) _acp_tf_cached=$_acp_tf_n ;;
+				completion_tokens) _acp_tf_completion=$_acp_tf_n ;;
+				request_ms) _acp_tf_request_ms=$_acp_tf_n ;;
+				tool_ms) _acp_tf_tool_ms=$_acp_tf_n ;;
+				retries) _acp_tf_retries=$_acp_tf_n ;;
+				esac
+			done <"$_acp_tf_d/worker-usage.txt"
+		fi
+		_acp_tf_worker=0 _acp_tf_setup=0
+		if [ -f "$_acp_tf_d/times" ]; then
+			while IFS='=' read -r _acp_tf_k _acp_tf_v || [ -n "${_acp_tf_k:-}" ]; do
+				case $_acp_tf_v in '' | *[!0-9]*) _acp_tf_n=0 ;; *) _acp_tf_n=$_acp_tf_v ;; esac
+				case $_acp_tf_k in
+				worker_started_ms) _acp_tf_worker=$_acp_tf_n ;;
+				setup_ms) _acp_tf_setup=$_acp_tf_n ;;
+				esac
+			done <"$_acp_tf_d/times"
+		fi
+		_acp_tf_started=$acp_ck_started_ms
+		case $_acp_tf_started in '' | *[!0-9]*) _acp_tf_started=0 ;; esac
+		_acp_tf_now=$(now_ms)
+		case $_acp_tf_now in '' | *[!0-9]*) _acp_tf_now=0 ;; esac
+		_acp_tf_wall=0 _acp_tf_queue=0
+		if [ "$_acp_tf_started" -gt 0 ] && [ "$_acp_tf_now" -ge "$_acp_tf_started" ]; then
+			_acp_tf_wall=$((_acp_tf_now - _acp_tf_started))
+		fi
+		if [ "$_acp_tf_started" -gt 0 ] && [ "$_acp_tf_worker" -ge "$_acp_tf_started" ]; then
+			_acp_tf_queue=$((_acp_tf_worker - _acp_tf_started))
+		fi
+		_acp_tf_git=false _acp_tf_files=0 _acp_tf_added=0 _acp_tf_removed=0 _acp_tf_untracked=0
+		if command -v git >/dev/null 2>&1 && [ -n "$_acp_tf_workspace" ] &&
+			git -C "$_acp_tf_workspace" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+			_acp_tf_git=true
+			_acp_tf_files=$(git -C "$_acp_tf_workspace" status --porcelain 2>/dev/null |
+				awk 'END { print NR + 0 }')
+			_acp_tf_untracked=$(git -C "$_acp_tf_workspace" status --porcelain 2>/dev/null |
+				awk '$1 == "??" { n++ } END { print n + 0 }')
+			_acp_tf_stats=$({
+				git -C "$_acp_tf_workspace" diff --numstat 2>/dev/null
+				git -C "$_acp_tf_workspace" diff --cached --numstat 2>/dev/null
+			} | awk '{ a += $1; r += $2 } END { print a + 0, r + 0 }')
+			_acp_tf_added=${_acp_tf_stats%% *}
+			_acp_tf_removed=${_acp_tf_stats#* }
+		fi
+		case $_acp_tf_files in '' | *[!0-9]*) _acp_tf_files=0 ;; esac
+		case $_acp_tf_added in '' | *[!0-9]*) _acp_tf_added=0 ;; esac
+		case $_acp_tf_removed in '' | *[!0-9]*) _acp_tf_removed=0 ;; esac
+		case $_acp_tf_untracked in '' | *[!0-9]*) _acp_tf_untracked=0 ;; esac
+		_acp_tf_errfield=''
+		[ -n "$_acp_tf_error" ] &&
+			_acp_tf_errfield=",\"error_code\":\"$(acp_esc "$_acp_tf_error")\""
+		_acp_tf_json=$(printf '{"task_id":"%s","session_id":"%s","parent_task_id":"%s","parent_session_id":"%s","parent_conversation_id":"%s","parent_turn_id":"%s","parent_org_id":"%s","parent_agent_id":"%s","parent_tool_id":"%s","harness":"%s","node":"%s","agent":"%s","model":"%s","workspace":"%s","branch":"%s","trace_id":"%s","span_id":"%s","idempotency_key":"%s","status":"%s"%s,"wall_ms":%s,"queue_ms":%s,"setup_ms":%s,"model_calls":%s,"tool_calls":%s,"prompt_tokens":%s,"cached_tokens":%s,"completion_tokens":%s,"request_ms":%s,"tool_ms":%s,"retries":%s,"diff":{"git":%s,"files":%s,"added":%s,"removed":%s,"untracked":%s}}' \
+			"$(acp_esc "${acp_ck_task_id:-${_acp_tf_d##*/}}")" "$(acp_esc "$acp_ck_session_id")" \
+			"$(acp_esc "$acp_ck_parent_task")" "$(acp_esc "$acp_ck_parent_session")" \
+			"$(acp_esc "$acp_ck_parent_conversation")" "$(acp_esc "$acp_ck_parent_turn")" \
+			"$(acp_esc "$acp_ck_parent_org")" "$(acp_esc "$acp_ck_parent_agent")" \
+			"$(acp_esc "$acp_ck_parent_tool")" "$(acp_esc "$acp_ck_harness")" \
+			"$(acp_esc "$_acp_tf_node")" "$(acp_esc "$_acp_tf_agent")" \
+			"$(acp_esc "$_acp_tf_model")" "$(acp_esc "$_acp_tf_workspace")" \
+			"$(acp_esc "$_acp_tf_branch")" "$(acp_esc "$acp_ck_trace_id")" \
+			"$(acp_esc "$acp_ck_span_id")" "$(acp_esc "$acp_ck_idemkey")" \
+			"$(acp_esc "$_acp_tf_status")" "$_acp_tf_errfield" \
+			"$_acp_tf_wall" "$_acp_tf_queue" "$_acp_tf_setup" \
+			"$_acp_tf_model_calls" "$_acp_tf_tool_calls" "$_acp_tf_prompt" \
+			"$_acp_tf_cached" "$_acp_tf_completion" "$_acp_tf_request_ms" \
+			"$_acp_tf_tool_ms" "$_acp_tf_retries" "$_acp_tf_git" \
+			"$_acp_tf_files" "$_acp_tf_added" "$_acp_tf_removed" "$_acp_tf_untracked")
+		printf '%s\n' "$_acp_tf_json" >"$_acp_tf_d/usage.json" 2>/dev/null || :
+	}
 	acp_blocked() {
 		# Only the final answer is agent output; raw out/err also contain
 		# system prompts and tool descriptions that mention approval.
@@ -3459,6 +3658,9 @@ __TERAT_ACP_AWK__
 		acp_etid=${acp_etdir##*/}
 		acp_estatus=''
 		IFS= read -r acp_estatus <"$acp_etdir/status" 2>/dev/null || :
+		[ -f "$acp_etdir/usage.json" ] || acp_task_finalize "$acp_etdir"
+		acp_eusage=$(cat "$acp_etdir/usage.json" 2>/dev/null)
+		[ -n "$acp_eusage" ] || acp_eusage='{}'
 		acp_enode='' acp_eagent='' acp_emodel='' acp_eworkspace='' acp_ebranch='' acp_eerr=''
 		if [ -f "$acp_etdir/meta" ]; then
 			while IFS= read -r _acp_em_l || [ -n "$_acp_em_l" ]; do
@@ -3480,7 +3682,7 @@ __TERAT_ACP_AWK__
 		acp_ebranch_esc=$(acp_esc "$acp_ebranch")
 		acp_emeta="\"_meta\":{\"terat\":{\"task_id\":\"$acp_etid_esc\",\"status\":\"$acp_estatus\",\"node\":\"$acp_enode_esc\",\"agent\":\"$acp_eagent_esc\",\"model\":\"$acp_emodel_esc\",\"workspace\":\"$acp_eworkspace_esc\",\"branch\":\"$acp_ebranch_esc\""
 		[ -n "$acp_eerr" ] && acp_emeta="$acp_emeta,\"error_code\":\"$(acp_esc "$acp_eerr")\""
-		acp_emeta="$acp_emeta}}"
+		acp_emeta="$acp_emeta,\"usage\":$acp_eusage}}"
 		acp_chunk=''
 		acp_errmsg=''
 		acp_errcode=''
@@ -3502,7 +3704,7 @@ __TERAT_ACP_AWK__
 			[ -n "$acp_errmsg" ] || acp_errmsg="the agent failed"
 			acp_errmsg=$(acp_esc "$acp_errmsg")
 			acp_errcode_esc=$(acp_esc "$acp_errcode")
-			acp_eerdata="{\"code\":\"$acp_errcode_esc\",\"error_code\":\"$acp_errcode_esc\",\"task_id\":\"$acp_etid_esc\",\"status\":\"failed\",\"node\":\"$acp_enode_esc\",\"agent\":\"$acp_eagent_esc\",\"model\":\"$acp_emodel_esc\",\"workspace\":\"$acp_eworkspace_esc\",\"branch\":\"$acp_ebranch_esc\"}"
+			acp_eerdata="{\"code\":\"$acp_errcode_esc\",\"error_code\":\"$acp_errcode_esc\",\"task_id\":\"$acp_etid_esc\",\"status\":\"failed\",\"node\":\"$acp_enode_esc\",\"agent\":\"$acp_eagent_esc\",\"model\":\"$acp_emodel_esc\",\"workspace\":\"$acp_eworkspace_esc\",\"branch\":\"$acp_ebranch_esc\",\"usage\":$acp_eusage}"
 			;;
 		esac
 		acp_lock
@@ -3580,6 +3782,38 @@ __TERAT_ACP_AWK__
 		acp_thr=$(acp_var thread "$acp_tsid")
 		[ -n "$acp_thr" ] || acp_thr=$acp_sessdir/thread
 		acp_thr_mcp=$(acp_var mcp_json "$acp_tsid")
+		acp_context_read "$acp_tdir"
+		acp_task_started_ms=${acp_ck_started_ms:-$(now_ms)}
+		acp_worker_started_ms=$(now_ms)
+		acp_turn_setup_ms=''
+		TERAT_TASK_ID=${acp_ck_task_id:-$acp_ttask}
+		TERAT_SESSION_ID=${acp_ck_session_id:-$acp_tsid}
+		TERAT_PARENT_TASK_ID=$acp_ck_parent_task
+		TERAT_PARENT_SESSION_ID=$acp_ck_parent_session
+		TERAT_PARENT_CONVERSATION_ID=$acp_ck_parent_conversation
+		TERAT_PARENT_TURN_ID=$acp_ck_parent_turn
+		TERAT_PARENT_ORG_ID=$acp_ck_parent_org
+		TERAT_PARENT_AGENT_ID=$acp_ck_parent_agent
+		TERAT_PARENT_TOOL_ID=$acp_ck_parent_tool
+		TERAT_HARNESS=$acp_ck_harness
+		TERAT_NODE=$acp_node
+		TERAT_AGENT=$acp_agn
+		TERAT_TRACE_ID=$acp_ck_trace_id
+		TERAT_TRACE_SPAN=$acp_ck_span_id
+		if [ -n "$acp_ck_trace_id" ] && [ -n "$acp_ck_span_id" ]; then
+			TERAT_TRACEPARENT=00-${acp_ck_trace_id}-${acp_ck_span_id}-01
+		else
+			TERAT_TRACEPARENT=''
+		fi
+		TERAT_WORKER_USAGE_FILE=$acp_tdir/worker-usage.txt
+		TERAT_EVENTS_FILE=$acp_tdir/events.jsonl
+		export TERAT_TASK_ID TERAT_SESSION_ID TERAT_PARENT_TASK_ID TERAT_PARENT_SESSION_ID \
+			TERAT_PARENT_CONVERSATION_ID TERAT_PARENT_TURN_ID TERAT_PARENT_ORG_ID \
+			TERAT_PARENT_AGENT_ID TERAT_PARENT_TOOL_ID TERAT_HARNESS TERAT_NODE \
+			TERAT_AGENT TERAT_TRACE_ID TERAT_TRACE_SPAN TERAT_TRACEPARENT \
+			TERAT_WORKER_USAGE_FILE TERAT_EVENTS_FILE
+		printf 'worker_started_ms=%s\nsetup_ms=0\n' "$acp_worker_started_ms" \
+			>"$acp_tdir/times" 2>/dev/null || :
 		acp_update "$acp_tsid" user "$acp_q"
 
 		acp_outf=$acp_tdir/out
@@ -3636,6 +3870,10 @@ __TERAT_ACP_AWK__
 			return 0
 		fi
 
+		acp_turn_setup_ms=$(( $(now_ms) - acp_worker_started_ms ))
+		printf 'worker_started_ms=%s\nsetup_ms=%s\n' \
+			"$acp_worker_started_ms" "$acp_turn_setup_ms" \
+			>"$acp_tdir/times" 2>/dev/null || :
 		mux_wait "$acp_tsid" "$acp_tturn" "$acp_tdir"
 		acp_wait_rc=$?
 		if acp_turn_orphaned; then
@@ -3776,6 +4014,7 @@ __TERAT_ACP_AWK__
 					"${acp_sr_agent:-}" "${acp_sr_model:-}" \
 					"${acp_sr_workspace:-}" "${acp_sr_branch:-}" interrupted
 				[ -f "$acp_rt/rc" ] || acp_task_write_rc "$acp_rt" 130
+				acp_task_finalize "$acp_rt"
 			done
 		done
 	}
@@ -3953,6 +4192,17 @@ __TERAT_ACP_AWK__
 			# client set up a server, got a session, and the agent never launched it.
 			acp_mcp=$(printf '%s' "$acp_line" | awk -v mode=mcp -f "$acp_awk")
 			acp_set "acp_mcp_json_$acp_sid" "$acp_mcp"
+			# Adapter attribution for every task in this session. A missing or
+			# malformed value is empty metadata, never an authorization input.
+			acp_attrib_read "$acp_line"
+			acp_set "acp_harness_$acp_sid" "$acp_ar_harness"
+			acp_set "acp_parent_session_$acp_sid" "$acp_ar_parent_session"
+			acp_set "acp_parent_task_$acp_sid" "$acp_ar_parent_task"
+			acp_set "acp_parent_conversation_$acp_sid" "$acp_ar_parent_conversation"
+			acp_set "acp_parent_turn_$acp_sid" "$acp_ar_parent_turn"
+			acp_set "acp_parent_org_$acp_sid" "$acp_ar_parent_org"
+			acp_set "acp_parent_agent_$acp_sid" "$acp_ar_parent_agent"
+			acp_set "acp_parent_tool_$acp_sid" "$acp_ar_parent_tool"
 			acp_m=$(cfg_get model)
 			acp_opts=''
 			acp_vals=''
@@ -4113,12 +4363,36 @@ __TERAT_ACP_AWK__
 					"{\"code\":\"session_busy\",\"sessionId\":\"$(acp_esc "$acp_sid")\",\"task_id\":\"$(acp_esc "$acp_atask")\"}"
 				continue
 			fi
+			acp_attrib_read "$acp_line"
+			acp_ctx_harness=${acp_ar_harness:-$(acp_var harness "$acp_sid")}
+			acp_ctx_parent_session=${acp_ar_parent_session:-$(acp_var parent_session "$acp_sid")}
+			acp_ctx_parent_task=${acp_ar_parent_task:-$(acp_var parent_task "$acp_sid")}
+			acp_ctx_parent_conversation=${acp_ar_parent_conversation:-$(acp_var parent_conversation "$acp_sid")}
+			acp_ctx_parent_turn=${acp_ar_parent_turn:-$(acp_var parent_turn "$acp_sid")}
+			acp_ctx_parent_org=${acp_ar_parent_org:-$(acp_var parent_org "$acp_sid")}
+			acp_ctx_parent_agent=${acp_ar_parent_agent:-$(acp_var parent_agent "$acp_sid")}
+			acp_ctx_parent_tool=${acp_ar_parent_tool:-$(acp_var parent_tool "$acp_sid")}
+			acp_ctx_idemkey=$acp_idemkey
+			if [ -n "$acp_ctx_idemkey" ]; then
+				acp_ctx_idemkey=$(printf '%s' "$acp_ctx_idemkey" | tr '\r\n\t' '   ')
+			fi
 			acp_tn=$(acp_var active_turn "$acp_sid")
 			acp_tn=${acp_tn:-0}
 			acp_tn=$((acp_tn + 1))
 			acp_task_n=$((acp_task_n + 1))
 			acp_now=$(date +%s 2>/dev/null || printf 0)
 			acp_taskid=t_${acp_now}_$$_$acp_task_n
+			acp_ctx_trace_id=$(od -An -tx1 -N16 /dev/urandom 2>/dev/null | tr -d ' \n')
+			case $acp_ctx_trace_id in
+			????????????????????????????????) ;;
+			*) acp_ctx_trace_id=$(printf '%08x%08x%08x%08x' "$$" "$acp_now" "$acp_task_n" 0) ;;
+			esac
+			acp_ctx_span_id=$(od -An -tx1 -N8 /dev/urandom 2>/dev/null | tr -d ' \n')
+			case $acp_ctx_span_id in
+			????????????????) ;;
+			*) acp_ctx_span_id=$(printf '%08x%08x' "$$" "$acp_task_n") ;;
+			esac
+			acp_ctx_started_ms=$(now_ms)
 			acp_tdir=$acp_sessdir/tasks/$acp_taskid
 			if ! mkdir -p "$acp_tdir" 2>/dev/null; then
 				acp_error "$acp_id" -32000 'could not create the task record'
@@ -4131,7 +4405,13 @@ __TERAT_ACP_AWK__
 				: >"$acp_tdir/args" &&
 				printf '%s\n' "$$" >"$acp_tdir/owner" &&
 				printf '%s\n' "$acp_mux" >"$acp_tdir/mux" &&
-				printf '%s\n' "$acp_tn" >"$acp_tdir/turn") 2>/dev/null; then
+				printf '%s\n' "$acp_tn" >"$acp_tdir/turn" &&
+				printf 'task_id=%s\nsession_id=%s\nharness=%s\nparent_session=%s\nparent_task=%s\nparent_conversation=%s\nparent_turn=%s\nparent_org=%s\nparent_agent=%s\nparent_tool=%s\ntrace_id=%s\nspan_id=%s\nidempotency_key=%s\nstarted_ms=%s\n' \
+					"$acp_taskid" "$acp_sid" "$acp_ctx_harness" "$acp_ctx_parent_session" \
+					"$acp_ctx_parent_task" "$acp_ctx_parent_conversation" "$acp_ctx_parent_turn" \
+					"$acp_ctx_parent_org" "$acp_ctx_parent_agent" "$acp_ctx_parent_tool" \
+					"$acp_ctx_trace_id" "$acp_ctx_span_id" "$acp_ctx_idemkey" "$acp_ctx_started_ms" \
+					>"$acp_tdir/context") 2>/dev/null; then
 				rm -rf "$acp_tdir" 2>/dev/null
 				acp_error "$acp_id" -32000 'could not stage the prompt'
 				continue
