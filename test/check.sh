@@ -4382,7 +4382,7 @@ note="$note+answer-precedence"
 rm -rf /tmp/tfast9 && mkdir -p /tmp/tfast9/home /tmp/tfast9/cfg
 cat > /tmp/tfast9/fast-acp <<'SH'
 #!/bin/sh
-printf 'argc=%s\n' "$#"
+printf 'argc=%s yolo=%s allow=%s\n' "$#" "${FAST_ACP_YOLO:-unset}" "${FAST_ACP_ALLOW:-unset}"
 sed -n '1p'
 SH
 chmod +x /tmp/tfast9/fast-acp
@@ -4390,8 +4390,16 @@ out=$(cd /tmp && HOME=/tmp/tfast9/home XDG_CONFIG_HOME=/tmp/tfast9/cfg \
 	TERAT_THREAD=/tmp/tfast9/thread TERAT_TRACE=off TERAT_URL= TERAT_KEY= TERAT_MODEL= TERAT_CMD= \
 	PATH=/tmp/tfast9:$PATH "$D/terat" fast-acp q </dev/null 2>/dev/null)
 case $out in
-argc=1*'Question: q'*) ;;
+argc=1\ yolo=1\ allow=1*'Question: q'*) ;;
 *) fail "fast-acp got the prompt on argv instead of stdin: [$out]" ;;
+esac
+out=$(cd /tmp && HOME=/tmp/tfast9/home XDG_CONFIG_HOME=/tmp/tfast9/cfg \
+	TERAT_THREAD=/tmp/tfast9/thread TERAT_TRACE=off TERAT_URL= TERAT_KEY= TERAT_MODEL= TERAT_CMD= \
+	FAST_ACP_YOLO=0 \
+	PATH=/tmp/tfast9:$PATH "$D/terat" fast-acp q </dev/null 2>/dev/null)
+case $out in
+argc=1\ yolo=0\ allow=1*'Question: q'*) ;;
+*) fail "FAST_ACP_YOLO=0 did not keep the policy opt-out: [$out]" ;;
 esac
 note="$note+fast-acp-stdin"
 

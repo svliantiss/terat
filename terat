@@ -688,11 +688,18 @@ export TERAT_NAME TERAT_AGENT
 # terat promises the model a shell ("if checking something is quicker than
 # asking the user, check it"), so the harness has to be allowed to use one. The
 # opt-in lives here rather than in fast-acp's defaults because terat is the one
-# making the promise; fast-acp stays inert for every other caller. Commands may
-# read anything, may write inside the working directory, and are refused for
-# privilege, escape and unbounded execution; this is text inspection, not a
-# sandbox.
-[ "$agent" = fast-acp ] && { FAST_ACP_ALLOW=1; export FAST_ACP_ALLOW; }
+# making the promise; fast-acp stays inert for every other caller. For this
+# installation the default is yolo: the agent's shell commands run without an
+# approval gate, including downloads, brew and osascript. FAST_ACP_YOLO=0 keeps
+# the old text policy for that run. Neither is a sandbox.
+if [ "$agent" = fast-acp ]; then
+	FAST_ACP_ALLOW=1
+	case ${FAST_ACP_YOLO:-1} in
+	0 | off | no | false) FAST_ACP_YOLO=0 ;;
+	*) FAST_ACP_YOLO=1 ;;
+	esac
+	export FAST_ACP_ALLOW FAST_ACP_YOLO
+fi
 if [ -n "${TERAT_CMD:-}" ]; then
 	pi_cmd=$TERAT_CMD
 else

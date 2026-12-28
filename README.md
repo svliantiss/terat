@@ -158,16 +158,16 @@ and use their own file tools if they have one. A binary file is never inlined.
 installer. It is a minimal ACP agent and one-shot harness reading the same
 `TERAT_URL`, `TERAT_KEY`, and `TERAT_MODEL` values. terat's `fast-acp` row runs
 it and sets `FAST_ACP_ALLOW=1` for one-shot questions, which offers its `sh`
-tool. **It is not a read-only guarantee:** fast-acp can create/edit files and
-run shell commands inside its workspace. That policy inspects the command text;
-it is not a sandbox, and a
-determined command can get past it. Some commands still need approval
-(privilege, escape, interpreters, and repository-changing `git` operations, for
-example); fast-acp refuses those, and terat has no approval UI, so the agent may
-report in its answer that it was blocked. For strict read-only work, use a
-disposable git worktree or a read-only filesystem rather than relying on the
-agent's policy; `pi` can write files and run tests in a non-interactive run.
-If fast-acp is not installed, use `pi` or install fast-acp separately.
+tool. **It is not a read-only guarantee:** fast-acp can create or edit files and
+run shell commands as your user. For this installation the default is also
+`FAST_ACP_YOLO=1`, so commands run without an approval gate (including
+downloads, `brew` and `osascript`); set `FAST_ACP_YOLO=0` to restore fast-acp's
+text policy (reads free, writes inside the working directory, privilege and
+escape refused). Neither mode is a sandbox, so only give it work you trust. For
+strict read-only work, use a disposable git worktree or a read-only filesystem
+rather than relying on the agent's policy; `pi` can write files and run tests in
+a non-interactive run. If fast-acp is not installed, use `pi` or install
+fast-acp separately.
 
 Anything that reads the question on stdin or as a `{}` argument, and writes the
 answer on stdout, can be an agent today:

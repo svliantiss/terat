@@ -18,16 +18,16 @@ turns a shell script into a sandbox.
   authentication and accepts any absolute existing `cwd` as that user. Never
   expose it on a network socket.
 - Do not treat `terat acp` as an approval prompt. For fast-acp it runs the
-  agent with tools enabled (`terat` sets `FAST_ACP_ALLOW=1`); reads and writes
-  inside the working directory are allowed, but its policy still refuses some
-  commands with "that needs your approval" (privilege, escape, interpreters and
-  repository-changing `git` commands, for example). There is no approval UI in
-  terat, so the worker either stays within policy or gets a refusal the agent
-  may report as blocked; it does not silently gain approval. `pi` can write
-  files and run tests in a non-interactive run. fast-acp is not read-only either;
-  for strict read-only work use a disposable worktree or a read-only filesystem.
-  If you need per-command approval, use a client that speaks to fast-acp directly
-  and implements `session/request_permission`, or a real sandbox.
+  agent with tools enabled (`terat` sets `FAST_ACP_ALLOW=1`) and, by default,
+  `FAST_ACP_YOLO=1`: its shell commands run without an approval gate, including
+  downloads, `brew`, `sudo` and `osascript`. `FAST_ACP_YOLO=0` restores the text
+  policy that refuses privilege, escape, interpreters and repository-changing
+  `git` commands; neither mode is a sandbox. There is no approval UI in terat.
+  `pi` can write files and run tests in a non-interactive run. fast-acp is not
+  read-only either; for strict read-only work use a disposable worktree or a
+  read-only filesystem. If you need per-command approval, use a client that
+  speaks to fast-acp directly and implements `session/request_permission`, or a
+  real sandbox.
 - Keep the model key on the machine that runs the agent, in a mode-600 settings
   file or an environment variable fed from a secret manager. SSH does not copy
   it for you; do not put it in an SSH command line, `TERAT_CMD`, or a URL.
@@ -173,23 +173,24 @@ credentials, browser tokens, git configuration and any mounted secrets. Moving
 the real git configuration and keys. The tool policy is therefore a policy, not
 a sandbox:
 
-- fast-acp's single `sh` tool is text inspection: reads are allowed, writes are
-  allowed inside the working directory, privilege, escape, substitution and
-  some unbounded commands are refused. Named interpreters (`sh`, `python`,
-  `node`, `ruby`, ...) are on its refusal list, but build tools can still execute
-  code and the check is text-based, not a sandbox. The model can be wrong, and a
-  crafted command can get past text inspection. `terat` enables the tool for
-  fast-acp because its prompt promises a
-  shell; fast-acp's own one-shot mode keeps tools off unless a caller sets
-  `FAST_ACP_ALLOW=1`. In non-interactive use, commands that need approval are
-  refused rather than approved; fast-acp's own message is "that needs your
-  approval: it can change the machine" (or a more specific policy message). The
-  agent may mention the block in its answer, and terat exposes no approval
-  prompt. fast-acp can still write inside the workspace, so do not treat this
-  as a read-only guarantee; use a disposable worktree or read-only filesystem
-  when strict read-only is required. Use `pi` when the task needs file writes
-  and test execution that fast-acp's policy refuses, or drive fast-acp's ACP
-  mode from a client with a real permission UI.
+- fast-acp's single `sh` tool is text inspection in strict mode: reads are
+  allowed, writes inside the working directory are allowed, and privilege,
+  escape, substitution and some unbounded commands are refused. Named
+  interpreters (`sh`, `python`, `node`, `ruby`, ...) are on the refusal list,
+  but build tools can still execute code and the check is text-based, not a
+  sandbox. The model can be wrong, and a crafted command can get past text
+  inspection. `terat` enables the tool for fast-acp because its prompt promises
+  a shell, and defaults `FAST_ACP_YOLO=1` so the tool runs every command with an
+  extended tool deadline; `FAST_ACP_YOLO=0` restores the strict policy.
+  fast-acp's own one-shot mode keeps tools off unless a caller sets
+  `FAST_ACP_ALLOW=1`. In strict mode, commands that need approval are refused
+  rather than approved; fast-acp's own message is "that needs your approval: it
+  can change the machine" (or a more specific policy message), and terat exposes
+  no approval prompt. fast-acp can write inside the workspace, so do not treat
+  this as a read-only guarantee; use a disposable worktree or read-only
+  filesystem when strict read-only is required. Use `pi` when the task needs
+  file writes and test execution fast-acp refuses, or drive fast-acp's ACP mode
+  from a client with a real permission UI.
 - Other harnesses bring their own policies, sandboxes, approvals and
   configuration. terat does not make them uniform. ACP `session/request_permission`
   is not implemented by terat, so an approval prompt from a harness is not
