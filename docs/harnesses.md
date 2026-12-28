@@ -28,6 +28,11 @@ them as `x-zevo-*` headers plus `traceparent`. pi receives the same labels in
 its generated `models.json` provider `headers`. These labels are observability;
 the gateway still authorizes and bills by the bearer key.
 
+For the task usage record, fast-acp writes its own per-call event and usage
+files, while pi's JSON event stream is parsed by terat into the same task
+`events.jsonl` and `worker-usage.txt`. Neither path copies prompt or message
+bodies into those attribution files.
+
 ### Non-interactive capabilities differ
 
 The harnesses do not have the same tools or permission model when no person is

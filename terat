@@ -1891,6 +1891,75 @@ label() {
 	esac
 }
 
+# pi's JSON stream is the worker trace for that harness: one assistant
+# message_end is one model call, one tool_execution_end is one tool call. Emit
+# only labels, numbers and durations to the task files; prompt/message bodies
+# stay in the run temp and are never copied to attribution artifacts.
+if [ "$agent" = pi ] && [ -z "${TERAT_CMD:-}" ] &&
+	[ -n "${TERAT_EVENTS_FILE:-}${TERAT_WORKER_USAGE_FILE:-}" ]; then
+	case $json_stream in
+	1) _pi_json=1 ;;
+	*) [ "$json_seen" = 1 ] && _pi_json=1 || _pi_json='' ;;
+	esac
+	if [ -n "$_pi_json" ]; then
+		awk -v ev="${TERAT_EVENTS_FILE:-}" -v us="${TERAT_WORKER_USAGE_FILE:-}" \
+			-v model="$(json_quote "${cfg_model:-pi}")" '
+			function num(s, k,   pat, v) {
+				pat = "\"" k "\"[ \t]*:[ \t]*[-0-9.]+"
+				if (match(s, pat)) {
+					v = substr(s, RSTART, RLENGTH)
+					sub(/^.*:[ \t]*/, "", v)
+					return v + 0
+				}
+				return 0
+			}
+			function str(s, k,   pat, v) {
+				pat = "\"" k "\"[ \t]*:[ \t]*\"[^\"]*\""
+				if (match(s, pat)) {
+					v = substr(s, RSTART, RLENGTH)
+					sub(/^.*:[ \t]*"/, "", v)
+					sub(/"$/, "", v)
+					return v
+				}
+				return ""
+			}
+			{
+				line = $0
+				if (line ~ /"type"[ \t]*:[ \t]*"auto_retry_start"/) retries++
+				if (line ~ /"type"[ \t]*:[ \t]*"tool_execution_end"/) {
+					tool_calls++
+					d = num(line, "durationMs")
+					tool_ms += d
+					name = str(line, "toolName")
+					status = (line ~ /"isError"[ \t]*:[ \t]*true/) ? "error" : "ok"
+					if (ev != "")
+						print "{\"type\":\"tool_call\",\"turn\":" (model_calls > 0 ? model_calls : 1) ",\"tool\":\"" name "\",\"status\":\"" status "\",\"duration_ms\":" d ",\"result_bytes\":0,\"retry\":false}" >> ev
+				}
+				if (line ~ /"type"[ \t]*:[ \t]*"message_end"/ && line ~ /"role"[ \t]*:[ \t]*"assistant"/) {
+					model_calls++
+					usage = ""
+					if (match(line, /"usage"[ \t]*:[ \t]*\{[^}]*\}/))
+						usage = substr(line, RSTART, RLENGTH)
+					input = num(usage, "input")
+					output = num(usage, "output")
+					cr = num(usage, "cacheRead")
+					cw = num(usage, "cacheWrite")
+					pt = input + cr + cw
+					prompt_tokens += pt
+					cached_tokens += cr
+					completion_tokens += output
+					if (ev != "")
+						print "{\"type\":\"model_call\",\"turn\":" model_calls ",\"model\":\"" model "\",\"request_ms\":0,\"prompt_tokens\":" pt ",\"cached_tokens\":" cr ",\"completion_tokens\":" output ",\"tool_calls\":0}" >> ev
+				}
+			}
+			END {
+				if (us != "")
+					printf "model_calls=%d\ntool_calls=%d\nprompt_tokens=%d\ncached_tokens=%d\ncompletion_tokens=%d\nrequest_ms=0\ntool_ms=%d\nretries=%d\n", model_calls, tool_calls, prompt_tokens, cached_tokens, completion_tokens, tool_ms, retries > us
+			}
+		' "$tmp" 2>/dev/null || :
+	fi
+fi
+
 if [ "$rc" -ne 0 ] && [ -n "$ans" ] && [ ! -s "$tmp.stopped" ]; then
 	printf 'terat: the harness exited %s; it said:\n' "$rc" >&2
 	printf '%s\n' "$ans" >&2

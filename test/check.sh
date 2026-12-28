@@ -973,6 +973,35 @@ grep -q '^harness=dsh$' "$tcontext" || fail "task context lost the harness"
 grep -q '^parent_session=dsh-parent$' "$tcontext" || fail "task context lost the parent session"
 note="$note+acp-attr"
 
+# pi's JSON event stream is parsed into the same task usage/event artifacts:
+# one assistant message_end is one model call, tool_execution_end is one tool
+# call, and usage is split into prompt/cache/completion without prompt bodies.
+rm -rf /tmp/piattrbin /tmp/piattrhome /tmp/piattr-events /tmp/piattr-usage
+mkdir -p /tmp/piattrbin /tmp/piattrhome
+cat >/tmp/piattrbin/pi <<'PISH'
+#!/bin/sh
+cat >/dev/null
+printf '%s\n' \
+ '{"type":"session","version":3}' \
+ '{"type":"tool_execution_start","toolCallId":"c1","toolName":"bash","args":{"command":"x"}}' \
+ '{"type":"tool_execution_end","toolCallId":"c1","toolName":"bash","args":{"command":"x"},"result":{"content":[{"type":"text","text":"out"}]},"isError":false,"durationMs":12}' \
+ '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"PONG"}],"usage":{"input":100,"output":20,"cacheRead":30,"cacheWrite":5,"totalTokens":155,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}}}}' \
+ '{"type":"agent_settled","aborted":false}'
+PISH
+chmod +x /tmp/piattrbin/pi
+pi_out=$(TERAT_TRACE=off TERAT_CONFIG=/tmp/no-terat-settings XDG_CONFIG_HOME=/tmp/piattrhome \
+	PATH="/tmp/piattrbin:$PATH" TERAT_EVENTS_FILE=/tmp/piattr-events TERAT_WORKER_USAGE_FILE=/tmp/piattr-usage \
+	sh "$D/terat" pi 'q' 2>/dev/null)
+[ "$pi_out" = PONG ] || fail "pi JSON stream answer was not parsed: [$pi_out]"
+grep -q '^model_calls=1$' /tmp/piattr-usage || fail "pi telemetry missed the model call"
+grep -q '^tool_calls=1$' /tmp/piattr-usage || fail "pi telemetry missed the tool call"
+grep -q '^prompt_tokens=135$' /tmp/piattr-usage || fail "pi telemetry prompt split is wrong: $(cat /tmp/piattr-usage)"
+grep -q '^cached_tokens=30$' /tmp/piattr-usage || fail "pi telemetry cache split is wrong"
+grep -q '^completion_tokens=20$' /tmp/piattr-usage || fail "pi telemetry completion split is wrong"
+grep -q '"type":"tool_call"' /tmp/piattr-events || fail "pi tool event was not written"
+grep -q '"type":"model_call"' /tmp/piattr-events || fail "pi model event was not written"
+note="$note+pi-attr"
+
 cat >/tmp/acpesc.sh <<'SH'
 #!/bin/sh
 cat >/dev/null
