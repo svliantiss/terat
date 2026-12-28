@@ -381,9 +381,9 @@ input modality.
 
 On a terminal, a spinner turns below the question while the agent runs. It is
 drawn on the terminal, not in the answer, so piped output stays clean. While a
-reasoning model thinks, its latest thinking is shown in gray under the spinner
-and stays above the answer. `terat set live off` turns that line off;
-`TERAT_LIVE=off` does it for one run.
+reasoning model thinks, its latest thinking is shown in a constant gray under
+the spinner; the answer replaces it and it is not left above the answer.
+`terat set live off` turns that line off; `TERAT_LIVE=off` does it for one run.
 
 The spinner stops when the agent says it is done. For `pi --mode json`, terat
 watches for `agent_settled` (not `agent_end`, which pi can follow with a retry);

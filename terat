@@ -35,9 +35,9 @@ run_cleanup() {
 		# Explicit names, not a glob: TMPDIR can hold thousands of entries,
 		# and expanding `"$run_flat".*` became a 10ms directory scan.
 		rm -f "$run_flat" \
-			"$run_flat.attach" "$run_flat.elive" "$run_flat.err" \
+			"$run_flat.attach" "$run_flat.err" \
 			"$run_flat.fchunk" "$run_flat.files" "$run_flat.frames" \
-			"$run_flat.in" "$run_flat.live" "$run_flat.mark" \
+			"$run_flat.in" "$run_flat.mark" \
 			"$run_flat.stop" "$run_flat.stopped" "$run_flat.to" \
 			"$run_flat.uniq" "$run_flat.wmark" 2>/dev/null
 		run_flat=''
@@ -61,7 +61,7 @@ flat_claim() {
 	while [ "$_flat_try" -lt 5 ]; do
 		_cand=${tmp_base%/}/terat.$$.$_flat_try
 		_flat_ok=1
-		for _s in '' .attach .elive .err .fchunk .files .frames .in .live .mark .stop .stopped .to .uniq .wmark; do
+		for _s in '' .attach .err .fchunk .files .frames .in .mark .stop .stopped .to .uniq .wmark; do
 			if [ -e "$_cand$_s" ] || [ -L "$_cand$_s" ]; then
 				_flat_ok=''
 				break
@@ -80,9 +80,9 @@ flat_claim() {
 			else
 				: >"$_cand.err"
 			fi &&
-			: >"$_cand.attach" && : >"$_cand.elive" && : >"$_cand.fchunk" &&
+			: >"$_cand.attach" && : >"$_cand.fchunk" &&
 			: >"$_cand.files" && : >"$_cand.frames" && : >"$_cand.in" &&
-			: >"$_cand.live" && : >"$_cand.mark" && : >"$_cand.stop" &&
+			: >"$_cand.mark" && : >"$_cand.stop" &&
 			: >"$_cand.stopped" && : >"$_cand.to" && : >"$_cand.uniq" &&
 			: >"$_cand.wmark"
 		) 2>/dev/null; then
@@ -1027,7 +1027,7 @@ spin_draw() {
 	[ -n "$spin_fd" ] || return 0
 	# The second argument is text, not a format: thinking can contain a
 	# backslash, and %b would eat it.
-	printf '%b%s' "$1" "${2-}" >&"$spin_fd" 2>/dev/null || :
+	printf '%b%s\033[0m' "$1" "${2-}" >&"$spin_fd" 2>/dev/null || :
 }
 
 # Text, not a format: answer lines must not have backslashes interpreted.
@@ -1037,13 +1037,39 @@ stream_text() {
 
 stream_cols_get() {
 	[ -n "$stream_cols" ] && return 0
-	stream_cols=${COLUMNS:-}
-	if [ -z "$stream_cols" ]; then
-		_st_sz=$(stty size </dev/tty 2>/dev/null)
-		case $_st_sz in *' '*) stream_cols=${_st_sz#* } ;; esac
-	fi
+	# The tty knows the real size; COLUMNS can be stale or inherited exported.
+	# Prefer stty when there is a tty, and only then fall back to the variable.
+	stream_cols=''
+	_st_sz=$(stty size </dev/tty 2>/dev/null)
+	case $_st_sz in *' '*) stream_cols=${_st_sz#* } ;; esac
+	case $stream_cols in ''|*[!0-9]*) stream_cols=${COLUMNS:-} ;; esac
 	case $stream_cols in ''|*[!0-9]*) stream_cols=80 ;; esac
 	[ "$stream_cols" -ge 20 ] || stream_cols=80
+}
+
+# Fit one live line into the width left beside the spinner. Tail the newest
+# words instead of cutting at a fixed column: a clipped start begins after a
+# word boundary behind "... ", never in the middle of a word.
+live_fit() {
+	_lf_s=$1
+	_lf_w=$2
+	_lf_s=${_lf_s#"${_lf_s%%[! ]*}"}
+	_lf_s=${_lf_s%"${_lf_s##*[! ]}"}
+	if [ "${#_lf_s}" -gt "$_lf_w" ]; then
+		_lf_drop=$(( ${#_lf_s} - _lf_w + 4 ))
+		while [ "$_lf_drop" -gt 0 ]; do
+			_lf_s=${_lf_s#?}
+			_lf_drop=$((_lf_drop - 1))
+		done
+		case $_lf_s in
+		*' '*)
+			_lf_s=${_lf_s#*' '}
+			_lf_s=${_lf_s#"${_lf_s%%[! ]*}"}
+			;;
+		esac
+		_lf_s="... $_lf_s"
+	fi
+	live_fit_out=$_lf_s
 }
 
 # Print one committed answer line above the spinner. Leading blank lines are
@@ -1164,20 +1190,22 @@ spin() {
 	draw_at=0
 	frame_ms=80
 	# The thinking a reasoning model writes to stderr, under the spinner in
-	# gray and pulsing slowly, and kept on its own row instead of being wiped
-	# when the answer arrives: it used to flash for a frame and vanish.
-	# `terat set live off` or TERAT_LIVE=off gives the plain spinner back.
+	# constant gray. It is only progress: the answer replaces it and it is
+	# never left on screen above the answer. The moving glyph is enough
+	# movement; no color pulse. `terat set live off` or TERAT_LIVE=off gives
+	# the plain spinner back.
 	live_want=${TERAT_LIVE:-$cfg_live}
 	case ${live_want:-on} in
 	off | 0 | no | false) show_live=0 ;;
 	*) show_live=1 ;;
 	esac
+	# There is no spinner row when no terminal is being drawn on; skip the
+	# live prefetch work entirely for scripted/non-tty runs.
+	[ -n "${spin_fd:-}" ] || show_live=0
 	live=''
 	live_kind=''
-	pulse=0
-	pulse_at=0
-	pulse_ms=160
-	spin_kept=''
+	err_seen=0
+	out_seen=0
 	spin_draw '\033[?25l'
 	# The frames live in the positional parameters and rotate, so advancing one
 	# costs nothing and no frame is drawn by the poll itself.
@@ -1192,33 +1220,35 @@ spin() {
 			shift
 			set -- "$@" "$frame"
 			draw_at=$frame_ms
-			if [ "$show_live" = 1 ]; then
+			if [ "$show_live" = 1 ] && [ "${stream_final:-}" != 1 ]; then
 				new=''
 				new_kind=''
 				if [ "$stream_frames" = 1 ]; then
 					new=${stream_partial:-}
 					[ -n "${new:-}" ] && new_kind=text
-				elif [ "$tmp" -nt "$tmp.live" ]; then
-					: >"$tmp.live"
-					new=$(tail -c 600 "$tmp" 2>/dev/null | sed -n 's/.*"text":"\([^"\\]*\).*/\1/p' | tail -n 1)
-					[ -z "${new:-}" ] && new=$(tail -c 240 "$tmp" 2>/dev/null | tail -n 1 | tr -d '\r' 2>/dev/null)
-					[ -n "${new:-}" ] && new_kind=text
+				elif [ -s "$tmp" ]; then
+					out_sz=$(wc -c <"$tmp" 2>/dev/null)
+					out_sz=${out_sz:-0}
+					if [ "$out_sz" -gt "$out_seen" ]; then
+						out_seen=$out_sz
+						new=$(tail -c 600 "$tmp" 2>/dev/null | sed -n 's/.*"text":"\([^"\\]*\).*/\1/p' | tail -n 1)
+						[ -z "${new:-}" ] && new=$(tail -c 400 "$tmp" 2>/dev/null | tr '\r\t' '  ' |
+							awk 'NF { line = $0 } END { if (line != "") print line }' 2>/dev/null)
+						[ -n "${new:-}" ] && new_kind=text
+					fi
 				fi
-				if [ -z "${new:-}" ] && [ -s "$tmp.err" ] && [ "$tmp.err" -nt "$tmp.elive" ]; then
-					: >"$tmp.elive"
-					new=$(tail -c 240 "$tmp.err" 2>/dev/null | tail -n 1 | tr -d '\r' 2>/dev/null)
-					[ -n "${new:-}" ] && new_kind=think
+				if [ -z "${new:-}" ] && [ -s "$tmp.err" ]; then
+					err_sz=$(wc -c <"$tmp.err" 2>/dev/null)
+					err_sz=${err_sz:-0}
+					if [ "$err_sz" -gt "$err_seen" ]; then
+						err_seen=$err_sz
+						new=$(tail -c 400 "$tmp.err" 2>/dev/null | tr '\r\t' '  ' |
+							awk 'NF { line = $0 } END { if (line != "") print line }' 2>/dev/null)
+						[ -n "${new:-}" ] && new_kind=think
+					fi
 				fi
 				case ${new:-} in '' | '{'*) new='' ; new_kind='' ;; esac
 				if [ -n "$new_kind" ]; then
-					# Thinking gives way to the answer: finish the thinking
-					# line with a newline, keep it, and continue below it.
-					if [ "$live_kind" = think ] && [ "$new_kind" != think ]; then
-						spin_draw '\033[0m\033[?25h\n\033[?25l'
-						spin_kept=1
-						live=''
-						live_kind=''
-					fi
 					live=$new
 					live_kind=$new_kind
 				fi
@@ -1229,20 +1259,23 @@ spin() {
 					live_kind=''
 				fi
 			fi
-			if [ "$pulse_at" -le 0 ]; then
-				pulse=$((pulse + 1))
-				k=$((pulse % 14))
-				[ "$k" -gt 7 ] && k=$((14 - k))
-				shade=$((240 + k * 2))
-				pulse_at=$pulse_ms
+			if [ "${stream_final:-}" = 1 ]; then
+				live=''
+				live_kind=''
 			fi
 			if [ "$show_live" = 1 ] && [ -n "${live:-}" ]; then
-				[ "${#live}" -gt 56 ] && {
-					rest=${live#????????????????????????????????????????????????????????}
-					live=${live%"$rest"}
-				}
+				stream_cols_get
+				live_w=$((stream_cols - 3))
+				[ "$live_w" -lt 8 ] && live_w=8
+				if [ "$live_kind" = think ]; then
+					[ "$live_w" -gt 60 ] && live_w=60
+				else
+					[ "$live_w" -gt 100 ] && live_w=100
+				fi
+				live_fit "$live" "$live_w"
+				live=$live_fit_out
 				case $live_kind in
-				think) spin_draw "\r\033[K\033[1;97m$frame\033[0m \033[38;5;${shade:-244}m" "$live" ;;
+				think) spin_draw "\r\033[K\033[38;5;244m$frame " "$live" ;;
 				*) spin_draw "\r\033[K\033[1;97m$frame\033[0m " "$live" ;;
 				esac
 			else
@@ -1280,14 +1313,7 @@ spin() {
 		# The poll's own cost is not in nap_ms, so the frame cadence would
 		# drift late at 1ms without it.
 		draw_at=$((draw_at - nap_ms - 1))
-		pulse_at=$((pulse_at - nap_ms - 1))
 	done
-	# The run ended on a thinking line: keep it, on its own row, above the
-	# answer instead of erasing it.
-	if [ "$show_live" = 1 ] && [ "$live_kind" = think ] && [ -n "${live:-}" ]; then
-		spin_draw '\n\033[0m\033[?25h'
-		spin_kept=1
-	fi
 }
 # A version number that moves when the harness writes, without a process.
 #
@@ -1490,8 +1516,6 @@ if [ -z "$_fast_ok" ]; then
 	# race them. The watchdog gets its own marker: both readers writing one file
 	# made each hide the other's change.
 	: >"$tmp.mark"
-	: >"$tmp.live"
-	: >"$tmp.elive"
 	: >"$tmp.wmark"
 fi
 # fast-acp is given the same limit as a wall-clock deadline in one-shot mode,
@@ -1873,7 +1897,7 @@ elif tty_out; then
 		[ -n "$cols" ] || cols=$(tput cols 2>/dev/null)
 		case $cols in ''|*[!0-9]*) cols=80 ;; esac
 		[ "$cols" -ge 20 ] || cols=80
-		[ -n "${TERAT_TTY:-}" ] || [ -n "${spin_kept:-}" ] || printf '\n'
+		[ -n "${TERAT_TTY:-}" ] || printf '\n'
 		case ${ans%%[![:space:]]*} in
 		'') line="${TERAT_NAME:-Pi}: $ans" ;;
 		*) line="${TERAT_NAME:-Pi}:$ans" ;;
@@ -2439,6 +2463,7 @@ if [ "${1:-}" = acp ]; then
 	acp_self=$acp_dir/$(basename "$acp_self")
 	[ -f "$acp_self" ] && [ -r "$acp_self" ] || acp_self=$(command -v terat 2>/dev/null)
 	acp_tmp=$run_dir
+	acp_server_pid=$$
 	trap 'run_cleanup' EXIT
 	trap 'run_cleanup' INT TERM
 	# The one-shot path already lets the environment override the settings
@@ -3086,7 +3111,16 @@ __TERAT_ACP_AWK__
 		printf 'updated=%s\n' "$_acp_st_n" >>"$_acp_st_t"
 		mv "$_acp_st_t" "$_acp_st_f" 2>/dev/null || rm -f "$_acp_st_t" 2>/dev/null
 	}
+	# A turn worker lives in a background subshell of the ACP server. If that
+	# server is killed, the worker can outlive it briefly; it must not write a
+	# terminal status or error that the new server's acp_recover is meant to
+	# write (interrupted). Recovery owns the task once its server is gone.
+	acp_turn_orphaned() {
+		[ -n "${acp_in_turn:-}" ] && [ -n "${acp_owner_pid:-}" ] &&
+			! kill -0 "$acp_owner_pid" 2>/dev/null
+	}
 	acp_task_meta_write() {
+		acp_turn_orphaned && return 0
 		# $1 taskdir, $2 node, $3 agent, $4 model, $5 workspace, $6 branch, $7 error_code
 		_acp_tmw_prev=''
 		if [ -f "$1/meta" ]; then
@@ -3108,6 +3142,7 @@ __TERAT_ACP_AWK__
 		} >"$1/meta" 2>/dev/null || :
 	}
 	acp_task_meta_error() {
+		acp_turn_orphaned && return 0
 		_acp_tme_d=$1
 		_acp_tme_e=$2
 		_acp_tme_prev=''
@@ -3135,6 +3170,7 @@ __TERAT_ACP_AWK__
 		mv "$_acp_tme_t" "$_acp_tme_d/meta" 2>/dev/null || rm -f "$_acp_tme_t" 2>/dev/null
 	}
 	acp_task_status_set() {
+		acp_turn_orphaned && return 0
 		_acp_tss_d=$1
 		_acp_tss_s=$2
 		_acp_tss_cur=''
@@ -3147,6 +3183,7 @@ __TERAT_ACP_AWK__
 			rm -f "$_acp_tss_d/status.tmp.$$" 2>/dev/null
 	}
 	acp_task_write_rc() {
+		acp_turn_orphaned && return 0
 		printf '%s\n' "$2" >"$1/rc.tmp.$$" 2>/dev/null &&
 			mv "$1/rc.tmp.$$" "$1/rc" 2>/dev/null ||
 			rm -f "$1/rc.tmp.$$" 2>/dev/null
@@ -3406,6 +3443,7 @@ __TERAT_ACP_AWK__
 	# for the original worker (clear=1); an idempotent retry can emit the same
 	# task's files without disturbing a newer live turn.
 	acp_emit_task() {
+		acp_turn_orphaned && return 0
 		acp_esid=$1
 		acp_ereq=$2
 		acp_etdir=$3
@@ -3509,6 +3547,8 @@ __TERAT_ACP_AWK__
 		acp_treq=$2
 		acp_tturn=$3
 		acp_ttask=$4
+		acp_in_turn=1
+		acp_owner_pid=${acp_server_pid:-}
 		umask 077
 		exec 0</dev/null 4<&-
 		acp_sessdir=$(acp_var sessdir "$acp_tsid")
@@ -3591,6 +3631,9 @@ __TERAT_ACP_AWK__
 
 		mux_wait "$acp_tsid" "$acp_tturn" "$acp_tdir"
 		acp_wait_rc=$?
+		if acp_turn_orphaned; then
+			return 0
+		fi
 		acp_cancelled=''
 		acp_timedout=''
 		[ -e "$acp_tmp/cancel.$acp_tsid" ] && acp_cancelled=1
@@ -3685,7 +3728,11 @@ __TERAT_ACP_AWK__
 			acp_state_read "$acp_rd/state"
 			for acp_rt in "$acp_rd"/tasks/*; do
 				[ -d "$acp_rt" ] || continue
-				acp_rst=$(cat "$acp_rt/status" 2>/dev/null)
+				# A session's tasks only grow; reading each status with cat made
+				# startup cost one process per old task (2 s after a few hundred).
+				acp_rst=''
+				[ -f "$acp_rt/status" ] &&
+					IFS= read -r acp_rst <"$acp_rt/status" 2>/dev/null
 				[ "$acp_rst" = in_progress ] || continue
 				if [ -f "$acp_rt/owner" ]; then
 					acp_rown=$(cat "$acp_rt/owner" 2>/dev/null)

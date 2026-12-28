@@ -4730,6 +4730,174 @@ else
 	skip "fast-acp progressive stream claim (python3 missing)"
 fi
 
+# The thinking line is gray, constant, and word-safe while it is visible, and
+# gone once the answer arrives. The old path pulsed through many 256-colour
+# shades, chopped the text at a fixed 56 columns, and left the last thinking
+# row above the answer. Exercise the streamed fast-acp path and the plain one.
+if command -v python3 >/dev/null 2>&1; then
+	rm -rf /tmp/thinkpty && mkdir -p /tmp/thinkpty/bin
+	cat >/tmp/thinkpty/bin/fast-acp <<'SH'
+#!/bin/sh
+cat >/dev/null
+for w in alpha1 bravo2 charlie3 delta4 echo5 foxtrot6 golf7 hotel8 india9 \
+	juliet10 kilo11 lima12 mike13 november14 oscar15 papa16 quebec17 romeo18 sierra19 tango20; do
+	printf '%s ' "$w" >&2
+	sleep 0.06
+done
+sleep 0.15
+printf 'THINK_ANSWER\n'
+[ -n "${FAST_ACP_FRAMES:-}" ] && printf 'L THINK_ANSWER\nP\nF\n' >>"$FAST_ACP_FRAMES"
+sleep 0.1
+SH
+	cat >/tmp/thinkpty/bin/plainagent <<'SH'
+#!/bin/sh
+cat >/dev/null
+for w in alpha1 bravo2 charlie3 delta4 echo5 foxtrot6 golf7 hotel8 india9 \
+	juliet10 kilo11 lima12 mike13 november14 oscar15 papa16 quebec17 romeo18 sierra19 tango20; do
+	printf '%s ' "$w" >&2
+	sleep 0.06
+done
+sleep 0.15
+printf 'THINK_ANSWER\n'
+SH
+	chmod +x /tmp/thinkpty/bin/fast-acp /tmp/thinkpty/bin/plainagent
+	cat >"$D/thinkpty.py" <<'PY'
+import os, pty, fcntl, termios, struct, time, select, re, sys
+
+COLS, ROWS = 60, 24
+WORDS = ["alpha1", "bravo2", "charlie3", "delta4", "echo5", "foxtrot6",
+         "golf7", "hotel8", "india9", "juliet10", "kilo11", "lima12",
+         "mike13", "november14", "oscar15", "papa16", "quebec17",
+         "romeo18", "sierra19", "tango20"]
+TERAT, STUBS = sys.argv[1], sys.argv[2]
+
+
+def grid_of(text):
+    grid = [[" "] * COLS for _ in range(ROWS)]
+    r = c = 0
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if ch == "\x1b":
+            m = re.match(r"\x1b\[([0-9;?]*)([a-zA-Z])", text[i:])
+            if m:
+                args, cmd = m.group(1), m.group(2)
+                n = int(args) if args.isdigit() else 1
+                if cmd == "A":
+                    r = max(0, r - n)
+                elif cmd == "B":
+                    r = min(ROWS - 1, r + n)
+                elif cmd == "C":
+                    c = min(COLS - 1, c + n)
+                elif cmd == "D":
+                    c = max(0, c - n)
+                elif cmd == "K" and args in ("", "0"):
+                    for x in range(c, COLS):
+                        grid[r][x] = " "
+                i += m.end()
+                continue
+            i += 1
+            continue
+        if ch == "\r":
+            c = 0
+        elif ch == "\n":
+            r = min(ROWS - 1, r + 1)
+        else:
+            if 0 <= r < ROWS and 0 <= c < COLS:
+                grid[r][c] = ch
+            c += 1
+        i += 1
+    return "\n".join("".join(row).rstrip() for row in grid)
+
+
+def run(mode):
+    pid, fd = pty.fork()
+    if pid == 0:
+        env = os.environ.copy()
+        for key in ("TERAT_CMD", "FAST_ACP_FRAMES", "TERAT_TTY", "COLUMNS",
+                    "TERAT_LIVE", "TERAT_GRACE_MS"):
+            env.pop(key, None)
+        env.update({
+            "TERM": "xterm-256color", "TERAT_NAME": "ThinkTest",
+            "TERAT_THREAD": "/tmp/thinkpty/thread-%d-%s" % (os.getpid(), mode),
+            "TERAT_TRACE": "off", "TERAT_LIVE": "on",
+            "PATH": STUBS + ":/usr/bin:/bin:/usr/sbin:/sbin",
+            "LC_ALL": "en_US.UTF-8",
+        })
+        if mode == "plain":
+            env["TERAT_CMD"] = STUBS + "/plainagent"
+        os.environ.clear()
+        os.environ.update(env)
+        os.execv("/bin/sh", ["sh", "-c", "cd /tmp && '" + TERAT + "' fast-acp q"])
+    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLS, 0, 0))
+    buf = b""
+    started = time.monotonic()
+    while True:
+        readable, _, _ = select.select([fd], [], [], 0.05)
+        if readable:
+            try:
+                chunk = os.read(fd, 65536)
+            except OSError:
+                break
+            if not chunk:
+                break
+            buf += chunk
+        done, _ = os.waitpid(pid, os.WNOHANG)
+        if done:
+            while True:
+                readable, _, _ = select.select([fd], [], [], 0.03)
+                if not readable:
+                    break
+                try:
+                    chunk = os.read(fd, 65536)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                buf += chunk
+            break
+        if time.monotonic() - started > 10:
+            os.kill(pid, 9)
+            return "TIMEOUT"
+    text = buf.decode("utf-8", "replace")
+    problems = []
+    colors = set(re.findall(r"38;5;(\d+)", text))
+    if colors != {"244"}:
+        problems.append("colors=%r" % sorted(colors))
+    live = re.findall(r"\r\x1b\[K\x1b\[38;5;244m(.) ([^\x1b\r\n]*)", text)
+    if not live:
+        problems.append("no gray live line")
+    if "... " not in text:
+        problems.append("no word-boundary ellipsis")
+    allowed = set(WORDS)
+    for _, shown in live:
+        if len(shown) > 57:
+            problems.append("live line wider than pane: %r" % shown)
+        tokens = shown.split()
+        if tokens and tokens[0] == "...":
+            tokens = tokens[1:]
+        bad = [w for w in tokens if w not in allowed]
+        if bad:
+            problems.append("split word %r in %r" % (bad, shown))
+    screen = grid_of(text)
+    if "ThinkTest: THINK_ANSWER" not in screen:
+        problems.append("answer missing from final screen")
+    if any(w in screen for w in WORDS):
+        problems.append("thinking left above the answer")
+    return "OK" if not problems else "; ".join(problems)
+
+
+results = [run("fast"), run("plain")]
+print("OK" if results == ["OK", "OK"] else "fast=%s plain=%s" % tuple(results))
+PY
+	tres=$(cd /tmp && python3 "$D/thinkpty.py" "$D/terat" /tmp/thinkpty/bin 2>&1 | tail -1)
+	[ "$tres" = OK ] ||
+		fail "thinking display was not gray, word-safe and hidden: [$tres]"
+	note="$note+think-live"
+else
+	skip "thinking-line pty claim (python3 missing)"
+fi
+
 # Large-output capture must not stream and split megabytes. On old code a 5 MB
 # output made _terat_grab take ~2.8 s and the hints failure path took ~200 ms;
 # the bounded reads keep the last 40 lines and measure under 50 ms. The last
