@@ -3434,17 +3434,19 @@ EOF
 					_acp_tf_files=${_acp_tf_counts%% *}
 					_acp_tf_untracked=${_acp_tf_counts#* }
 				fi
-				if _acp_tf_numstat=$(git -C "$_acp_tf_workspace" diff --numstat HEAD 2>/dev/null); then
-					_acp_tf_stats=$(printf '%s\n' "$_acp_tf_numstat" |
-						awk '{ a += $1; r += $2 } END { print a + 0, r + 0 }')
-				else
-					_acp_tf_stats=$({
-						git -C "$_acp_tf_workspace" diff --numstat 2>/dev/null
-						git -C "$_acp_tf_workspace" diff --cached --numstat 2>/dev/null
-					} | awk '{ a += $1; r += $2 } END { print a + 0, r + 0 }')
+				if [ "$_acp_tf_files" -gt 0 ]; then
+					if _acp_tf_numstat=$(git -C "$_acp_tf_workspace" diff --numstat HEAD 2>/dev/null); then
+						_acp_tf_stats=$(printf '%s\n' "$_acp_tf_numstat" |
+							awk '{ a += $1; r += $2 } END { print a + 0, r + 0 }')
+					else
+						_acp_tf_stats=$({
+							git -C "$_acp_tf_workspace" diff --numstat 2>/dev/null
+							git -C "$_acp_tf_workspace" diff --cached --numstat 2>/dev/null
+						} | awk '{ a += $1; r += $2 } END { print a + 0, r + 0 }')
+					fi
+					_acp_tf_added=${_acp_tf_stats%% *}
+					_acp_tf_removed=${_acp_tf_stats#* }
 				fi
-				_acp_tf_added=${_acp_tf_stats%% *}
-				_acp_tf_removed=${_acp_tf_stats#* }
 			fi
 		fi
 		case $_acp_tf_files in '' | *[!0-9]*) _acp_tf_files=0 ;; esac
@@ -4229,34 +4231,37 @@ EOF
 				continue ;;
 			esac
 			acp_n=$((acp_n + 1))
-			acp_sid=sess_$acp_n
+			acp_sp=${TERAT_ACP_SESSION_PREFIX:-sess}
+			case $acp_sp in
+			'' | *[!A-Za-z0-9_.-]*) acp_sp=sess ;;
+			esac
+			acp_sid=${acp_sp}_$acp_n
 			acp_workspace_mode_actual=cwd
 			acp_worktree=''
 			acp_worktree_repo=''
 			acp_branch=''
 			if [ "$acp_ws_mode" = worktree ] && command -v git >/dev/null 2>&1; then
-				acp_repo=$(git -C "$acp_where" rev-parse --show-toplevel 2>/dev/null)
-				if [ -n "$acp_repo" ] && [ -d "$acp_repo" ] &&
+				acp_repo='' acp_base=''
+				if acp_rev=$(git -C "$acp_where" rev-parse --show-toplevel --verify HEAD 2>/dev/null); then
+					{
+						IFS= read -r acp_repo
+						IFS= read -r acp_base
+					} <<EOF
+$acp_rev
+EOF
+				fi
+				if [ -n "$acp_repo" ] && [ -d "$acp_repo" ] && [ -n "$acp_base" ] &&
 					(umask 077; mkdir -p "$acp_wt_root" 2>/dev/null); then
-					acp_base=$(git -C "$acp_where" rev-parse --verify HEAD 2>/dev/null)
-					if [ -n "$acp_base" ]; then
-						acp_wstry=0
-						while [ "$acp_wstry" -lt 20 ]; do
-							if [ "$acp_wstry" -eq 0 ]; then
-								acp_wstry_path="$acp_wt_root/$acp_sid"
-								acp_wstry_br="terat/$acp_sid"
-							else
-								acp_wstry_path="$acp_wt_root/$acp_sid-$$-$acp_wstry"
-								acp_wstry_br="terat/$acp_sid-$$-$acp_wstry"
-							fi
-							if [ ! -e "$acp_wstry_path" ] &&
-								! git -C "$acp_repo" show-ref --verify --quiet \
-									"refs/heads/$acp_wstry_br" 2>/dev/null; then
-								break
-							fi
-							acp_wstry=$((acp_wstry + 1))
-						done
-						if [ "$acp_wstry" -lt 20 ] &&
+					acp_wstry=0
+					while [ "$acp_wstry" -lt 20 ]; do
+						if [ "$acp_wstry" -eq 0 ]; then
+							acp_wstry_path="$acp_wt_root/$acp_sid"
+							acp_wstry_br="terat/$acp_sid"
+						else
+							acp_wstry_path="$acp_wt_root/$acp_sid-$$-$acp_wstry"
+							acp_wstry_br="terat/$acp_sid-$$-$acp_wstry"
+						fi
+						if [ ! -e "$acp_wstry_path" ] &&
 							git -C "$acp_repo" worktree add -q -b "$acp_wstry_br" \
 								"$acp_wstry_path" "$acp_base" 2>/dev/null; then
 							acp_where=$acp_wstry_path
@@ -4264,8 +4269,10 @@ EOF
 							acp_worktree_repo=$acp_repo
 							acp_branch=$acp_wstry_br
 							acp_workspace_mode_actual=worktree
+							break
 						fi
-					fi
+						acp_wstry=$((acp_wstry + 1))
+					done
 				fi
 			fi
 			acp_sessdir=${acp_sessions_dir:+$acp_sessions_dir/$acp_sid}

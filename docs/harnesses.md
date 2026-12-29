@@ -37,7 +37,9 @@ Adapter-driven ACP sessions pass the selected agent/model through
 `TERAT_ACP_AGENT`/`TERAT_ACP_MODEL` and set `TERAT_ACP_SKIP_MODELS=1` so
 `session/new` does not fetch the interactive `/models` catalog or require
 config-option round trips. Interactive ACP clients keep the catalog and
-selection behavior.
+selection behavior. `TERAT_ACP_SESSION_PREFIX` gives a fresh adapter process
+its own session/worktree/mux prefix, so concurrent adapter calls starting from
+`sess_1` do not collide on shared tmux/rex session names.
 
 ### Non-interactive capabilities differ
 

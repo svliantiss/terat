@@ -18,6 +18,7 @@ import importlib.util
 import json
 import os
 import pathlib
+import select
 import shutil
 import statistics as st
 import subprocess
@@ -94,7 +95,7 @@ def check_quality(task, answer, changed, tools, test_ok):
     if task == "multi-file":
         return bool(test_ok and changed >= 2)
     if task == "debug":
-        return bool(test_ok and changed >= 1 and tools >= 1)
+        return bool(test_ok and changed >= 1 and (tools is None or tools >= 1))
     if task == "review":
         return changed == 0 and any(w in answer for w in ("subtract", "minus", "should add", "plus"))
     if task == "long-context":
@@ -109,7 +110,7 @@ def make_llx_config(endpoint):
     path = cfg / "settings.json"
     path.write_text(json.dumps({"hosts": [{
         "name": "zevo", "url": endpoint["url"], "key": endpoint["key"],
-        "models": [endpoint["model"]], "context": 200000, "output": 16000,
+        "models": [endpoint["model"]], "context": 200000, "output": 16000, "reasoning": True,
     }]}))
     os.chmod(path, 0o600)
     return home
@@ -132,6 +133,7 @@ def make_harness_env(harness, endpoint):
             "HAX_OPENAI_BASE_URL": endpoint["url"],
             "HAX_OPENAI_API_KEY": endpoint["key"],
             "HAX_MODEL": endpoint["model"],
+            "HAX_EFFORT": "low",
             "HAX_CATALOG_URL": "",
             "XDG_CONFIG_HOME": str(home),
             "XDG_STATE_HOME": str(home / "state"),
@@ -152,7 +154,7 @@ def make_harness_env(harness, endpoint):
 
 def llx_command(endpoint, workdir, prompt):
     return ["/tmp/comp/llx/llx", "exec", "-y", "--json", "--provider", "zevo",
-            "-m", endpoint["model"], "-C", str(workdir), prompt]
+            "--reasoning", "low", "-m", endpoint["model"], "-C", str(workdir), prompt]
 
 
 def parse_llx(r, workdir, task, task_id):
@@ -228,6 +230,46 @@ def parse_hax(r, workdir, task, task_id):
         "prompt_tokens": sum(int(u.get("input") or 0) for u in usages),
         "cached_tokens": sum(int(u.get("cached") or 0) for u in usages),
         "completion_tokens": sum(int(u.get("output") or 0) for u in usages),
+        "changed_files": changed, "test_passed": test_ok,
+    }
+
+
+def parse_fast_acp(r, workdir, task, task_id, usage_path):
+    answer = r["out"].decode(errors="replace").strip()
+    usage = {}
+    try:
+        for line in pathlib.Path(usage_path).read_text().splitlines():
+            if "=" in line:
+                k, v = line.split("=", 1)
+                usage[k] = v
+    except Exception:
+        pass
+    if not usage:
+        return {"harness": "fast-acp", "task": task, "ok": False,
+                "error": r["err"][-800:].decode(errors="replace") or r["out"][-800:].decode(errors="replace"),
+                "runner_ms": round(r["wall_ms"], 1)}
+
+    def num(key):
+        try:
+            return int(float(usage.get(key) or 0))
+        except Exception:
+            return 0
+
+    duration = r["wall_ms"]
+    model_ms = num("request_ms")
+    tool_ms = num("tool_ms")
+    changed = changed_files(workdir)
+    test_ok = test_passes(workdir) if task in ("multi-file", "debug") else None
+    ok = r["rc"] == 0 and check_quality(task, answer, changed, num("tool_calls"), test_ok)
+    return {
+        "harness": "fast-acp", "task": task, "task_id": task_id, "ok": bool(ok), "answer": answer,
+        "runner_ms": round(duration, 1), "startup_ms": 0.0,
+        "task_wall_ms": round(duration, 1), "queue_ms": None, "setup_ms": None,
+        "model_ms": round(model_ms, 1), "tool_ms": round(tool_ms, 1),
+        "residual_ms": round(max(0.0, duration - model_ms - tool_ms), 1),
+        "model_calls": num("model_calls"), "tool_calls": num("tool_calls"),
+        "prompt_tokens": num("prompt_tokens"), "cached_tokens": num("cached_tokens"),
+        "completion_tokens": num("completion_tokens"),
         "changed_files": changed, "test_passed": test_ok,
     }
 
@@ -319,42 +361,157 @@ def parse_openhands(r, workdir, task, task_id, before_dirs, home):
     }
 
 
+class TeratServer:
+    def __init__(self, harness, agent, env):
+        self.harness = harness
+        self.agent = agent
+        self.env = env
+        self.proc = None
+        self.startup_ms = None
+
+    def start(self):
+        delegate = os.environ.get("DELEGATE_BIN", str(pathlib.Path.home() / ".local/bin/delegate"))
+        cmd = [delegate, "--serve", "--node", "local", "--agent", self.agent]
+        started = time.perf_counter()
+        self.proc = subprocess.Popen(cmd, env=self.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                     stderr=subprocess.DEVNULL, text=True, bufsize=1)
+        ready, _, _ = select.select([self.proc.stdout], [], [], 15)
+        if not ready:
+            raise RuntimeError("persistent delegate server did not become ready")
+        line = self.proc.stdout.readline().strip()
+        try:
+            message = json.loads(line)
+        except Exception as exc:
+            raise RuntimeError(f"persistent delegate server bad ready line: {line[:200]}") from exc
+        if message.get("type") != "ready":
+            raise RuntimeError(f"persistent delegate server failed: {line[:300]}")
+        self.startup_ms = (time.perf_counter() - started) * 1000
+
+    def job(self, job):
+        started = time.perf_counter()
+        self.proc.stdin.write(json.dumps(job) + "\n")
+        self.proc.stdin.flush()
+        line = self.proc.stdout.readline()
+        if not line:
+            raise RuntimeError("persistent delegate server exited")
+        return json.loads(line), (time.perf_counter() - started) * 1000
+
+    def close(self):
+        if not self.proc:
+            return
+        try:
+            self.proc.stdin.close()
+        except Exception:
+            pass
+        try:
+            self.proc.wait(timeout=3)
+        except Exception:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=2)
+            except Exception:
+                self.proc.kill()
+
+
+SERVERS = {}
+
+
+def terat_env(agent):
+    env = os.environ.copy()
+    if agent == "fast-acp":
+        env["FAST_ACP_REASONING_EFFORT"] = "low"
+    elif agent in ("pi", "codex"):
+        env["TERAT_THINKING"] = "low"
+    return env
+
+
 def run_harness(harness, task, repeat, endpoint):
     task_id = f"{harness}-{task}-{repeat}"
-    if harness == "terat":
-        cmd = [os.environ.get("DELEGATE_BIN", str(pathlib.Path.home() / ".local/bin/delegate")),
-               "--node", "local", "--agent", os.environ.get("COMPARE_AGENT", "fast-acp"),
-               "--repo", str(BASE_REPO), "--harness", "flywheel-compare",
-               "--parent-session", "flywheel-compare", "--parent-tool", task_id,
-               "--", PROMPTS[task]]
-        r = run(cmd, timeout=600)
-        try:
-            d = json.loads(r["out"].decode(errors="replace"))
-        except Exception:
-            return {"harness": "terat", "task": task, "ok": False, "error": r["err"][-800:].decode(errors="replace") or r["out"][-800:].decode(errors="replace"), "runner_ms": round(r["wall_ms"], 1)}
+    if harness == "terat" or harness.startswith("terat-"):
+        agent = "fast-acp" if harness == "terat" else harness.split("-", 1)[1]
+        env = terat_env(agent)
+        server_startup = None
+        if os.environ.get("COMPARE_TERAT_PERSISTENT", "1") != "0":
+            try:
+                server = SERVERS.get(harness)
+                if server is None:
+                    server = TeratServer(harness, agent, env)
+                    server.start()
+                    SERVERS[harness] = server
+                server_startup = server.startup_ms
+                d, wall = server.job({
+                    "repo": str(BASE_REPO), "prompt": PROMPTS[task], "harness": "flywheel-compare",
+                    "parentSession": "flywheel-compare", "parentTool": task_id, "timeoutMs": 600000,
+                })
+                r = {"wall_ms": wall}
+            except Exception as exc:
+                return {"harness": harness, "task": task, "ok": False, "error": str(exc), "runner_ms": 0}
+        else:
+            cmd = [os.environ.get("DELEGATE_BIN", str(pathlib.Path.home() / ".local/bin/delegate")),
+                   "--node", "local", "--agent", agent,
+                   "--repo", str(BASE_REPO), "--harness", "flywheel-compare",
+                   "--parent-session", "flywheel-compare", "--parent-tool", task_id,
+                   "--", PROMPTS[task]]
+            r = run(cmd, env=env, timeout=600)
+            try:
+                d = json.loads(r["out"].decode(errors="replace"))
+            except Exception:
+                return {"harness": harness, "task": task, "ok": False, "error": r["err"][-800:].decode(errors="replace") or r["out"][-800:].decode(errors="replace"), "runner_ms": round(r["wall_ms"], 1)}
         u = d.get("usage") or {}
         ok = bool(d.get("ok") and u)
+        measured = agent in ("fast-acp", "pi")
         if ok:
             ws = d.get("workspace") or ""
             test_ok = test_passes(ws) if task in ("multi-file", "debug") else None
             changed = int((u.get("diff") or {}).get("files") or 0)
-            ok = check_quality(task, d.get("answer") or "", changed, int(u.get("tool_calls") or 0), test_ok)
+            tools = int(u.get("tool_calls") or 0) if measured else None
+            ok = check_quality(task, d.get("answer") or "", changed, tools, test_ok)
         else:
             test_ok = None
             changed = 0
+        def usage_num(key):
+            return u.get(key) if measured else None
         return {
-            "harness": "terat", "task": task, "task_id": d.get("taskId") or task_id, "ok": ok,
+            "harness": harness, "task": task, "task_id": d.get("taskId") or task_id, "ok": ok,
+            "agent": agent, "usage_measured": measured, "server_startup_ms": server_startup,
             "answer": d.get("answer") or "", "runner_ms": round(r["wall_ms"], 1),
             "startup_ms": round(r["wall_ms"] - float(u.get("wall_ms") or 0), 1),
             "task_wall_ms": u.get("wall_ms") or 0, "queue_ms": u.get("queue_ms") or 0,
             "setup_ms": u.get("setup_ms") or 0, "model_ms": u.get("request_ms") or 0,
             "tool_ms": u.get("tool_ms") or 0,
             "residual_ms": max(0, float(u.get("wall_ms") or 0) - float(u.get("queue_ms") or 0) - float(u.get("setup_ms") or 0) - float(u.get("request_ms") or 0) - float(u.get("tool_ms") or 0)),
-            "model_calls": u.get("model_calls") or 0, "tool_calls": u.get("tool_calls") or 0,
-            "prompt_tokens": u.get("prompt_tokens") or 0, "cached_tokens": u.get("cached_tokens") or 0,
-            "completion_tokens": u.get("completion_tokens") or 0,
+            "model_calls": usage_num("model_calls"), "tool_calls": usage_num("tool_calls"),
+            "prompt_tokens": usage_num("prompt_tokens"), "cached_tokens": usage_num("cached_tokens"),
+            "completion_tokens": usage_num("completion_tokens"),
             "changed_files": changed, "test_passed": test_ok,
         }
+    if harness == "fast-acp":
+        workdir = fresh_workdir(harness, task, repeat)
+        home = HOMES / "fast-acp"
+        home.mkdir(parents=True, exist_ok=True)
+        events_path = home / f"{task}-{repeat}.events"
+        usage_path = home / f"{task}-{repeat}.usage"
+        for path in (events_path, usage_path):
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                pass
+        env = os.environ.copy()
+        env.update({
+            "FAST_ACP_ALLOW": "1",
+            "FAST_ACP_YOLO": "1",
+            "FAST_ACP_BASE_URL": endpoint["url"],
+            "FAST_ACP_API_KEY": endpoint["key"],
+            "FAST_ACP_MODEL": endpoint["model"],
+            "FAST_ACP_REASONING_EFFORT": "low",
+            "FAST_ACP_EVENTS_FILE": str(events_path),
+            "FAST_ACP_USAGE_FILE": str(usage_path),
+        })
+        fast_acp = os.environ.get("COMPARE_FAST_ACP", str(pathlib.Path.home() / ".local/bin/fast-acp"))
+        r = run([fast_acp, "-p", PROMPTS[task]], cwd=str(workdir), env=env, input_text=b"", timeout=600)
+        result = parse_fast_acp(r, workdir, task, task_id, usage_path)
+        shutil.rmtree(workdir, ignore_errors=True)
+        return result
     workdir = fresh_workdir(harness, task, repeat)
     env = make_harness_env(harness, endpoint)
     if harness == "llx":
@@ -385,21 +542,33 @@ def markdown(report):
         f"- model: `{report['model']}`",
         f"- tasks: {report['summary']['passed']}/{report['summary']['runs']} passed",
         "",
-        "| task | harness | pass | runner | startup/client | task wall | model | tool | other | model calls | tool calls | prompt/cache/out |",
-        "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
+        "| task | harness | thinking | pass | runner | startup/client | task wall | model | tool | other | model calls | tool calls | prompt/cache/out |",
+        "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
     ]
     def ms(value):
         return "—" if value is None else f"{value:.0f}"
+    def num(value):
+        return "—" if value is None else f"{value}"
     for r in report["results"]:
+        tokens = "—" if any(r.get(k) is None for k in ("prompt_tokens", "cached_tokens", "completion_tokens")) else (
+            f"{r['prompt_tokens']}/{r['cached_tokens']}/{r['completion_tokens']}")
         lines.append(
-            f"| {r['task']} | {r['harness']} | {'yes' if r['ok'] else 'NO'} | {r.get('runner_ms', 0):.0f} | "
+            f"| {r['task']} | {r['harness']} | {r.get('thinking', 'default')} | {'yes' if r['ok'] else 'NO'} | {r.get('runner_ms', 0):.0f} | "
             f"{r.get('startup_ms', 0):.0f} | {r.get('task_wall_ms', 0):.0f} | {r.get('model_ms', 0):.0f} | "
             f"{ms(r.get('tool_ms'))} | "
-            f"{r.get('residual_ms', 0):.0f} | {r.get('model_calls', 0)} | {r.get('tool_calls', 0)} | "
-            f"{r.get('prompt_tokens', 0)}/{r.get('cached_tokens', 0)}/{r.get('completion_tokens', 0)} |"
+            f"{r.get('residual_ms', 0):.0f} | {num(r.get('model_calls'))} | {num(r.get('tool_calls'))} | "
+            f"{tokens} |"
         )
     lines += ["", "`startup/client` is process/session overhead before the task's own active interval. `other` is task wall minus model and tool; for hax it also contains tool time because hax's JSON stream has no tool timestamps. Terat queue/setup are included in its task wall and are available in the JSON report; external harnesses have no queue/setup columns.", ""]
     return "\n".join(lines)
+
+
+def thinking_label(harness):
+    if harness in ("terat", "terat-fast-acp", "fast-acp", "llx", "hax"):
+        return "low"
+    if harness in ("terat-pi", "terat-codex"):
+        return "low"
+    return "default"
 
 
 def main():
@@ -422,6 +591,7 @@ def main():
             for harness in harnesses:
                 r = run_harness(harness, task, repeat, endpoint)
                 r["repeat"] = repeat
+                r["thinking"] = thinking_label(harness)
                 results.append(r)
                 print(f"{r['task']} {r['harness']}: {'OK' if r.get('ok') else 'FAIL'} runner={r.get('runner_ms', 0):.0f}ms startup={r.get('startup_ms', 0):.0f}ms task={r.get('task_wall_ms', 0):.0f}ms model={r.get('model_ms', 0):.0f}ms", flush=True)
     report = {
@@ -445,6 +615,8 @@ def main():
     print(md)
     print(f"retained: {out / f'{stamp}.json'}")
     print("RESULT=" + ("PASS" if report["summary"]["passed"] == report["summary"]["runs"] else "FAIL"))
+    for server in SERVERS.values():
+        server.close()
     # Clean harness homes (they contain temporary key/config state); retainer is the report.
     shutil.rmtree(HOMES, ignore_errors=True)
     shutil.rmtree(RUNS, ignore_errors=True)

@@ -1260,6 +1260,20 @@ esac
 	fail "acp skip-models still fetched /models: $(cat /tmp/acpmodels-skip/log)"
 note="$note+acp-skip-models"
 
+# An adapter process prefix keeps concurrent fresh ACP processes from sharing
+# mux/worktree names; clients that send no prefix keep sess_1.
+printf '%s\n' \
+	'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}' \
+	'{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp"}}' |
+	TERAT_ACP_SKIP_MODELS=1 TERAT_ACP_SESSION_PREFIX=lab TERAT_WORKSPACE_MODE=cwd \
+	TERAT_CONFIG=/tmp/acpmodels-skip/settings \
+	sh "$D/terat" acp >/tmp/acpmodels-skip/prefix 2>/dev/null
+case $(cat /tmp/acpmodels-skip/prefix) in
+*'"sessionId":"lab_1"'*) ;;
+*) fail "acp did not use TERAT_ACP_SESSION_PREFIX: $(tail -1 /tmp/acpmodels-skip/prefix)" ;;
+esac
+note="$note+acp-session-prefix"
+
 if command -v script >/dev/null 2>&1; then
 	acp_out=$(script -q /dev/null sh "$D/terat" acp 2>&1 </dev/null | tr -d '\r')
 	case $acp_out in

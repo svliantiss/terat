@@ -73,3 +73,18 @@ test/flywheel-compare.py --harnesses terat,llx,hax,openhands \
 
 The external binaries are expected at `/tmp/comp/{llx,hax,openhands}` for the
 comparison runner; the report never contains the endpoint key.
+
+The harness matrix can include terat with every built-in agent plus a direct
+fast-acp one-shot run:
+
+```sh
+test/flywheel-compare.py \
+  --harnesses terat,terat-pi,terat-codex,terat-grok,terat-zerostack,terat-dsh,fast-acp,llx,hax,openhands
+```
+
+Reasoning is not "off" on this endpoint: it always reasons and accepts only
+low/medium/high effort. The runner therefore pins `low` where a harness can
+pass an effort (fast-acp, terat fast-acp/pi/codex, llx, hax) and records the
+effective `thinking` value for the others. Terat adapter runs use the
+persistent `delegate --serve` connection by default; set
+`COMPARE_TERAT_PERSISTENT=0` to measure the per-task CLI path.
