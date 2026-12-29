@@ -56,3 +56,20 @@ as its own report file.
 
 The latest baseline table is in `docs/flywheel-baseline.md`; raw reports are
 retained on the machine that ran them.
+
+## Cross-harness comparison
+
+`test/flywheel-compare.py` runs the same fixture tasks on this host through
+terat's delegate adapter and external harnesses (`llx`, `hax`, OpenHands CLI)
+so a speed change can be checked against real alternatives rather than only
+against the previous terat run. It retains per-section timings (startup,
+task wall, model, tool/other, calls, token classes) under
+`research.local/bench/flywheel-compare/`.
+
+```sh
+test/flywheel-compare.py --harnesses terat,llx,hax,openhands \
+  --tasks read-only,multi-file,debug,review,long-context
+```
+
+The external binaries are expected at `/tmp/comp/{llx,hax,openhands}` for the
+comparison runner; the report never contains the endpoint key.
