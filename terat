@@ -2588,6 +2588,7 @@ if [ "${1:-}" = acp ]; then
 	cfg_url=${TERAT_URL:-$cfg_url}
 	cfg_key=${TERAT_KEY:-$cfg_key}
 	cfg_model=${TERAT_MODEL:-$cfg_model}
+	[ -n "${TERAT_ACP_MODEL:-}" ] && cfg_model=$TERAT_ACP_MODEL
 	cfg_agent=${TERAT_ACP_AGENT:-$cfg_agent}
 	umask 077
 	# Node-local session/task records. SSH is still the transport and tmux/Rex
@@ -3424,43 +3425,71 @@ EOF
 			_acp_tf_queue=$((_acp_tf_worker - _acp_tf_started))
 		fi
 		_acp_tf_git=false _acp_tf_files=0 _acp_tf_added=0 _acp_tf_removed=0 _acp_tf_untracked=0
-		if command -v git >/dev/null 2>&1 && [ -n "$_acp_tf_workspace" ] &&
-			git -C "$_acp_tf_workspace" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-			_acp_tf_git=true
-			_acp_tf_files=$(git -C "$_acp_tf_workspace" status --porcelain 2>/dev/null |
-				awk 'END { print NR + 0 }')
-			_acp_tf_untracked=$(git -C "$_acp_tf_workspace" status --porcelain 2>/dev/null |
-				awk '$1 == "??" { n++ } END { print n + 0 }')
-			_acp_tf_stats=$({
-				git -C "$_acp_tf_workspace" diff --numstat 2>/dev/null
-				git -C "$_acp_tf_workspace" diff --cached --numstat 2>/dev/null
-			} | awk '{ a += $1; r += $2 } END { print a + 0, r + 0 }')
-			_acp_tf_added=${_acp_tf_stats%% *}
-			_acp_tf_removed=${_acp_tf_stats#* }
+		if command -v git >/dev/null 2>&1 && [ -n "$_acp_tf_workspace" ]; then
+			if _acp_tf_porcelain=$(git -C "$_acp_tf_workspace" status --porcelain 2>/dev/null); then
+				_acp_tf_git=true
+				if [ -n "$_acp_tf_porcelain" ]; then
+					_acp_tf_counts=$(printf '%s\n' "$_acp_tf_porcelain" |
+						awk '{ n++; if ($1 == "??") u++ } END { print n + 0, u + 0 }')
+					_acp_tf_files=${_acp_tf_counts%% *}
+					_acp_tf_untracked=${_acp_tf_counts#* }
+				fi
+				if _acp_tf_numstat=$(git -C "$_acp_tf_workspace" diff --numstat HEAD 2>/dev/null); then
+					_acp_tf_stats=$(printf '%s\n' "$_acp_tf_numstat" |
+						awk '{ a += $1; r += $2 } END { print a + 0, r + 0 }')
+				else
+					_acp_tf_stats=$({
+						git -C "$_acp_tf_workspace" diff --numstat 2>/dev/null
+						git -C "$_acp_tf_workspace" diff --cached --numstat 2>/dev/null
+					} | awk '{ a += $1; r += $2 } END { print a + 0, r + 0 }')
+				fi
+				_acp_tf_added=${_acp_tf_stats%% *}
+				_acp_tf_removed=${_acp_tf_stats#* }
+			fi
 		fi
 		case $_acp_tf_files in '' | *[!0-9]*) _acp_tf_files=0 ;; esac
 		case $_acp_tf_added in '' | *[!0-9]*) _acp_tf_added=0 ;; esac
 		case $_acp_tf_removed in '' | *[!0-9]*) _acp_tf_removed=0 ;; esac
 		case $_acp_tf_untracked in '' | *[!0-9]*) _acp_tf_untracked=0 ;; esac
-		_acp_tf_errfield=''
-		[ -n "$_acp_tf_error" ] &&
-			_acp_tf_errfield=",\"error_code\":\"$(acp_esc "$_acp_tf_error")\""
-		_acp_tf_json=$(printf '{"task_id":"%s","session_id":"%s","parent_task_id":"%s","parent_session_id":"%s","parent_conversation_id":"%s","parent_turn_id":"%s","parent_org_id":"%s","parent_agent_id":"%s","parent_tool_id":"%s","harness":"%s","node":"%s","agent":"%s","model":"%s","workspace":"%s","branch":"%s","trace_id":"%s","span_id":"%s","idempotency_key":"%s","status":"%s"%s,"wall_ms":%s,"queue_ms":%s,"setup_ms":%s,"model_calls":%s,"tool_calls":%s,"prompt_tokens":%s,"cached_tokens":%s,"completion_tokens":%s,"request_ms":%s,"tool_ms":%s,"retries":%s,"diff":{"git":%s,"files":%s,"added":%s,"removed":%s,"untracked":%s}}' \
-			"$(acp_esc "${acp_ck_task_id:-${_acp_tf_d##*/}}")" "$(acp_esc "$acp_ck_session_id")" \
-			"$(acp_esc "$acp_ck_parent_task")" "$(acp_esc "$acp_ck_parent_session")" \
-			"$(acp_esc "$acp_ck_parent_conversation")" "$(acp_esc "$acp_ck_parent_turn")" \
-			"$(acp_esc "$acp_ck_parent_org")" "$(acp_esc "$acp_ck_parent_agent")" \
-			"$(acp_esc "$acp_ck_parent_tool")" "$(acp_esc "$acp_ck_harness")" \
-			"$(acp_esc "$_acp_tf_node")" "$(acp_esc "$_acp_tf_agent")" \
-			"$(acp_esc "$_acp_tf_model")" "$(acp_esc "$_acp_tf_workspace")" \
-			"$(acp_esc "$_acp_tf_branch")" "$(acp_esc "$acp_ck_trace_id")" \
-			"$(acp_esc "$acp_ck_span_id")" "$(acp_esc "$acp_ck_idemkey")" \
-			"$(acp_esc "$_acp_tf_status")" "$_acp_tf_errfield" \
-			"$_acp_tf_wall" "$_acp_tf_queue" "$_acp_tf_setup" \
-			"$_acp_tf_model_calls" "$_acp_tf_tool_calls" "$_acp_tf_prompt" \
-			"$_acp_tf_cached" "$_acp_tf_completion" "$_acp_tf_request_ms" \
-			"$_acp_tf_tool_ms" "$_acp_tf_retries" "$_acp_tf_git" \
-			"$_acp_tf_files" "$_acp_tf_added" "$_acp_tf_removed" "$_acp_tf_untracked")
+		# One awk builds the whole usage object. The old path spawned one
+		# acp_esc awk per string field and five git processes for the diff.
+		_acp_tf_json=$(
+			awk '
+				function e(s,   t) {
+					t = s
+					gsub(/\\/, "\\\\", t)
+					gsub(/"/, "\\\"", t)
+					gsub(/\n/, "\\n", t)
+					gsub(/\r/, "\\r", t)
+					gsub(/\t/, "\\t", t)
+					gsub(/[[:cntrl:]]/, " ", t)
+					return t
+				}
+				BEGIN {
+					printf "{\"task_id\":\"%s\",\"session_id\":\"%s\",\"parent_task_id\":\"%s\",\"parent_session_id\":\"%s\",\"parent_conversation_id\":\"%s\",\"parent_turn_id\":\"%s\",\"parent_org_id\":\"%s\",\"parent_agent_id\":\"%s\",\"parent_tool_id\":\"%s\",\"harness\":\"%s\",\"node\":\"%s\",\"agent\":\"%s\",\"model\":\"%s\",\"workspace\":\"%s\",\"branch\":\"%s\",\"trace_id\":\"%s\",\"span_id\":\"%s\",\"idempotency_key\":\"%s\",\"status\":\"%s\"", \
+						e(ARGV[1]), e(ARGV[2]), e(ARGV[3]), e(ARGV[4]), e(ARGV[5]), e(ARGV[6]), \
+						e(ARGV[7]), e(ARGV[8]), e(ARGV[9]), e(ARGV[10]), e(ARGV[11]), e(ARGV[12]), \
+						e(ARGV[13]), e(ARGV[14]), e(ARGV[15]), e(ARGV[16]), e(ARGV[17]), e(ARGV[18]), \
+						e(ARGV[19])
+					if (ARGV[20] != "") printf ",\"error_code\":\"%s\"", e(ARGV[20])
+					printf ",\"wall_ms\":%s,\"queue_ms\":%s,\"setup_ms\":%s,\"model_calls\":%s,\"tool_calls\":%s,\"prompt_tokens\":%s,\"cached_tokens\":%s,\"completion_tokens\":%s,\"request_ms\":%s,\"tool_ms\":%s,\"retries\":%s,\"diff\":{\"git\":%s,\"files\":%s,\"added\":%s,\"removed\":%s,\"untracked\":%s}}", \
+						ARGV[21], ARGV[22], ARGV[23], ARGV[24], ARGV[25], ARGV[26], ARGV[27], \
+						ARGV[28], ARGV[29], ARGV[30], ARGV[31], ARGV[32], ARGV[33], ARGV[34], \
+						ARGV[35], ARGV[36]
+				}
+			' \
+				"${acp_ck_task_id:-${_acp_tf_d##*/}}" "$acp_ck_session_id" "$acp_ck_parent_task" \
+				"$acp_ck_parent_session" "$acp_ck_parent_conversation" "$acp_ck_parent_turn" \
+				"$acp_ck_parent_org" "$acp_ck_parent_agent" "$acp_ck_parent_tool" \
+				"$acp_ck_harness" "$_acp_tf_node" "$_acp_tf_agent" "$_acp_tf_model" \
+				"$_acp_tf_workspace" "$_acp_tf_branch" "$acp_ck_trace_id" "$acp_ck_span_id" \
+				"$acp_ck_idemkey" "$_acp_tf_status" "$_acp_tf_error" \
+				"$_acp_tf_wall" "$_acp_tf_queue" "$_acp_tf_setup" "$_acp_tf_model_calls" \
+				"$_acp_tf_tool_calls" "$_acp_tf_prompt" "$_acp_tf_cached" \
+				"$_acp_tf_completion" "$_acp_tf_request_ms" "$_acp_tf_tool_ms" \
+				"$_acp_tf_retries" "$_acp_tf_git" "$_acp_tf_files" "$_acp_tf_added" \
+				"$_acp_tf_removed" "$_acp_tf_untracked"
+		)
 		printf '%s\n' "$_acp_tf_json" >"$_acp_tf_d/usage.json" 2>/dev/null || :
 	}
 	acp_blocked() {
@@ -4280,9 +4309,13 @@ EOF
 			if [ "$acp_models_done" != 1 ] || [ "$acp_models_url" != "$acp_url" ]; then
 				acp_models=''
 				acp_models_url=$acp_url
-				if [ -n "$acp_url" ] && command -v curl >/dev/null 2>&1; then
-					acp_models=$(acp_fetch_models "$acp_url" "$acp_key")
-				fi
+				case ${TERAT_ACP_SKIP_MODELS:-} in
+				1 | on | true | yes) ;;
+				*)
+					if [ -n "$acp_url" ] && command -v curl >/dev/null 2>&1; then
+						acp_models=$(acp_fetch_models "$acp_url" "$acp_key")
+					fi ;;
+				esac
 				acp_models_done=1
 			fi
 			for _am in $acp_models; do

@@ -1236,6 +1236,30 @@ grep -q 'http://env-model/v1' /tmp/acpmodels/log ||
 	fail "acp model list did not use TERAT_URL over the saved settings"
 note="$note+acp-models-cache"
 
+# Adapter-driven sessions get agent/model from the environment and do not need
+# the interactive /models catalog. The opt-in must skip the fetch entirely.
+rm -rf /tmp/acpmodels-skip && mkdir -p /tmp/acpmodels-skip/bin
+cat >/tmp/acpmodels-skip/bin/curl <<'SH'
+#!/bin/sh
+printf '%s\n' "$*" >>/tmp/acpmodels-skip/log
+printf '%s\n' '{"object":"list","data":[{"id":"one"},{"id":"two"}]}'
+SH
+chmod +x /tmp/acpmodels-skip/bin/curl
+printf 'url=http://127.0.0.1:9/v1\nkey=cfgkey\nmodel=cfgm\n' >/tmp/acpmodels-skip/settings
+printf '%s\n' \
+	'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}' \
+	'{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp"}}' |
+	PATH="/tmp/acpmodels-skip/bin:$PATH" TERAT_ACP_SKIP_MODELS=1 \
+	TERAT_ACP_AGENT=fast-acp TERAT_ACP_MODEL=skipm TERAT_CONFIG=/tmp/acpmodels-skip/settings \
+	TERAT_URL=http://skip-model/v1 TERAT_KEY=envkey sh "$D/terat" acp >/tmp/acpmodels-skip/out 2>/dev/null
+case $(cat /tmp/acpmodels-skip/out) in
+*'"currentValue":"skipm"'*'"currentValue":"fast-acp"'*) ;;
+*) fail "acp skip-models did not keep env agent/model: $(tail -1 /tmp/acpmodels-skip/out)" ;;
+esac
+[ ! -e /tmp/acpmodels-skip/log ] ||
+	fail "acp skip-models still fetched /models: $(cat /tmp/acpmodels-skip/log)"
+note="$note+acp-skip-models"
+
 if command -v script >/dev/null 2>&1; then
 	acp_out=$(script -q /dev/null sh "$D/terat" acp 2>&1 </dev/null | tr -d '\r')
 	case $acp_out in

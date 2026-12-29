@@ -33,6 +33,12 @@ files, while pi's JSON event stream is parsed by terat into the same task
 `events.jsonl` and `worker-usage.txt`. Neither path copies prompt or message
 bodies into those attribution files.
 
+Adapter-driven ACP sessions pass the selected agent/model through
+`TERAT_ACP_AGENT`/`TERAT_ACP_MODEL` and set `TERAT_ACP_SKIP_MODELS=1` so
+`session/new` does not fetch the interactive `/models` catalog or require
+config-option round trips. Interactive ACP clients keep the catalog and
+selection behavior.
+
 ### Non-interactive capabilities differ
 
 The harnesses do not have the same tools or permission model when no person is
