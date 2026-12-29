@@ -693,6 +693,8 @@ are listed above.
 - [docs/acp-compatibility.md](docs/acp-compatibility.md), [docs/automation.md](docs/automation.md),
   [docs/acp-cli.md](docs/acp-cli.md), and [docs/editors.md](docs/editors.md): ACP
   conformance, scripts, CLI registration, and editors.
+- [docs/worker-recipes.md](docs/worker-recipes.md): scheduler and restart
+  recipes, adapter map, env reference, PR handoff and worktree cleanup.
 - [docs/tracing.md](docs/tracing.md), [docs/speed.md](docs/speed.md), and
   [docs/remote.md](docs/remote.md): OTLP, measurement method, and remote use.
 - [docs/feature-routes.md](docs/feature-routes.md): the zsh verdict, why
