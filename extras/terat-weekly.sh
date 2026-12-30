@@ -69,8 +69,8 @@ if [ "$force_exec" -eq 0 ] && [ -n "$delegate_bin" ] && [ -x "$delegate_bin" ]; 
 	set -- "$delegate_bin" --harness scheduler
 	if [ -n "$node" ]; then set -- "$@" --node "$node"; fi
 	if [ -n "$agent" ]; then set -- "$@" --agent "$agent"; fi
-	set -- "$@" --repo "$repo" -- "$prompt"
-	"$@" >"$report" 2>"$errfile" || rc=$?
+	set -- "$@" --repo "$repo"
+	printf '%s' "$prompt" | "$@" >"$report" 2>"$errfile" || rc=$?
 else
 	if [ -n "$agent" ]; then
 		TERAT_TURN_TIMEOUT=${TERAT_TURN_TIMEOUT:-900} terat exec --json --agent "$agent" -C "$repo" "$prompt" >"$report" 2>"$errfile" || rc=$?
