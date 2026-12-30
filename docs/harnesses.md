@@ -33,6 +33,16 @@ files, while pi's JSON event stream is parsed by terat into the same task
 `events.jsonl` and `worker-usage.txt`. Neither path copies prompt or message
 bodies into those attribution files.
 
+A custom `TERAT_CMD` wrapper can emit the same task evidence without being
+built into terat: ACP workers export `TERAT_EVENTS_FILE` (task JSONL) and
+`TERAT_WORKER_USAGE_FILE` (`key=value` usage), and fast-acp maps them to
+`FAST_ACP_EVENTS_FILE`/`FAST_ACP_USAGE_FILE`. Its wrapper can append
+`{"type":"tool_call","tool":"...","status":"ok","duration_ms":N,"result_bytes":N}`
+and usage keys (`model_calls`, `tool_calls`, `prompt_tokens`, `cached_tokens`,
+`completion_tokens`, `request_ms`, `tool_ms`, `retries`) to participate in
+`events.jsonl`/`worker-usage.txt`; an agent with neither stream still records
+wall/queue/setup timing and an empty tool/usage section.
+
 Adapter-driven ACP sessions pass the selected agent/model through
 `TERAT_ACP_AGENT`/`TERAT_ACP_MODEL` and set `TERAT_ACP_SKIP_MODELS=1` so
 `session/new` does not fetch the interactive `/models` catalog or require

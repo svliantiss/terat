@@ -3453,6 +3453,46 @@ EOF
 		case $_acp_tf_added in '' | *[!0-9]*) _acp_tf_added=0 ;; esac
 		case $_acp_tf_removed in '' | *[!0-9]*) _acp_tf_removed=0 ;; esac
 		case $_acp_tf_untracked in '' | *[!0-9]*) _acp_tf_untracked=0 ;; esac
+		_acp_tf_total=$((_acp_tf_prompt + _acp_tf_completion))
+		_acp_tf_exec=$((_acp_tf_wall - _acp_tf_queue - _acp_tf_setup))
+		[ "$_acp_tf_exec" -ge 0 ] || _acp_tf_exec=0
+		_acp_tf_endpoint=${cfg_url:-}
+		[ -n "$_acp_tf_endpoint" ] || _acp_tf_endpoint=$(cfg_get url 2>/dev/null)
+		case $_acp_tf_endpoint in
+		*://*)
+			_acp_tf_scheme=${_acp_tf_endpoint%%://*}
+			_acp_tf_rest=${_acp_tf_endpoint#*://}
+			case $_acp_tf_rest in *@*) _acp_tf_rest=${_acp_tf_rest##*@} ;; esac
+			_acp_tf_endpoint="$_acp_tf_scheme://$_acp_tf_rest" ;;
+		esac
+		case $_acp_tf_endpoint in *\?*) _acp_tf_endpoint=${_acp_tf_endpoint%%\?*} ;; esac
+		case $_acp_tf_endpoint in *\#*) _acp_tf_endpoint=${_acp_tf_endpoint%%\#*} ;; esac
+		_acp_tf_provider=${_acp_tf_endpoint#*://}
+		_acp_tf_provider=${_acp_tf_provider%%/*}
+		_acp_tf_phase=''
+		case $_acp_tf_error in
+		backend_missing) _acp_tf_phase=setup ;;
+		timeout) _acp_tf_phase=turn ;;
+		mux_exit | bad_rc | agent_failed | agent_not_found | approval_required) _acp_tf_phase=agent ;;
+		interrupted) _acp_tf_phase=recovery ;;
+		'') ;;
+		*) _acp_tf_phase=run ;;
+		esac
+		_acp_tf_lasttool=''
+		if [ -f "$_acp_tf_d/events.jsonl" ]; then
+			_acp_tf_lasttool=$(awk '
+				index($0, "\"type\":\"tool_call\"") {
+					if (match($0, /"tool":"[^"]*"/)) {
+						t = substr($0, RSTART + 8, RLENGTH - 9)
+					}
+				}
+				END { print t }
+			' "$_acp_tf_d/events.jsonl" 2>/dev/null)
+		fi
+		_acp_tf_excerpt=''
+		if [ -f "$_acp_tf_d/error" ]; then
+			_acp_tf_excerpt=$(awk 'NR == 1 { print substr($0, 1, 240); exit }' "$_acp_tf_d/error" 2>/dev/null)
+		fi
 		# One awk builds the whole usage object. The old path spawned one
 		# acp_esc awk per string field and five git processes for the diff.
 		_acp_tf_json=$(
@@ -3474,10 +3514,11 @@ EOF
 						e(ARGV[13]), e(ARGV[14]), e(ARGV[15]), e(ARGV[16]), e(ARGV[17]), e(ARGV[18]), \
 						e(ARGV[19])
 					if (ARGV[20] != "") printf ",\"error_code\":\"%s\"", e(ARGV[20])
-					printf ",\"wall_ms\":%s,\"queue_ms\":%s,\"setup_ms\":%s,\"model_calls\":%s,\"tool_calls\":%s,\"prompt_tokens\":%s,\"cached_tokens\":%s,\"completion_tokens\":%s,\"request_ms\":%s,\"tool_ms\":%s,\"retries\":%s,\"diff\":{\"git\":%s,\"files\":%s,\"added\":%s,\"removed\":%s,\"untracked\":%s}}", \
-						ARGV[21], ARGV[22], ARGV[23], ARGV[24], ARGV[25], ARGV[26], ARGV[27], \
-						ARGV[28], ARGV[29], ARGV[30], ARGV[31], ARGV[32], ARGV[33], ARGV[34], \
-						ARGV[35], ARGV[36]
+					printf ",\"provider\":\"%s\",\"endpoint\":\"%s\"", e(ARGV[37]), e(ARGV[38])
+					printf ",\"wall_ms\":%s,\"queue_ms\":%s,\"setup_ms\":%s,\"execution_ms\":%s,\"model_calls\":%s,\"tool_calls\":%s,\"prompt_tokens\":%s,\"cached_tokens\":%s,\"completion_tokens\":%s,\"total_tokens\":%s,\"request_ms\":%s,\"tool_ms\":%s,\"retries\":%s,\"failure_phase\":\"%s\",\"last_tool\":\"%s\",\"error_excerpt\":\"%s\",\"diff\":{\"git\":%s,\"files\":%s,\"added\":%s,\"removed\":%s,\"untracked\":%s}}", \
+						ARGV[21], ARGV[22], ARGV[23], ARGV[43], ARGV[24], ARGV[25], ARGV[26], ARGV[27], \
+						ARGV[28], ARGV[42], ARGV[29], ARGV[30], ARGV[31], e(ARGV[39]), e(ARGV[40]), \
+						e(ARGV[41]), ARGV[32], ARGV[33], ARGV[34], ARGV[35], ARGV[36]
 				}
 			' \
 				"${acp_ck_task_id:-${_acp_tf_d##*/}}" "$acp_ck_session_id" "$acp_ck_parent_task" \
@@ -3490,7 +3531,9 @@ EOF
 				"$_acp_tf_tool_calls" "$_acp_tf_prompt" "$_acp_tf_cached" \
 				"$_acp_tf_completion" "$_acp_tf_request_ms" "$_acp_tf_tool_ms" \
 				"$_acp_tf_retries" "$_acp_tf_git" "$_acp_tf_files" "$_acp_tf_added" \
-				"$_acp_tf_removed" "$_acp_tf_untracked"
+				"$_acp_tf_removed" "$_acp_tf_untracked" "$_acp_tf_provider" \
+				"$_acp_tf_endpoint" "$_acp_tf_phase" "$_acp_tf_lasttool" \
+				"$_acp_tf_excerpt" "$_acp_tf_total" "$_acp_tf_exec"
 		)
 		printf '%s\n' "$_acp_tf_json" >"$_acp_tf_d/usage.json" 2>/dev/null || :
 	}

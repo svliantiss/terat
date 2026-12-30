@@ -957,9 +957,10 @@ acp_tel=$(
 			'{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"sess_1","prompt":[{"type":"text","text":"say it"}],"_meta":{"terat":{"idempotencyKey":"ik-attr","parentToolId":"tool-2"}}}}'
 		sleep 2
 	} |
-	TERAT_CMD=/tmp/acpstub.sh TERAT_STATE_DIR=/tmp/tattrstate XDG_CONFIG_HOME="$D/home" sh "$D/terat" acp 2>/dev/null)
+	TERAT_CMD=/tmp/acpstub.sh TERAT_STATE_DIR=/tmp/tattrstate \
+	TERAT_URL=http://stub.example/v1 XDG_CONFIG_HOME="$D/home" sh "$D/terat" acp 2>/dev/null)
 case $acp_tel in
-*'"usage":'*'"parent_task_id":"parent-task"'*'"parent_session_id":"dsh-parent"'*'"parent_conversation_id":"conv-1"'*'"parent_turn_id":"turn-1"'*'"parent_org_id":"org-1"'*'"parent_agent_id":"agent-1"'*'"parent_tool_id":"tool-2"'*'"harness":"dsh"'*'"trace_id":"'*'"span_id":"'*'"idempotency_key":"ik-attr"'*'"wall_ms":'*'"queue_ms":'*'"setup_ms":'*'"model_calls":0'*'"tool_calls":0'*'"diff":{'*) ;;
+*'"usage":'*'"parent_task_id":"parent-task"'*'"parent_session_id":"dsh-parent"'*'"parent_conversation_id":"conv-1"'*'"parent_turn_id":"turn-1"'*'"parent_org_id":"org-1"'*'"parent_agent_id":"agent-1"'*'"parent_tool_id":"tool-2"'*'"harness":"dsh"'*'"trace_id":"'*'"span_id":"'*'"idempotency_key":"ik-attr"'*'"provider":"stub.example"'*'"endpoint":"http://stub.example/v1"'*'"wall_ms":'*'"queue_ms":'*'"setup_ms":'*'"execution_ms":'*'"model_calls":0'*'"tool_calls":0'*'"total_tokens":0'*'"failure_phase":"'*'"last_tool":"'*'"error_excerpt":"'*'"diff":{'*) ;;
 *) fail "ACP task usage did not carry attribution and timing: [$acp_tel]" ;;
 esac
 tusage=$(find /tmp/tattrstate/sessions -name usage.json -print -quit 2>/dev/null)

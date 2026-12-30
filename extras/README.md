@@ -1,5 +1,21 @@
 # Testing the hints extension yourself
 
+## Worker helper scripts
+
+The `terat-*.sh` scripts here are optional POSIX shell helpers for scheduled or
+agentic workers; the recipes and safety boundaries are in
+[`docs/worker-recipes.md`](../docs/worker-recipes.md):
+
+- `terat-weekly.sh` — crash-aware lock, dated JSON report, uses the companion
+  `delegate` adapter when installed and falls back to `terat exec --json`.
+- `terat-wait.sh` — reference status/wait command for a task id from the task
+  records (cancellation remains an ACP `session/cancel` notification).
+- `terat-acp-client.py` — optional Python reference client showing streaming,
+  idempotency attribution, timeout cancellation and final task/usage output.
+- `terat-handoff.sh` — explicit files, commit, optional push and portable
+  `pr-request.json` writer; refuses `main`/`master`/`staging`, never merges or
+  deploys.
+
 `extras/terat-hints.zsh` is an extension. `install.sh` ships it and adds one
 `source` line to `~/.zshrc`, after the terat one, so a normal install has it
 loaded in the next shell. It is on by default because it is the part people ask

@@ -322,6 +322,8 @@ mode and the hint extension; the bare shell falls back to sh.
 | `TERAT_STATE` | directory that `--purge` cleans, default `~/.terat`; the thread path is `TERAT_THREAD` |
 | `TERAT_THREAD` | the thread file for this shell; use a separate one per parallel step |
 | `TERAT_ACP_AGENT`, `TERAT_ACP_MODEL` | defaults for ACP; if exported they also affect a normal run |
+| `TERAT_ACP_SKIP_MODELS` | `1` skips the interactive `/models` fetch in `session/new` (adapter-driven ACP) |
+| `TERAT_ACP_SESSION_PREFIX` | session/worktree/mux prefix for a fresh adapter process; default `sess` |
 | `TERAT_SHELL_BIN` | first choice for bare `terat`, before zsh, `$SHELL`, and sh |
 | `TERAT_SYMBOL`, `TERAT_GLYPH` | the ask-mode symbol and the glyph it replaces |
 | `TERAT_THINKING` | override `think` for one run |
@@ -340,6 +342,9 @@ mode and the hint extension; the bare shell falls back to sh.
 | `TERAT_SKILL_DIR` | colon-separated user skill roots for the installer; disables auto-detection |
 | `TERAT_NAME` | label printed before the answer, default the agent's name |
 | `TERAT_CMD` | ask another command instead of the named agent |
+| `TERAT_TASK_ID`, `TERAT_SESSION_ID`, `TERAT_PARENT_*`, `TERAT_HARNESS`, `TERAT_NODE`, `TERAT_AGENT` | task attribution exported to the worker |
+| `TERAT_TRACE_ID`, `TERAT_TRACE_SPAN`, `TERAT_TRACEPARENT` | trace context exported to the worker |
+| `TERAT_WORKER_USAGE_FILE`, `TERAT_EVENTS_FILE` | task `worker-usage.txt` and `events.jsonl` paths for wrappers (fast-acp maps them to `FAST_ACP_*`) |
 | `TERAT_NO_HINTS` | with the installer, leave the hints out |
 | `TERAT_BASE_URL` | installer source base, default the GitHub raw tree |
 | `TERAT_UPDATE_URL`, `TERAT_UPDATE_FILE` | `terat update` installer URL or local installer file |

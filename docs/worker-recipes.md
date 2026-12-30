@@ -43,6 +43,18 @@ companion adapter instead of `terat exec` (section 2). The scheduler command is
 then `delegate --node <node> --repo <repo> --harness scheduler -- "task"` or a
 persistent `delegate --serve` job.
 
+`extras/terat-weekly.sh` packages the lock, dated JSON report and one-shot vs
+companion-adapter choice:
+
+```sh
+extras/terat-weekly.sh --repo /path/to/repo --agent fast-acp \
+  --task-file /path/to/task.md --report-dir /var/tmp/terat-weekly
+```
+
+It reclaims a stale lock left by a dead process, writes `latest.json` and the
+stderr log next to the dated report, and uses `delegate` when installed;
+pass `--exec` to force `terat exec --json` on a node without adapters.
+
 ### systemd user timer (Linux, recommended where available)
 
 `~/.config/systemd/user/terat-weekly.service`:
@@ -150,6 +162,22 @@ Adapter environment highlights:
   `terat capabilities`; `docs/harnesses.md` explains the observed quirks and
   the 7 harnesses' commands.
 
+Example one-shot calls:
+
+```sh
+terat exec --json --agent fast-acp -C /repo 'Fix the failing test and run it'
+terat exec --json --agent pi       -C /repo 'Review the change without editing'
+terat exec --json --agent claude   -C /repo 'Explain the failure'
+terat exec --json --agent codex    -C /repo 'Inspect the build error'
+terat exec --json --agent opencode -C /repo 'Summarise the repository'
+terat exec --json --agent dsh      -C /repo 'Check the docs'
+```
+
+`fast-acp` is not a sandbox; `TERAT_WORKSPACE_MODE=worktree` (in an ACP client)
+is the isolation boundary. An interactive or custom `TERAT_CMD` wrapper can
+write `TERAT_EVENTS_FILE` / `TERAT_WORKER_USAGE_FILE` as described in
+`docs/harnesses.md`.
+
 ## 3. Read-only default and PR handoff
 
 Terat's task mode creates a worktree and branch under `worktree_root` and
@@ -178,6 +206,19 @@ and deployment approval. A portable PR request written by the worker can carry
 playbook uses `/home/svlbox/.local/state/zevo-cliproxy-updates/pr-request.json`
 with `branch`, `base`, `version`, `title` and `body`.
 
+`extras/terat-handoff.sh` performs only the explicit optional steps: it stages
+the named files, commits with a supplied message, pushes only with `--push`,
+and writes the PR-request JSON. It refuses `main`, `master` and `staging`
+branches and never merges or deploys:
+
+```sh
+TERAT_TASK_ID="$task_id" extras/terat-handoff.sh --workspace "$workspace" \
+  --base staging --title "chore: update dependency" --version 1.2.3 \
+  --files "Dockerfile docker-compose.yml docs/update.md" \
+  --message "chore: update dependency" --push \
+  --request-file /var/tmp/terat-pr-request.json
+```
+
 Cleanup after review:
 
 ```sh
@@ -203,12 +244,32 @@ response, so a client that reads only the response text loses the answer.
 `session/cancel` cancels the active turn and returns `stopReason: "cancelled"`;
 failed or cancelled task directories keep the request, status, partial output,
 stderr, rc, meta and final `usage.json`/`events.jsonl` for inspection.
+Cancellation is per ACP connection (`session/cancel` notification with the
+session id); `extras/terat-wait.sh TASK_ID` is the reference status/wait command
+for callers that already hold a task id:
+
+```sh
+extras/terat-wait.sh --timeout 900 "$task_id"
+```
+
+`extras/terat-acp-client.py` is an optional Python reference client (not part
+of the sh+awk product) that demonstrates the full loop: initialize, worktree
+session, streaming chunks, attribution/idempotency metadata, timeout
+`session/cancel`, and the final task/usage JSON.
 
 Task failure classification is in `meta`/`usage.json` (`error_code`, status) and
 the agent's `err`; if an agent exits 127 or says it is not installed, the task
 is classified `agent_not_found`; an approval block becomes
 `approval_required`. Mismatched or unattributed provider usage should be
 treated as a telemetry gap, not inferred silently.
+
+`usage.json` now also carries `provider` (the endpoint host terat actually
+called), `endpoint` (credentials/query/fragment stripped), `total_tokens`
+(prompt + completion), `execution_ms` (wall minus queue and setup),
+`failure_phase` (`setup`, `turn`, `agent`, `recovery` or `run`),
+`last_tool` (last tool_call event when the agent emits events) and
+`error_excerpt` (the first line of the task error file, when present). The
+agent's full stderr remains in the task's `err` file.
 
 ## 5. Setup checklist
 
@@ -226,3 +287,17 @@ treated as a telemetry gap, not inferred silently.
 6. Run the weekly command by hand once, verify the task directory and report,
    then enable the scheduler and inspect `systemctl --user list-timers` /
    the launchd/cron status.
+
+## 6. Trust and security model
+
+Terat has no central service or network listener. Anything with the invoking
+user's local shell or SSH access can launch an ACP session, cancel a turn on
+its own connection, read task records, and (with filesystem/git permission)
+remove a worktree. There is no built-in identity or ACL layer; use OS users,
+SSH keys/`known_hosts`, filesystem modes (`umask 077` for task state) and
+GitHub deploy-key scope as the boundary. Provider keys live in the worker's
+`~/.config/terat/settings` (mode 600) or process environment and must not be
+copied into prompts, reports, task metadata or CLI arguments. A write deploy
+key should be limited to the update branch; PR creation belongs to the calling
+harness and merge/deployment approval stays with the operator. `worktree_keep=0`
+deletes uncommitted work on exit, so use it only for disposable runs.
