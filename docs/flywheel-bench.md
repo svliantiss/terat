@@ -82,6 +82,21 @@ test/flywheel-compare.py \
   --harnesses terat,terat-pi,terat-codex,terat-grok,terat-zerostack,terat-dsh,fast-acp,llx,hax,openhands
 ```
 
+The same-harness wrapper rows (`terat-llx`, `terat-hax`, `terat-openhands`) use
+the Python `TERAT_CMD` wrappers under `test/harness-wrappers/` so terat's
+session/worktree/task path wraps the exact harness that is also measured
+directly. The wrappers add ~20–30 ms Python startup and write exact usage/tool
+events into terat's task record. For OpenHands, CLI initialization happens
+inside the wrapped worker's task wall (it is counted in the total runner, not
+in terat's small startup/client column); compare total runner for fairness.
+Direct harness runs execute in a fresh copy prepared outside the measured
+interval, while terat creates its worktree inside the task interval.
+
+```sh
+test/flywheel-compare.py \
+  --harnesses terat,terat-zerostack,terat-dsh,terat-llx,terat-hax,terat-openhands,fast-acp,llx,hax,openhands
+```
+
 Reasoning is not "off" on this endpoint: it always reasons and accepts only
 low/medium/high effort. The runner therefore pins `low` where a harness can
 pass an effort (fast-acp, terat fast-acp/pi/codex, llx, hax) and records the

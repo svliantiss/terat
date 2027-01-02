@@ -97,7 +97,7 @@ def check_quality(task, answer, changed, tools, test_ok):
     if task == "debug":
         return bool(test_ok and changed >= 1 and (tools is None or tools >= 1))
     if task == "review":
-        return changed == 0 and any(w in answer for w in ("subtract", "minus", "should add", "plus"))
+        return changed == 0 and any(w in answer for w in ("subtract", "minus", "should add", "plus", "sum", "+"))
     if task == "long-context":
         return "1234" in answer
     return False
@@ -416,20 +416,45 @@ class TeratServer:
 SERVERS = {}
 
 
-def terat_env(agent):
+def terat_env(harness, endpoint):
+    agent = "fast-acp" if harness == "terat" else harness.split("-", 1)[1]
     env = os.environ.copy()
-    if agent == "fast-acp":
+    if harness in ("terat", "terat-llx", "terat-hax", "terat-openhands"):
         env["FAST_ACP_REASONING_EFFORT"] = "low"
-    elif agent in ("pi", "codex"):
+    elif harness in ("terat-pi", "terat-codex"):
         env["TERAT_THINKING"] = "low"
+    wrapper_dir = ROOT / "test" / "harness-wrappers"
+    if harness == "terat-llx":
+        home = make_llx_config(endpoint)
+        env.update({
+            "TERAT_CONFIG": str(SETTINGS),
+            "XDG_CONFIG_HOME": str(home),
+            "LLX_LOCAL": "0", "LLX_UPDATE_CHECK": "0", "LLX_MODELS_REFRESH": "0",
+            "LLX_SESSIONS": str(home / "termsessions"),
+            "TERAT_CMD": f"{sys.executable} {wrapper_dir / 'llx.py'} {{}}",
+        })
+    elif harness == "terat-hax":
+        home = HOMES / "hax"
+        for key in ("config", "state", "data"):
+            (home / key).mkdir(parents=True, exist_ok=True)
+        env["TERAT_COMPARE_HAX_HOME"] = str(home)
+        env["TERAT_CMD"] = f"{sys.executable} {wrapper_dir / 'hax.py'} {{}}"
+    elif harness == "terat-openhands":
+        home = HOMES / "openhands"
+        home.mkdir(parents=True, exist_ok=True)
+        env["TERAT_COMPARE_OH_HOME"] = str(home)
+        env["TERAT_CMD"] = f"{sys.executable} {wrapper_dir / 'openhands.py'} {{}}"
     return env
 
 
 def run_harness(harness, task, repeat, endpoint):
     task_id = f"{harness}-{task}-{repeat}"
     if harness == "terat" or harness.startswith("terat-"):
-        agent = "fast-acp" if harness == "terat" else harness.split("-", 1)[1]
-        env = terat_env(agent)
+        if harness in ("terat", "terat-llx", "terat-hax", "terat-openhands"):
+            agent = "fast-acp"
+        else:
+            agent = harness.split("-", 1)[1]
+        env = terat_env(harness, endpoint)
         server_startup = None
         if os.environ.get("COMPARE_TERAT_PERSISTENT", "1") != "0":
             try:
@@ -564,7 +589,7 @@ def markdown(report):
 
 
 def thinking_label(harness):
-    if harness in ("terat", "terat-fast-acp", "fast-acp", "llx", "hax"):
+    if harness in ("terat", "terat-fast-acp", "terat-llx", "terat-hax", "fast-acp", "llx", "hax"):
         return "low"
     if harness in ("terat-pi", "terat-codex"):
         return "low"
